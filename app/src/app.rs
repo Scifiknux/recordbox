@@ -2186,6 +2186,13 @@ impl App {
         let col = self.prefs.sort_col;
         let asc = self.prefs.sort_asc;
         let alnum = self.prefs.key_alnum;
+        if col == Col::Key {
+            let source = self.related_built_for.filter(|_| self.view == View::Related)
+                .and_then(|id| self.track(id)).map(|t| t.key_label(alnum)).unwrap_or_default();
+            key_order::sort(&mut v, asc, &source, |id| self.track(id).map(|t| t.key_label(alnum)).unwrap_or_default());
+            self.install_list(v, &order);
+            return;
+        }
         let tagtexts: HashMap<i64, String> = if col == Col::MyTag { v.iter().map(|id| (*id, tag_text(*id))).collect() } else { HashMap::new() };
         // Text columns compare case- and accent-folded text: fold each row's text once, not
         // twice per comparison.
@@ -2236,7 +2243,7 @@ impl App {
                 Col::Time => fc(ta.duration, tb.duration),
                 // By the label on screen (an imported spelling such as "1A" is shown whatever
                 // notation is chosen here, and used to be sorted by the note name under it).
-                Col::Key => crate::model::key_sort_key(&ta.key_label(alnum)).cmp(&crate::model::key_sort_key(&tb.key_label(alnum))),
+                Col::Key => unreachable!("sorted by key label above"),
                 Col::DateAdded => ta.date_added.cmp(&tb.date_added).then(ta.id.cmp(&tb.id)),
                 Col::Color => ta.color.cmp(&tb.color),
                 Col::Comments => tc(&ta.comment, &tb.comment),
@@ -2268,6 +2275,10 @@ impl App {
             let o = if asc { o } else { o.reverse() };
             o.then(order[a].cmp(&order[b]))
         });
+        self.install_list(v, &order);
+    }
+
+    fn install_list(&mut self, v: Vec<i64>, order: &HashMap<i64, usize>) {
         self.ext.list_num = v.iter().map(|id| order[id] + 1).collect();
         self.list = v;
         let idx = &self.index;

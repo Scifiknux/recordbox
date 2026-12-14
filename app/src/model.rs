@@ -16,22 +16,7 @@ pub fn key_alnum(k: i32) -> String {
     format!("{}{}", n, if k < 12 { "A" } else { "B" })
 }
 
-/// The order of a key as it is shown in the list. The Key column sorts by the label on
-/// screen, which for an imported track is the spelling its library gave it ("1A", "Em"),
-/// whatever notation is chosen here: codes of the number-and-letter kind go by number and
-/// then letter (2A before 10A), other spellings after them by text, no key first.
-pub fn key_sort_key(label: &str) -> (u8, u32, String) {
-    let t = label.trim();
-    if t.is_empty() {
-        return (0, 0, String::new());
-    }
-    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
-    let rest = &t[digits..];
-    if digits > 0 && digits <= 2 && rest.chars().count() == 1 && rest.chars().all(|c| c.is_ascii_alphabetic()) {
-        return (1, t[..digits].parse().unwrap_or(0), rest.to_ascii_uppercase());
-    }
-    (2, 0, t.to_lowercase())
-}
+pub(crate) mod key_order;
 
 pub fn key_name(k: i32, alnum: bool) -> String {
     if !(0..24).contains(&k) {
@@ -57,8 +42,11 @@ pub fn parse_key(s: &str) -> i32 {
         let rest = &up[digits.len()..];
         if let Ok(n) = digits.parse::<i32>() {
             if (1..=12).contains(&n) && (rest == "A" || rest == "B" || rest == "M" || rest == "D") {
-                let minor = rest == "A" || rest == "M";
-                return if minor { n - 1 } else { 12 + n - 1 };
+                return match rest {
+                    "M" | "D" => key_order::open_key(n, rest == "M"),
+                    "A" => n - 1,
+                    _ => 12 + n - 1,
+                };
             }
         }
         return -1;
@@ -237,6 +225,22 @@ pub struct Track {
 }
 
 impl Track {
+    /// Only repair the old numeric mapping when the original tag is still present.
+    pub(crate) fn correct_open_key(&mut self) {
+        if self.key_manual || self.grid_locked || !(0..24).contains(&self.key) {
+            return;
+        }
+        let Some((mode, digits)) = self.key_text.as_bytes().split_last() else { return };
+        let minor = self.key < 12;
+        if mode.to_ascii_lowercase() != (if minor { b'm' } else { b'd' }) {
+            return;
+        }
+        let number = self.key % 12 + 1;
+        if digits.iter().all(u8::is_ascii_digit) && parse_key(&self.key_text) == key_order::open_key(number, minor) {
+            self.key = key_order::open_key(number, minor);
+        }
+    }
+
     /// The key as shown: the imported spelling when there is one, else in the chosen notation.
     pub fn key_label(&self, alnum: bool) -> String {
         // (View > Display Type > "Display key information on the database": off, every key
@@ -686,7 +690,11 @@ mod key_sort_tests {
     #[test]
     fn keys_sort_as_they_are_shown() {
         let mut v = vec!["10A", "1A", "Em", "8A", "", "3A", "1B", "12A", "2A", "Abm", "9A", "01A"];
-        v.sort_by_key(|k| key_sort_key(k));
-        assert_eq!(v, ["", "1A", "01A", "1B", "2A", "3A", "8A", "9A", "10A", "12A", "Abm", "Em"]);
+        let column = key_order::Column::new("");
+        v.sort_by(|a,b| column.prepare((*a).to_owned()).cmp(&column.prepare((*b).to_owned())));
+        assert_eq!(v, ["", "1A", "1B", "2A", "3A", "8A", "9A", "01A", "10A", "12A", "Abm", "Em"]);
     }
 }
+
+#[cfg(test)]
+mod key_order_tests;

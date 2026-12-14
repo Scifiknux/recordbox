@@ -169,7 +169,7 @@ impl Db {
     }
 
     fn row_to_track(r: &rusqlite::Row) -> rusqlite::Result<Track> {
-        Ok(Track {
+        let mut t = Track {
             id: r.get(0)?,
             path: r.get(1)?,
             title: r.get(2)?,
@@ -212,7 +212,11 @@ impl Db {
             key_manual: r.get::<_, Option<i64>>(39)?.unwrap_or(0) != 0,
             key_text: r.get::<_, Option<String>>(40)?.unwrap_or_default(),
             missing: false,
-        })
+        };
+        // Older versions read Open Key digits as Camelot degrees. Correct just
+        // the affected imported rows in memory, keeping their spelling and locks.
+        t.correct_open_key();
+        Ok(t)
     }
 
     pub fn all_tracks(&self) -> Result<Vec<Track>> {

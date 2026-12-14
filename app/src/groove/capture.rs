@@ -209,7 +209,10 @@ impl App {
             return false;
         };
         if std::env::var_os("PREPDECK_SHOT_PLAYER").is_some() {
-            eprintln!("gctest: saved slot {idx} range {a:.9}..{b:.9} rate {sr} frames {}", samples.len() / 2);
+            eprintln!(
+                "gctest: saved slot {idx} range {a:.9}..{b:.9} rate {sr} frames {}",
+                samples.len() / 2
+            );
         }
         // Loaded from what was written (16 bit), without reading the file back.
         let q: Vec<f32> = samples
