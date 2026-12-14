@@ -427,6 +427,8 @@ fn reload_after_restore(app: &mut crate::app::App) {
     }
     app.undo.clear();
     app.redo.clear();
+    // Drop the old library's cached key pairs and re-check the restored choice on the next frame.
+    app.keynn = Default::default();
     if let Some(p) = app.db.setting("prefs").and_then(|s| serde_json::from_str::<crate::app::Prefs>(&s).ok()) {
         // This computer's audio device and extra device folders stay as they are.
         let (dev, extra) = (app.prefs.audio_device.clone(), app.prefs.devices_extra.clone());

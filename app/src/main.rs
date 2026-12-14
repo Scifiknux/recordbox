@@ -54,6 +54,9 @@ mod keycmd_data;
 mod keycmd;
 mod keytest_selftest;
 mod key;
+mod key_nn;
+mod key_nn_app;
+mod key_nn_front;
 mod library_ext;
 mod menus;
 mod midi;
@@ -361,6 +364,7 @@ impl eframe::App for Gui {
         step!(app.poll_phrases());
         step!(app.poll_vocal());
         step!(app.poll_key_job());
+        step!(key_nn_app::poll(app));
         step!(app.poll_audio_device());
         step!(app.poll_relocate());
         step!(app.poll_rec());

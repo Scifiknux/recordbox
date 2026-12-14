@@ -344,7 +344,11 @@ impl App {
             return;
         }
         let which = if name.starts_with("RIGHT") { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
-        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton { pos, button: which, pressed, modifiers: Default::default() };
+        let modifiers = egui::Modifiers { shift: fxt && name.contains("Shift + ON"), ..Default::default() };
+        if modifiers.shift && (3..=12).contains(&f) {
+            raw.modifiers = modifiers;
+        }
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton { pos, button: which, pressed, modifiers };
         match f {
             0 => raw.events.push(egui::Event::PointerMoved(a)),
             3 => {

@@ -15,27 +15,20 @@ use crate::fx::{self, Kind, UnitParams};
 use crate::theme::*;
 use crate::ui_player::{lighten, tip};
 use eframe::egui;
-use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Rect, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 
-/// Height of the FX panel: the Beat FX row (52 pt) and the CFX row (26 pt).
-pub const FX_H: f32 = 78.0;
-/// MERGE FX's row under the CFX row (rekordbox shows it as a further row; its own height was
-/// not traced, so it takes the CFX row's 24 pt and the 3 pt gap above it).
-pub const MFX_ROW_H: f32 = 27.0;
+/// RbxEffectPanel::getDefaultPanelHeight includes the 3 pt gutter below the controls.
+/// MainComponent places its separate MFXPanel immediately underneath it.
+const MFX_ROW_H: f32 = 33.0;
 
-/// The FX panel's height as laid out now: with MERGE FX enabled its row is added.
-pub fn fx_h(app: &App) -> f32 {
-    // (View > Layout > Effect Panel chooses the rows; MERGE FX hangs under the CFX row.)
-    let (beat, color) = app.prefs.rb.fx_rows();
-    let base = match (beat, color) {
-        (true, true) => FX_H,
-        (true, false) => FX_H - 27.0,
-        _ => FX_H - 53.0,
-    };
-    if app.prefs.fx.mfx.enabled && color { base + MFX_ROW_H } else { base }
+fn panel_height(rows: (bool, bool)) -> f32 {
+    if rows == (true, true) { 79.0 } else { 77.0 }
 }
-const BEAT_H: f32 = 52.0;
+
+pub fn fx_h(app: &App) -> f32 {
+    panel_height(app.prefs.rb.fx_rows()) + if app.prefs.fx.mfx.enabled { MFX_ROW_H } else { 0.0 }
+}
 
 /// A single-mode snapshot: knob 1, knob 2, button 1, button 2.
 pub type Snap = (f32, f32, bool, bool);
@@ -298,10 +291,7 @@ pub fn sync(app: &mut App) {
                     "single" => app.px.fx.iter_mut().for_each(|f| f.params.single = true),
                     "cfxmulti" => app.px.fxx.cfx_multi = true,
                     "user" => app.px.cfx_user = true,
-                    "mfx" => {
-                        app.prefs.fx.mfx.enabled = true;
-                        app.px.fxx.mfx.show = true;
-                    }
+                    "mfx" => app.prefs.fx.mfx.enabled = true,
                     "padfx" => app.px.pad_mode = [crate::ui_padfx::PAD_FX; 4],
                     _ => {}
                 }
@@ -517,17 +507,21 @@ fn fx_knob_r(ui: &mut Ui, c: egui::Pos2, rad: f32, id: impl std::hash::Hash, val
     crate::ui_feel::grab_cursor(&resp);
     crate::ui_feel::knob_readout(ui, &resp, egui::pos2(c.x, c.y - rad + 6.0), v, if bipolar { 0.5 } else { -1.0 });
     let v = crate::ui_feel::knob_shown(&resp, v);
+    let ring = crate::ui_feel::hot_col(&resp, gy(0x323232), gy(0x464646));
+    paint_fx_knob(&p, c, rad, v, bipolar, ring, WHITE.c());
+    (out, resp.hovered() || resp.dragged())
+}
+
+fn paint_fx_knob(p: &egui::Painter, c: egui::Pos2, rad: f32, v: f32, bipolar: bool, ring: egui::Color32, mark: egui::Color32) {
     let ang = |x: f32| (-225.0 + 270.0 * x).to_radians();
     let arc = |a: f32, b: f32| -> Vec<egui::Pos2> { (0..=32).map(|i| { let t = ang(a + (b - a) * i as f32 / 32.0); c + vec2(t.cos(), t.sin()) * rad }).collect() };
-    let active = resp.hovered() || resp.dragged();
-    p.add(egui::Shape::line(arc(0.0, 1.0), Stroke::new(2.4_f32, crate::ui_feel::hot_col(&resp, gy(0x323232), gy(0x464646)))));
+    p.add(egui::Shape::line(arc(0.0, 1.0), Stroke::new(2.4_f32, ring)));
     let from = if bipolar { 0.5 } else { 0.0 };
     if (v - from).abs() > 0.012 {
         p.add(egui::Shape::line(arc(from, v), Stroke::new(2.4_f32, BLUE)));
     }
     let a = ang(v);
-    p.line_segment([c + vec2(a.cos(), a.sin()) * (rad - 2.4), c + vec2(a.cos(), a.sin()) * (rad + 2.0)], Stroke::new(2.0_f32, WHITE));
-    (out, active)
+    p.line_segment([c + vec2(a.cos(), a.sin()) * (rad - 2.4), c + vec2(a.cos(), a.sin()) * (rad + 2.0)], Stroke::new(2.0_f32, mark));
 }
 
 fn fx_knob(ui: &mut Ui, c: egui::Pos2, id: impl std::hash::Hash, value: f32, reset: f32, bipolar: bool) -> Option<f32> {
@@ -680,39 +674,32 @@ fn single_controls(app: &mut App, ui: &mut Ui, u: usize, l: Lay) {
     let _ = resp.on_hover_text("Snapshot: saves the positions of the knobs and buttons for this effect.");
 }
 
-/// The FX row: FX1 in the left half of `r`, FX2 in the right half; under it the CFX row and,
-/// when MERGE FX is enabled (and `r` is `fx_h` tall), MERGE FX's row.
+pub(crate) fn panel_rects(area: Rect, rows: (bool, bool), merge: bool) -> (Rect, Option<Rect>) {
+    let fx = Rect::from_min_size(area.min + vec2(0.0, 1.0), vec2(area.width(), panel_height(rows)));
+    let strip = merge.then(|| Rect::from_min_size(fx.left_bottom(), vec2(area.width(), MFX_ROW_H)));
+    (fx, strip)
+}
+
+/// Beat FX and SOUND COLOR FX each have a compact (both shown) and a full-height layout.
 pub fn panel(app: &mut App, ui: &mut Ui, r: Rect) {
     let p = ui.painter().clone();
     let full = r;
-    // (rekordbox: 3 pt of black above the Beat FX row and between it and the CFX row.)
-    // (Measured on the reference: 1 pt of black, the 49 pt Beat FX row, 3 pt of black, the
-    // 24 pt CFX row at 53.)
     p.rect_filled(full, 0.0, BG);
-    let r = Rect::from_min_max(pos2(r.min.x, r.min.y + 1.0), pos2(r.max.x, r.min.y + 50.0));
-    // (View > Layout > Effect Panel: BEAT FX, SOUND COLOR FX or both rows.)
     let (beat_row, color_row) = app.prefs.rb.fx_rows();
-    let top = if beat_row { 53.0 } else { 0.0 };
-    let bottom = Rect::from_min_max(pos2(full.min.x, full.min.y + top), pos2(full.max.x, full.min.y + top + 24.0));
+    let content = Rect::from_min_max(full.min, full.max - vec2(0.0, 3.0));
     if color_row {
-        cfx_row(app, ui, bottom);
-        if app.prefs.fx.mfx.enabled {
-            // MERGE FX's own row under the CFX row.
-            let mrow = Rect::from_min_max(pos2(full.min.x, bottom.max.y + 3.0), pos2(full.max.x, bottom.max.y + 3.0 + 24.0));
-            mfx_row(app, ui, mrow);
-        }
+        cfx_row(app, ui, if beat_row { content.with_min_y(content.max.y - 24.0) } else { content });
     }
     if !beat_row {
         return;
     }
+    let r = if color_row { content.with_max_y(content.min.y + 49.0) } else { content };
     p.rect_filled(r, 0.0, gy(0x1E1E1E));
-    let whole = Lay { x0: full.min.x, y0: full.min.y + 1.0, k: full.width() / 1280.0 };
-    let k = whole.k;
-    p.rect_filled(Rect::from_min_max(pos2(whole.r(0.0, 0.0, 639.0, 0.0).max.x, full.min.y), pos2(whole.r(641.0, 0.0, 1.0, 0.0).min.x, full.min.y + 50.0)), 0.0, BG);
+    let whole = Lay { x0: full.min.x, y0: r.center().y - 24.5, k: full.width() / 1280.0 };
+    p.rect_filled(Rect::from_min_max(pos2(whole.r(0.0, 0.0, 639.0, 0.0).max.x, r.min.y), pos2(whole.r(641.0, 0.0, 1.0, 0.0).min.x, r.max.y)), 0.0, BG);
     let master_release = app.prefs.fx.effect.release_units == 1;
     for u in 0..2usize {
         let l = whole.sub(if u == 0 { 0.0 } else { 641.0 }, 639.0);
-        let _ = k;
         p.text(pos2(l.x0 + 10.5, l.y0 + 12.0), Align2::LEFT_CENTER, format!("FX{}", u + 1), bold(12.5), gy(0x8C8C8C));
         // Assign: decks, the sampler (S) and the master (M alone, as in rekordbox: lighting M
         // clears the others, lighting another clears M). Decks 3 and 4 exist in the 4-deck
@@ -965,81 +952,100 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
     }
 }
 
-/// MERGE FX's row: per unit (left for decks 1 / 3, right for decks 2 / 4) the deck buttons
-/// (18 x 18 at 64 and 84), the MERGE FX selector (86 wide at 120), ON and the knob; at the
-/// right end the sample volume and the settings. The first three are rekordbox's places
-/// (`MFXUnitPanel::resized`); where its ON button and knob sit was not read, and there is no
-/// capture of this panel.
-fn mfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
+/// MFXPanel splits at the integer midpoint. Unlike the Beat FX controls,
+/// these controls keep their size in points as the window changes width.
+#[derive(Clone, Copy)]
+struct MergeStrip {
+    units: [Rect; 2],
+    volume: Rect,
+    settings: Rect,
+}
+
+impl MergeStrip {
+    fn new(r: Rect) -> Self {
+        let half = (r.width() * 0.5).floor();
+        let unit_size = vec2(half - 1.0, r.height() - 3.0);
+        Self {
+            units: [Rect::from_min_size(r.min, unit_size), Rect::from_min_size(r.min + vec2(half + 1.0, 0.0), unit_size)],
+            volume: Rect::from_min_size(r.right_top() - vec2(196.0, 0.0), vec2(152.0, unit_size.y)),
+            settings: Rect::from_min_size(r.right_top() + vec2(-29.0, 6.0), vec2(18.0, 18.0)),
+        }
+    }
+}
+
+/// Each preset name toggles the effect, and its last 16 pt open the menu.
+/// The gear and sample volume are right-aligned over the second unit.
+pub(crate) fn mfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
     use crate::mfx;
     let p = ui.painter().clone();
-    p.rect_filled(r, 0.0, gy(0x1E1E1E));
-    let l = Lay { x0: r.min.x, y0: r.center().y - 12.0, k: r.width() / 1280.0 };
-    p.text(pos2(r.min.x + 10.5, r.center().y - 0.5), Align2::LEFT_CENTER, "MFX", bold(12.5), gy(0x8C8C8C));
+    p.rect_filled(r, 0.0, BG);
+    let row = MergeStrip::new(r);
     let four = app.deck_count() == 4;
-    for u in 0..2usize {
-        let h = Lay { x0: l.x0 + u as f32 * 400.0 * l.k, ..l };
+    for (u, unit) in row.units.into_iter().enumerate() {
+        p.rect_filled(unit, 0.0, tc(0x1E1E1E, 0xF0F0F0));
+        let h = Lay { x0: unit.min.x, y0: unit.min.y, k: 1.0 };
+        let on = app.px.fxx.mfx.units[u].on;
+        p.text(h.r(10.5, 3.0, 42.5, 24.0).left_center(), Align2::LEFT_CENTER, format!("MFX{}", u + 1), bold(12.5), tc(0x878787, 0x000000).c());
         for (i, upper) in [false, true].into_iter().enumerate() {
             let deck = u + if upper { 2 } else { 0 };
             let lit = app.prefs.fx.mfx.upper[u] == upper;
-            let resp = small(ui, h.r(64.0 + i as f32 * 20.0, 3.0, 18.0, 18.0), ("mfxdeck", u, i), &format!("{}", deck + 1), lit, !upper || four);
-            if resp.clicked() && (!upper || four) && !lit && !app.px.fxx.mfx.units[u].on {
+            let enabled = !on && (!upper || four);
+            let rect = h.r(64.0 + i as f32 * 20.0, 6.0, 18.0, 18.0);
+            let resp = small(ui, rect, ("mfxdeck", u, i), &format!("{}", deck + 1), lit, enabled);
+            if tip(resp, app, "Sets the deck to apply MERGE FX.").clicked() && enabled && !lit {
                 app.prefs.fx.mfx.upper[u] = upper;
                 app.save_prefs();
             }
         }
         let sel = app.prefs.fx.mfx.select[u].min(3) as usize;
-        let sr = h.r(120.0, 3.0, 86.0, 18.0);
-        let sresp = ui.interact(sr, ui.id().with(("mfxsel", u)), Sense::click());
-        p.rect_filled(sr, 2.0, crate::ui_feel::hl(&sresp, BTN.c(), lighten(BTN.c())));
-        p.text(pos2(sr.min.x + 6.0, sr.center().y), Align2::LEFT_CENTER, format!("MERGE FX {}", sel + 1), caps(9.0), WHITE.c());
-        crate::icons_player::chevron_down(&p, pos2(sr.max.x - 8.0, sr.center().y + 0.5), 1.0, WHITE.c());
-        let names: Vec<String> = (0..4).map(|i| format!("MERGE FX {}   {}", i + 1, mfx::PRESETS[app.prefs.fx.mfx.preset[i].min(7) as usize].0)).collect();
-        crate::ui_browser::dropdown(ui, &sresp, &format!("mfxselpop{u}"), |ui| {
-            for (i, n) in names.iter().enumerate() {
-                if ui.selectable_label(sel == i, n).clicked() {
+        let button = h.r(120.0, 6.0, 70.0, 18.0);
+        let bresp = ui.interact(button, ui.id().with(("mfxon", u)), Sense::click());
+        let bg = if on { BLUE.c() } else { crate::ui_feel::hl(&bresp, BTN.c(), lighten(BTN.c())) };
+        p.rect_filled(button, egui::CornerRadius { nw: 2, sw: 2, ..Default::default() }, bg);
+        p.text(button.center(), Align2::CENTER_CENTER, format!("MERGE FX {}", sel + 1), caps(9.0), if on { egui::Color32::WHITE } else { WHITE.c() });
+        if tip(bresp, app, "Switch MERGE FX on or off. Shift-click to cancel.").clicked() {
+            mfx::toggle(app, u, ui.input(|i| i.modifiers.shift));
+        }
+        let arrow = h.r(190.0, 6.0, 16.0, 18.0);
+        let resp = ui.interact(arrow, ui.id().with(("mfxsel", u)), Sense::click());
+        p.rect_filled(arrow, egui::CornerRadius { ne: 2, se: 2, ..Default::default() }, crate::ui_feel::hl(&resp, BTN.c(), lighten(BTN.c())));
+        crate::icons_player::chevron_down(&p, arrow.center(), 0.85, WHITE.c());
+        let resp = tip(resp, app, "Select the MERGE FX type.");
+        crate::ui_browser::dropdown(ui, &resp, &format!("mfxselpop{u}"), |ui| {
+            for i in 0..4 {
+                if ui.selectable_label(sel == i, format!("MERGE FX {}", i + 1)).clicked() {
                     app.prefs.fx.mfx.select[u] = i as u8;
                     app.save_prefs();
                     ui.memory_mut(|m| m.close_popup());
                 }
             }
         });
-        let on = app.px.fxx.mfx.units[u].on;
-        let or = h.r(212.0, 3.0, 44.0, 18.0);
-        let oresp = ui.interact(or, ui.id().with(("mfxon", u)), Sense::click());
-        let busy = app.px.fxx.mfx.units[u].phase_on && !on;
-        p.rect_filled(or, 2.0, if on { BLUE.c() } else if busy { hex(0x1E468C) } else { crate::ui_feel::hl(&oresp, BTN.c(), lighten(BTN.c())) });
-        p.text(or.center(), Align2::CENTER_CENTER, "ON", caps(9.0), WHITE.c());
-        if oresp.on_hover_text("MERGE FX ON/OFF (Shift + click: cancel)").clicked() {
-            let shift = ui.input(|i| i.modifiers.shift);
-            mfx::toggle(app, u, shift);
-        }
-        let kv = app.px.fxx.mfx.units[u].knob;
-        if let Some(v) = fx_knob(ui, h.r(266.0, 1.0, 22.0, 22.0).center(), ("mfxknob", u), 0.5 + 0.5 * kv, 0.5, true) {
-            if on {
-                app.px.fxx.mfx.units[u].knob = (v - 0.5) * 2.0;
+        let unit = &mut app.px.fxx.mfx.units[u];
+        let kc = h.r(224.0, 3.0, 24.0, 24.0).center();
+        if unit.on {
+            if let (Some(v), _) = fx_knob_r(ui, kc, 9.6, ("mfxknob", u), 0.5 + 0.5 * unit.knob, 0.5, true) {
+                unit.knob = (v - 0.5) * 2.0;
             }
+        } else {
+            // The parameter resets to its midpoint and stops accepting drags when switched off.
+            paint_fx_knob(&p, kc, 9.6, 0.5, true, gy(0x323232), OFF.c());
         }
-        let comps = app.prefs.fx.mfx.comps[sel];
-        p.text(pos2(h.r(296.0, 0.0, 1.0, 24.0).min.x, r.center().y), Align2::LEFT_CENTER, format!("{} + {}", mfx::name(comps[0]), mfx::name(comps[1])), FontId::proportional(8.5), DIM2.c());
     }
-    // Sample volume (-12 .. +12 dB) and the settings.
+
+    let v = row.volume;
     let vol = app.prefs.fx.mfx.volume;
-    p.text(l.r(1092.0, 0.0, 60.0, 24.0).center(), Align2::CENTER_CENTER, "SAMPLE VOL", caps(8.0), WHITE.c());
-    if let Some(v) = fx_knob(ui, l.r(1160.0, 1.0, 22.0, 22.0).center(), "mfxvol", (vol + 12.0) / 24.0, 0.5, true) {
-        app.prefs.fx.mfx.volume = ((v * 24.0 - 12.0) * 10.0).round() / 10.0;
+    p.text(v.left_center() + vec2(73.0, 0.0), Align2::RIGHT_CENTER, "SAMPLE VOL", caps(9.0), WHITE.c());
+    p.hline(v.min.x + 78.0..=v.min.x + 84.0, v.center().y - 0.5, Stroke::new(1.0_f32, WHITE));
+    if let Some(value) = fx_knob(ui, v.left_center() + vec2(97.0, 0.0), "mfxvol", (vol + 12.0) / 24.0, 0.5, true) {
+        app.prefs.fx.mfx.volume = ((value * 24.0 - 12.0) * 10.0).round() / 10.0;
         app.px.fxx.pending.get_or_insert_with(std::time::Instant::now);
     }
-    p.text(l.r(1186.0, 0.0, 48.0, 24.0).center(), Align2::CENTER_CENTER, format!("{vol:+.1}dB"), bold(8.5), WHITE.c());
-    let gr = l.r(1251.0, 3.0, 18.0, 18.0);
+    p.text(v.right_center() - vec2(22.5, 0.0), Align2::CENTER_CENTER, format!("{vol:+.1}dB"), bold(8.5), WHITE.c());
+    let gr = row.settings;
     let gresp = ui.interact(gr, ui.id().with("mfxsettings"), Sense::click());
-    p.rect_filled(gr, 2.0, crate::ui_feel::hl(&gresp, BTN.c(), lighten(BTN.c())));
-    let c = gr.center();
-    p.circle_stroke(c, 3.2, Stroke::new(1.6_f32, WHITE));
-    for i in 0..6 {
-        let a = i as f32 * std::f32::consts::TAU / 6.0;
-        p.line_segment([c + vec2(a.cos(), a.sin()) * 4.0, c + vec2(a.cos(), a.sin()) * 5.6], Stroke::new(1.6_f32, WHITE));
-    }
+    let bg = crate::ui_feel::hl(&gresp, BTN.c(), lighten(BTN.c()));
+    p.rect_filled(gr, 2.0, bg);
+    crate::icons_player::gear(&p, gr.center(), 0.86, WHITE.c(), bg);
     crate::ui_browser::dropdown(ui, &gresp, "mfxsettingspop", |ui| {
         // "MERGE FX Settings": for each of MERGE FX 1..4 a preset and its four parts.
         ui.set_min_width(640.0);
@@ -1172,8 +1178,9 @@ pub fn selftest_steps(app: &App) -> Vec<(&'static str, egui::Pos2, egui::Pos2)> 
     let k = 1512.0 / 1280.0;
     let top = 28.0 + 3.0;
     let (y1, y2, ya, cy) = (top + 11.0, top + 37.0, top + 16.0, 28.0 + 66.0);
-    // (MERGE FX's row sits under the CFX row.)
-    let my = cy + MFX_ROW_H;
+    // MFX positions are absolute points within each half of the window.
+    let my = 28.0 + 1.0 + panel_height((true, true)) + 15.0;
+    let mfx = |x: f32| (pos2(x, my), pos2(x, my));
     let p = |x: f32, y: f32| (pos2(x * k, y), pos2(x * k, y));
     let st = |n: &'static str, (a, b): (egui::Pos2, egui::Pos2)| (n, a, b);
     let pad = |i: usize| { let c = app.px.fxx.pad.rects[0][i].center(); (c, c) };
@@ -1214,19 +1221,19 @@ pub fn selftest_steps(app: &App) -> Vec<(&'static str, egui::Pos2, egui::Pos2)> 
         // MERGE FX: enabled in Preferences, its row shown; unit 1 (deck 1, MERGE FX 1 = SNARE
         // RISER) on, the knob up, off again: release (2.5 s), drop, deck 1 stops.
         st("FXCALL:mfx enabled and its row shown", p(0.0, 0.0)),
-        st("MERGE FX unit 1 ON", p(234.0, my)),
-        ("MERGE FX unit 1 knob to the right", pos2(277.0 * k, my), pos2(277.0 * k, my - 50.0)),
+        st("MERGE FX unit 1 ON", mfx(155.0)),
+        ("MERGE FX unit 1 knob to the right", pos2(236.0, my), pos2(236.0, my - 50.0)),
         st("FXCALL:wait while it builds", p(0.0, 0.0)),
         st("PAD FX pad 5 while MERGE FX is on (refused)", pad(4)),
-        st("MERGE FX unit 1 OFF (release starts)", p(234.0, my)),
+        st("MERGE FX unit 1 OFF (release starts)", mfx(155.0)),
         st("FXCALL:wait 1 (release)", p(0.0, 0.0)),
         st("FXCALL:wait 2 (release)", p(0.0, 0.0)),
         st("FXCALL:wait 3 (release)", p(0.0, 0.0)),
         st("FXCALL:wait 4 (drop: deck 1 stopped)", p(0.0, 0.0)),
         st("FXCALL:wait 5 (at rest)", p(0.0, 0.0)),
         st("FXCALL:play deck 1 again", p(0.0, 0.0)),
-        st("MERGE FX unit 1 ON again", p(234.0, my)),
-        st("FXCALL:cancel unit 1 (Shift + ON)", p(0.0, 0.0)),
+        st("MERGE FX unit 1 ON again", mfx(155.0)),
+        st("MERGE FX cancel unit 1 (Shift + ON)", mfx(155.0)),
         st("FXCALL:wait 6 (cancelled: no drop)", p(0.0, 0.0)),
     ]
 }
@@ -1245,15 +1252,12 @@ pub fn selftest_call(app: &mut App, name: &str, f: u32, raw: &mut egui::RawInput
             app.px.pad_mode[0] = crate::ui_padfx::PAD_FX;
         } else if name.contains("mfx enabled") {
             app.prefs.fx.mfx.enabled = true;
-            app.px.fxx.mfx.show = true;
         } else if name.contains("play deck 1") {
             app.with_deck(0, |a| {
                 if !a.player.state.lock().playing {
                     a.play_pause();
                 }
             });
-        } else if name.contains("cancel unit 1") {
-            crate::mfx::toggle(app, 0, true);
         }
     }
     if f == 30 {
@@ -1304,6 +1308,31 @@ pub fn selftest_state(app: &App) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_strip_follows_every_effect_layout_at_full_width() {
+        for width in [1024.0, 1280.0, 1512.0, 1513.0, 1728.0] {
+            let area = Rect::from_min_size(pos2(9.0, 28.0), vec2(width, 700.0));
+            for (rows, height) in [((true, true), 79.0), ((true, false), 77.0), ((false, true), 77.0)] {
+                let (fx, merge) = panel_rects(area, rows, true);
+                assert_eq!(fx.top(), 29.0);
+                assert_eq!(fx.height(), height);
+                assert_eq!(panel_rects(area, rows, false), (fx, None));
+                let strip = merge.unwrap();
+                assert_eq!(strip.min, fx.left_bottom());
+                assert_eq!(strip.size(), vec2(width, 33.0));
+                let m = MergeStrip::new(strip);
+                assert_eq!(m.units[0].left(), area.left());
+                assert_eq!(m.units[0].height(), 30.0);
+                assert_eq!(m.units[1].width(), m.units[0].width());
+                assert_eq!(m.units[1].left() - m.units[0].right(), 2.0);
+                assert_eq!(m.units[1].left() - strip.left(), (width / 2.0).floor() + 1.0);
+                assert_eq!(m.volume.left(), area.right() - 196.0);
+                assert_eq!(m.settings.min, strip.right_top() + vec2(-29.0, 6.0));
+                assert!(m.units[1].left() + 248.0 < m.volume.left());
+            }
+        }
+    }
 
     #[test]
     fn the_panels_choices_survive_a_round_trip() {

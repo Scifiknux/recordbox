@@ -38,6 +38,7 @@ candle-core = "0.9"
 candle-nn = "0.9"
 sha2 = "0.10"
 ureq = "2"
+tempfile = "3"
 # Clipboard text for Edit > Paste (already in the tree through egui).
 arboard = { version = "3", default-features = false }
 # Library backup archives (stored entries only: the database is small and audio/artwork
@@ -60,7 +61,8 @@ objc2 = "0.6"
 objc2-foundation = "0.3"
 
 [dev-dependencies]
-tempfile = "3"
+# Process CPU and peak memory in the offline analysis benchmarks.
+libc = "0.2"
 
 [profile.dev]
 opt-level = 2

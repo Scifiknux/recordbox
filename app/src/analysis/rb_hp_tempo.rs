@@ -423,17 +423,7 @@ pub(crate) mod oracle_tests {
         if all.is_empty() {
             return;
         }
-        #[repr(C)]
-        struct Rusage([i64; 18]);
-        extern "C" {
-            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-        }
-        let cpu = || {
-            let mut r = Rusage([0; 18]);
-            unsafe { getrusage(0, &mut r) };
-            let us = |i: usize| (r.0[i + 1] & 0xffff_ffff) as f64 * 1e-6 + r.0[i] as f64;
-            us(0) + us(2)
-        };
+        let cpu = || crate::analysis::process_usage().0;
         let (mut n, mut same, mut grid_same, mut fell) = (0, 0, 0, 0);
         let (mut t_mine, mut t_rb, mut w_mine) = (0f64, 0f64, 0f64);
         for (name, d) in &all {

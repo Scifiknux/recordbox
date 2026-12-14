@@ -942,18 +942,8 @@ pub(crate) mod stage_tests {
 
 #[cfg(test)]
 mod reference_benchmark {
-    #[repr(C)]
-    struct Rusage([i64; 18]);
-    extern "C" {
-        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-    }
-    /// User + system CPU seconds of the whole process (`getrusage(RUSAGE_SELF)`; timeval is
-    /// 16 bytes on macOS: seconds, then microseconds in the low 32 bits).
     fn process_cpu() -> f64 {
-        let mut r = Rusage([0; 18]);
-        unsafe { getrusage(0, &mut r) };
-        let us = |i: usize| (r.0[i + 1] & 0xffff_ffff) as f64 * 1e-6 + r.0[i] as f64;
-        us(0) + us(2)
+        crate::analysis::process_usage().0
     }
 
     /// End to end against rekordbox's stored high precision grids, exact in rekordbox's own units:

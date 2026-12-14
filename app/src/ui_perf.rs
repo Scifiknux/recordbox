@@ -43,12 +43,8 @@ pub fn performance(app: &mut App, ui: &mut Ui) {
     let full = ui.max_rect();
     let p = ui.painter().clone();
     p.rect_filled(full, 0.0, BG);
-    let (l, mut t) = (full.min.x, full.min.y);
-    // The FX panel, when shown, sits above the waveforms.
-    if app.prefs.perf_fx {
-        crate::ui_fx::panel(app, ui, Rect::from_min_size(pos2(l, t), vec2(full.width(), crate::ui_fx::fx_h(app) - 1.0)));
-        t += crate::ui_fx::fx_h(app);
-    }
+    let l = full.min.x;
+    let t = lay::effect_panels(app, ui, full);
     // Two decks (2Deck Horizontal) or four (4Deck Horizontal: decks 1 and 3 on the left, 2 and
     // 4 on the right, the mixer's four strips between, in rekordbox's order 3, 1, 2, 4).
     // Where the pieces sit: `ui_perf_layouts::frame` (measured at 1512 pt: the waveforms take

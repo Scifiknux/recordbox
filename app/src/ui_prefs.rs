@@ -61,7 +61,7 @@ fn tabs_of(page: u8, mode: Mode) -> &'static [&'static str] {
 }
 
 /// Every setting by name, for the search field: (page, tab, name).
-const SETTINGS: [(u8, &str, &str); 179] = [
+const SETTINGS: &[(u8, &str, &str)] = &[
     (7, "Effect", "Apply CFX to Sampler using MIC COLOR control knob."),
     (7, "Sampler", "SLOT"),
     (7, "Sampler", "Do not overwrite the loaded Slot."),
@@ -117,6 +117,7 @@ const SETTINGS: [(u8, &str, &str); 179] = [
     (1, "Track Analysis", "BPM Range"),
     (1, "Track Analysis", "BPM / Grid"),
     (1, "Track Analysis", "KEY"),
+    (1, "Track Analysis", "Key analysis - Enhanced (beta)"),
     (1, "Track Analysis", "Phrase"),
     (1, "Track Analysis", "Vocal"),
     (1, "Track Analysis", "Auto Analysis"),
@@ -251,7 +252,7 @@ pub fn search_settings(q: &str, mode: Mode) -> Vec<(u8, usize, String)> {
         return vec![];
     }
     let mut v = vec![];
-    for (page, tab, name) in SETTINGS {
+    for &(page, tab, name) in SETTINGS {
         if !name.to_lowercase().contains(&q) || !rb::categories(mode).contains(&page) {
             continue;
         }
@@ -662,6 +663,13 @@ fn reset_row(app: &mut App, ui: &mut Ui) {
                     let mode = prefs_mode(app);
                     crate::ui_prefs_keys::reset_current(&mut app.prefs, mode);
                 } else {
+                    // Restore keys and cancel a pending download before resetting the preference.
+                    crate::key_nn_app::set_mode(app, 0);
+                    if app.prefs.key_nn.enhanced() {
+                        // The database rejected the switch. Leave preferences consistent with the keys.
+                        app.dialogs.ext.reset_ask = None;
+                        return;
+                    }
                     app.prefs = reset_prefs(&app.prefs);
                     crate::prefs_ext::set_stream_opts(&app.prefs);
                     let _ = app.player.switch_device(app.prefs.audio_device.as_deref());
@@ -1049,6 +1057,7 @@ fn page_analysis(app: &mut App, ui: &mut Ui, tab: usize) {
         if kit::toggle_off(ui, "Write the value to the ID3 tag", why) {
             app.toast(why);
         }
+        crate::key_nn_app::prefs_rows(app, ui);
     });
     card(ui, "Auto Gain (recordbox)", |ui| {
         kit::block(ui, |ui| {
@@ -1575,12 +1584,15 @@ mod tests {
         assert_eq!(hits, vec![(5, 0, "Buffer size".to_string())]);
         assert!(search_settings("WAVEFORM", ex).len() >= 5, "search ignores case");
         assert!(search_settings("zzzz", ex).is_empty());
+        for mode in [Mode::Export, Mode::Performance] {
+            assert_eq!(search_settings("enhanced", mode), vec![(1, 0, "Key analysis - Enhanced (beta)".to_string())]);
+        }
         // A page that exists only in Performance mode is found only there.
         assert!(search_settings("needle lock", ex).is_empty());
         assert_eq!(search_settings("needle lock", Mode::Performance), vec![(7, 0, "Needle Lock".to_string())]);
         assert!(search_settings("Play/Pause", Mode::Performance).iter().any(|h| h.0 == 3));
         // Every indexed setting points at a tab that exists in some mode.
-        for (page, tab, name) in SETTINGS {
+        for &(page, tab, name) in SETTINGS {
             assert!([Mode::Export, Mode::Performance].iter().any(|m| rb::categories(*m).contains(&page) && tabs_of(page, *m).contains(&tab)), "{name}: {page} > {tab}");
         }
     }

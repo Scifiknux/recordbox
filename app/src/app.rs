@@ -400,6 +400,8 @@ pub struct Prefs {
     pub stem_waveform: bool,
     /// Stem export (Extensions > STEMS > Stem Export; stem_export.rs).
     pub stemx: crate::stem_export::StemExportPrefs,
+    /// Enhanced (beta) key analysis, recordbox's own (key_nn_app.rs).
+    pub key_nn: crate::key_nn_app::KeyNnPrefs,
     /// The settings of rekordbox's Preferences that came with the full window (prefs_rb.rs).
     pub rb: crate::prefs_rb::RbPrefs,
 }
@@ -842,6 +844,7 @@ impl Default for Prefs {
             stem_reset_on_load: true,
             stem_waveform: true,
             stemx: Default::default(),
+            key_nn: Default::default(),
             delete_device_tracks: false,
             // rekordbox's standard: gain = -10 - integrated loudness.
             target_lufs: -10.0,
@@ -1219,6 +1222,8 @@ pub struct App {
     pub edit: crate::ui_edit::EditState,
     /// Stem export: the exports in progress and the first-export pop-up (stem_export.rs).
     pub stemx: crate::stem_export::StemExport,
+    /// Enhanced (beta) key analysis: both keys per track, the model download (key_nn_app.rs).
+    pub keynn: crate::key_nn_app::KeyNnState,
 }
 
 impl App {
@@ -1341,6 +1346,7 @@ impl App {
             midi: Default::default(),
             edit: Default::default(),
             stemx: Default::default(),
+            keynn: Default::default(),
         };
         app.menu = crate::menus::build();
         crate::ui_edit::attach_menu(&mut app);
@@ -1775,7 +1781,7 @@ impl App {
     pub fn analysis_settings(&self) -> AnalysisSettings {
         let (lo, hi) = BPM_RANGES[self.prefs.bpm_range.min(BPM_RANGES.len() - 1)];
         crate::analysis::rb_hp::set_mode(self.prefs.high_precision_grid, self.prefs.hp.mode);
-        AnalysisSettings { bpm_min: lo, bpm_max: hi, do_grid: self.prefs.analyze_grid, do_key: self.prefs.analyze_key, target_lufs: self.prefs.target_lufs, dynamic: self.analysis_dynamic(), vocal: self.prefs.vocal_analysis }
+        AnalysisSettings { bpm_min: lo, bpm_max: hi, do_grid: self.prefs.analyze_grid, do_key: self.prefs.analyze_key, target_lufs: self.prefs.target_lufs, dynamic: self.analysis_dynamic(), vocal: self.prefs.vocal_analysis, key_nn: crate::key_nn_app::analysis_flag(self) }
     }
 
     // ------------------------------------------------------------------ loading
@@ -1810,7 +1816,11 @@ impl App {
         }
         self.index = self.tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
         self.list_dirty = true;
+        crate::key_nn_app::refresh(self);
         if !replaced.is_empty() {
+            for &id in &replaced {
+                crate::key_nn_app::forget(self, id);
+            }
             // Waveform and gain are measured again; the grid (possibly edited by hand, and a tag
             // edit in another program also changes the size) is kept for the user to check.
             self.toast(format!("{} audio file(s) changed on disk since they were analysed. Their waveforms are being measured again; check their beat grids.", replaced.len()));
@@ -2324,7 +2334,8 @@ impl App {
     /// mix without its drums (the drums stem subtracted), which agrees with rekordbox more
     /// often; otherwise with the ordinary analysis.
     pub fn analyze_key_tracks(&mut self, ids: &[i64]) {
-        let stems_ok = crate::stems::CATALOG.iter().any(crate::stems::model_ready) && self.stem.hw.as_ref().map(|h| h.gpu).unwrap_or(false);
+        // (With Enhanced key analysis on, the network decides: the ordinary analysis below.)
+        let stems_ok = !self.prefs.key_nn.enhanced() && crate::stems::CATALOG.iter().any(crate::stems::model_ready) && self.stem.hw.as_ref().map(|h| h.gpu).unwrap_or(false);
         // Locked tracks keep their key (Analysis Lock).
         let ids: Vec<i64> = ids.iter().copied().filter(|id| self.track(*id).map(|t| !(t.grid_locked && t.analyzed == 1)).unwrap_or(false)).collect();
         let ids = &ids[..];
@@ -2371,8 +2382,12 @@ impl App {
         let finished = *done >= *n;
         let total = *n;
         for (id, key) in results {
-            if key >= 0 && self.track(id).map(|t| t.key != key || t.key_manual).unwrap_or(false) {
+            if key >= 0 && self.track(id).is_some_and(|t| !t.grid_locked) {
+                crate::key_nn_app::forget(self, id);
                 if let Some(t) = self.track_mut(id) {
+                    if t.key == key && t.key_text.is_empty() && !t.key_manual {
+                        continue;
+                    }
                     t.set_key(key);
                     t.key_manual = false;
                 }
@@ -3255,6 +3270,11 @@ impl App {
         let had_analysis = self.db.wave(id).is_some();
         let keep_tag_key = self.prefs.keep_tag_key;
         let key_requested = self.key_requested.remove(&id);
+        // Enhanced (beta) key analysis: both keys are kept (recorded at the end); the preference
+        // picks the one shown.
+        let key_nn_rec = r.as_ref().ok().and_then(|x| x.key_nn.map(|n| (x.key, n)));
+        let key_nn_prefs = self.prefs.key_nn.clone();
+        let mut key_nn_applied = false;
         let mut locked_peak: Option<f32> = None;
         let Some(t) = self.track_mut(id) else { return };
         match r {
@@ -3281,9 +3301,11 @@ impl App {
                 let keep_grid = t.grid_locked || existing_grid.is_some();
                 // A key the user set (or one from an imported library) is only replaced when the
                 // track had no key, or on its first analysis when the key came from tags.
-                if res.key >= 0 && (key_requested || (!t.key_manual && (t.key < 0 || (first_analysis && !keep_grid && !keep_tag_key)))) {
+                let res_key = crate::key_nn_app::chosen_key(&key_nn_prefs, res.key, res.key_nn);
+                if !t.grid_locked && (0..24).contains(&res_key) && (key_requested || (!t.key_manual && (t.key < 0 || (first_analysis && !keep_grid && !keep_tag_key)))) {
                     // Analyze Key asked for it explicitly: replaces even a chosen key.
-                    t.set_key(res.key);
+                    t.set_key(res_key);
+                    key_nn_applied = true;
                     if key_requested {
                         t.key_manual = false;
                     }
@@ -3366,6 +3388,11 @@ impl App {
         }
         if let Some(pk) = locked_peak.filter(|p| *p > 0.0) {
             let _ = self.db.set_peak(id, pk);
+        }
+        if let Some((rb, nn)) = key_nn_rec {
+            crate::key_nn_app::record(self, id, rb, nn, key_nn_applied);
+        } else if key_nn_applied {
+            crate::key_nn_app::forget(self, id);
         }
         // Analysis results are not user edits: keep them off the undo stack.
         self.save_track_quiet(id);

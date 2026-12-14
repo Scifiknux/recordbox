@@ -1758,16 +1758,26 @@ pub(crate) fn deck_at(app: &mut App, ui: &mut Ui, dr: Rect, n: u8, d: Dk) {
     app.with_deck(n, |app| crate::ui_player2::drop_to_load(app, ui, dr));
 }
 
+/// MainComponent::showOptionPanel places two sibling panels before the player.
+/// The 1 pt inset belongs to the Performance area, even when both panels are hidden.
+pub(crate) fn effect_panels(app: &mut App, ui: &mut Ui, full: Rect) -> f32 {
+    if !app.prefs.perf_fx || !panel_enabled(app, 0) {
+        return full.min.y;
+    }
+    let (fx, merge) = crate::ui_fx::panel_rects(full, app.prefs.rb.fx_rows(), app.prefs.fx.mfx.enabled);
+    crate::ui_fx::panel(app, ui, fx);
+    if let Some(strip) = merge {
+        crate::ui_fx::mfx_row(app, ui, strip);
+    }
+    merge.unwrap_or(fx).max.y - 1.0
+}
+
 /// The FX panel above a layout and the sampler panel under it, as the horizontal layouts have
 /// them. Returns the area left for the layout.
 pub(crate) fn panels(app: &mut App, ui: &mut Ui) -> Rect {
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, BG);
-    let mut t = full.min.y;
-    if app.prefs.perf_fx && panel_enabled(app, 0) {
-        crate::ui_fx::panel(app, ui, Rect::from_min_size(pos2(full.min.x, t), vec2(full.width(), crate::ui_fx::fx_h(app) - 1.0)));
-        t += crate::ui_fx::fx_h(app);
-    }
+    let t = effect_panels(app, ui, full);
     let sampler_h = if app.prefs.perf_sampler && panel_enabled(app, 2) { crate::ui_sampler::SAMPLER_H } else { 0.0 };
     app.sampler_poll();
     if sampler_h > 0.0 {

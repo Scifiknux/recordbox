@@ -93,9 +93,9 @@ pub fn judge_hendou(sr: i32, list: &[BeatInfo], bpm: f32, total: i32, low: Optio
     (n as f64) * (max * mean) < 2.0e15
 }
 
-/// Test builds: a list of beat positions that replaces the varied list just before the final
-/// check, as the harness's RB_INJECT does in rekordbox's routine (entry i keeps the other fields
-/// of the varied pass' entry min(i, n - 1)).
+// Test builds: a list of beat positions that replaces the varied list just before the final
+// check, as the harness's RB_INJECT does in rekordbox's routine (entry i keeps the other fields
+// of the varied pass' entry min(i, n - 1)).
 #[cfg(test)]
 thread_local! {
     pub static INJECT: std::cell::RefCell<Option<Vec<i32>>> = const { std::cell::RefCell::new(None) };

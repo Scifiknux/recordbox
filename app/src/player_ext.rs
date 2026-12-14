@@ -2066,17 +2066,24 @@ impl App {
         let flags = shot_flags();
         let has = |f: &str| flags.iter().any(|x| x == f);
         let button = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
-        // PREPDECK_SHOT_CLICK=x,y (window points; ",r" for the right button): one click at
-        // frame 100, to open a menu or press a button for the picture.
+        // PREPDECK_SHOT_CLICK=x,y (window points, optional ",r" for a right click).
+        // A second point after "|" picks an item from the first click's menu.
         if let Ok(v) = std::env::var("PREPDECK_SHOT_CLICK") {
-            let parts: Vec<&str> = v.split(',').collect();
-            if let (Some(Ok(x)), Some(Ok(y))) = (parts.first().map(|s| s.trim().parse::<f32>()), parts.get(1).map(|s| s.trim().parse::<f32>())) {
-                let b = if parts.get(2).map(|s| s.trim() == "r").unwrap_or(false) { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
-                match frame {
-                    98 => raw.events.push(egui::Event::PointerMoved(egui::pos2(x, y))),
-                    100 => raw.events.push(button(egui::pos2(x, y), b, true)),
-                    101 => raw.events.push(button(egui::pos2(x, y), b, false)),
-                    _ => {}
+            let target = match frame {
+                98 | 100 | 101 => v.split('|').next(),
+                114 | 116 | 117 => v.split('|').nth(1),
+                _ => None,
+            };
+            if let Some(target) = target {
+                let mut parts = target.split(',').map(str::trim);
+                if let (Some(Ok(x)), Some(Ok(y))) = (parts.next().map(str::parse::<f32>), parts.next().map(str::parse::<f32>)) {
+                    let pos = egui::pos2(x, y);
+                    let b = if parts.next() == Some("r") { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+                    raw.events.push(match frame {
+                        98 | 114 => egui::Event::PointerMoved(pos),
+                        100 | 116 => button(pos, b, true),
+                        _ => button(pos, b, false),
+                    });
                 }
             }
         }

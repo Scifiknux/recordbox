@@ -18,6 +18,8 @@ pub struct AnalysisSettings {
     pub dynamic: bool,
     /// Vocal detection (rekordbox's, `vocal_rb`), Preferences > Analysis > Vocal.
     pub vocal: bool,
+    /// Enhanced (beta) key analysis (recordbox's own, `key_nn.rs`): the network's key as well.
+    pub key_nn: bool,
 }
 
 pub mod dynamic;
@@ -29,7 +31,7 @@ pub mod rb_beat1;
 
 impl Default for AnalysisSettings {
     fn default() -> Self {
-        AnalysisSettings { bpm_min: 70.0, bpm_max: 180.0, do_grid: true, do_key: true, target_lufs: -10.0, dynamic: false, vocal: true }
+        AnalysisSettings { bpm_min: 70.0, bpm_max: 180.0, do_grid: true, do_key: true, target_lufs: -10.0, dynamic: false, vocal: true, key_nn: false }
     }
 }
 
@@ -61,6 +63,9 @@ pub struct AnalysisResult {
     pub peak: f32,
     /// Vocal levels 0–4 per 1024 samples at 22,050 Hz (`vocal_rb`), when detected.
     pub vocal: Option<Vec<u8>>,
+    /// The Enhanced (beta) key, when it was asked for and the model is there (`key` stays the
+    /// rekordbox-compatible one).
+    pub key_nn: Option<crate::key_nn::NnKey>,
 }
 
 /// `PREPDECK_BEAT=own`: use recordbox's own tempo/grid estimator instead of the port of
@@ -74,6 +79,9 @@ pub fn analyze_file(path: &str, s: &AnalysisSettings) -> Result<AnalysisResult> 
     let mut r = analyze_decoded(&dec, &AnalysisSettings { vocal: false, ..s.clone() });
     if s.vocal {
         r.vocal = crate::vocal_rb::analyse_file(path, Some(&dec));
+    }
+    if s.key_nn && s.do_key {
+        r.key_nn = crate::key_nn::detect_file(path, &dec);
     }
     Ok(r)
 }
@@ -92,7 +100,7 @@ pub fn analyze_decoded(orig: &Decoded, s: &AnalysisSettings) -> AnalysisResult {
     // No measurement stays unavailable (NaN), never a usable 0 dB or an infinite gain.
     let gain_db = if lufs.is_finite() { (s.target_lufs - lufs).clamp(-24.0, 24.0) as f32 } else { f32::NAN };
     let vocal = if s.vocal { crate::vocal_rb::analyse(dec) } else { None };
-    AnalysisResult { duration: orig.duration(), raw_samples: orig.raw_frames as u64, sample_rate: orig.sr, bpm, grid, key, wave, gain_db, peak, vocal }
+    AnalysisResult { duration: orig.duration(), raw_samples: orig.raw_frames as u64, sample_rate: orig.sr, bpm, grid, key, wave, gain_db, peak, vocal, key_nn: None }
 }
 
 /// Tempo and grid exactly as `analyze_decoded` makes them (standard analysis, then the high
@@ -1161,4 +1169,15 @@ mod edge_input_tests {
         let a = analyze_decoded(&dec(anti), &s);
         assert!(a.gain_db.is_finite());
     }
+}
+
+/// Process CPU seconds and peak resident bytes for the offline benchmark tests.
+#[cfg(test)]
+pub(crate) fn process_usage() -> (f64, i64) {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage fills this platform's rusage on success.
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) }, 0);
+    let usage = unsafe { usage.assume_init() };
+    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+    (seconds(usage.ru_utime) + seconds(usage.ru_stime), usage.ru_maxrss)
 }

@@ -2501,6 +2501,7 @@ pub(crate) fn draw_cell(app: &mut App, ui: &mut Ui, c: Col, t: &Track, r: Rect, 
             } else {
                 txt(t.key_label(app.prefs.key_alnum))
             }
+            crate::key_nn_app::key_cell_tip(app, ui, t, r);
         }
         Col::DateAdded => txt(t.date_added.get(..10).unwrap_or(&t.date_added).to_string()),
         Col::Color => {
