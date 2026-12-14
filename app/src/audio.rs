@@ -1505,8 +1505,20 @@ pub fn render_deck_cue(s: &mut PlayState, out: &mut [f32], cue: &mut [f32], chan
     let cue_gain = if cue.len() * channels.max(1) >= out.len() * 2 { s.cue_gain * s.gain } else { 0.0 };
     // Groove Circuit: this deck's DRUM SWAP slots (and its drums under DRUM RELEASE FX).
     let gc = crate::groove::deck_block(s, &audio, speed, &mut stem_target, out.len() / channels.max(1), rate);
-    let left = if s.dk.jog_left.is_finite() { &mut s.dk.jog_left } else { &mut s.dk.wave_left };
+    let counted = s.dk.jog_left.is_finite();
+    let left = if counted { &mut s.dk.jog_left } else { &mut s.dk.wave_left };
     let limited = matches!(jog, Jog::Speed(_)) && left.is_finite();
+    // A short pointer interval can ask for the entire remaining scratch
+    // in the first few samples. Spread it over this buffer to avoid an
+    // audible stop partway through. A counted platter still follows the
+    // controller's exact speed and distance.
+    let target = if limited && !searching && !counted {
+        let frames = (out.len() / channels.max(1)).max(1);
+        let limit = left.abs() / (frames as f64 * step);
+        target.clamp(-limit, limit)
+    } else {
+        target
+    };
     for (fi, f) in out.chunks_mut(channels).enumerate() {
         // Hold once the platter or the waveform has travelled its distance.
         let target = if limited && *left * target <= 0.0 { 0.0 } else { target };

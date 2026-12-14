@@ -121,11 +121,13 @@ pub struct Engine {
     /// Signed source frames left in a waveform drag. Kept separate so
     /// jog_left stays NaN while the pointer owns the platter.
     pub wave_left: f64,
+    /// Recent interval between pointer samples during this drag, in seconds.
+    pub wave_dt: f64,
 }
 
 impl Default for Engine {
     fn default() -> Self {
-        Engine { reverse: false, slip_reverse: false, slip_return: false, jog: Jog::None, start_ms: 1.0, stop_ms: 1.0, bend_slope: 0.0, bend_acc: 0.0, warp: None, scan_grain: 0.0, sync_rate: 1.0, route: 255, xf: [1.0; 2], vel: 0.0, arm_loop: None, eqsw: EqSwitch::default(), nxs: NxsSteps::default(), jog_left: f64::NAN, wave_left: f64::NAN }
+        Engine { reverse: false, slip_reverse: false, slip_return: false, jog: Jog::None, start_ms: 1.0, stop_ms: 1.0, bend_slope: 0.0, bend_acc: 0.0, warp: None, scan_grain: 0.0, sync_rate: 1.0, route: 255, xf: [1.0; 2], vel: 0.0, arm_loop: None, eqsw: EqSwitch::default(), nxs: NxsSteps::default(), jog_left: f64::NAN, wave_left: f64::NAN, wave_dt: 0.0 }
     }
 }
 
@@ -1934,6 +1936,35 @@ mod tests {
         s.playing = false;
         let out = run(&mut s, 100);
         assert!(out[20] > 0.0 && out[43] == 0.0 && max_step(&out) < 0.02);
+    }
+
+    #[test]
+    fn waveform_grab_between_two_audio_blocks() {
+        // At 120 Hz, recognition and the next update both fit between
+        // successive 512-frame calls. Move three points per screen update.
+        for direction in [-1_f32, 1.] {
+            for phase in [0, 100, 200, 300, 400, 500] {
+                let mut s = dc_deck(SR as usize * 4);
+                s.pos = 2.0 * SR as f64;
+                s.dk.jog = Jog::Touch;
+                let origin = crate::wave_drag::scratch_origin(100., 100. + 9. * direction, 3. * direction);
+                let mut next = phase;
+                let mut last = 2.0;
+                let mut block = vec![0.; 2 * 512];
+                for frame in 0..27 {
+                    let x = 100. + (9. + 3. * frame as f32) * direction;
+                    let target = 2.0 - f64::from(x - origin) / 189.;
+                    crate::wave_drag::move_record(&mut s, last, target, 1. / 120.);
+                    last = target;
+                    if next * 120 < (frame + 1) * 44100 {
+                        render_deck(&mut s, &mut block, 2, 44100);
+                        next += 512;
+                    }
+                    let error = (target - s.pos / SR as f64).abs();
+                    assert!(error < 0.025, "phase {phase}, frame {frame}, error {error:.5}");
+                }
+            }
+        }
     }
 
     #[test]

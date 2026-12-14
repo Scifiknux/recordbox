@@ -26,8 +26,16 @@ pub fn start(app: &mut App, down: f32, pos: f64, now: f32, delta: f32) {
     }
 }
 
-fn scratch_origin(down: f32, now: f32, delta: f32) -> f32 {
-    (now - delta).clamp(down.min(now), down.max(now))
+pub(crate) fn scratch_origin(down: f32, now: f32, delta: f32) -> f32 {
+    let previous = (now - delta).clamp(down.min(now), down.max(now));
+    // A flick can cross the threshold in one event. Otherwise the hand
+    // took hold between samples. Start in the middle of that interval:
+    // the sound may not advance at all until after the next screen update.
+    if previous == down {
+        down
+    } else {
+        previous + (now - previous) * 0.5
+    }
 }
 
 fn scratching(app: &App) -> bool {
@@ -52,23 +60,27 @@ pub fn to(app: &mut App, t: f64, dt: f64) -> f64 {
 pub(crate) fn move_record(s: &mut crate::audio::PlayState, before: f64, t: f64, dt: f64) {
     let Some(audio) = &s.audio else { return };
     let sr = f64::from(audio.sr);
-    // CoreAudio may consume a whole block or none between two display
-    // updates. Track the middle of that interval rather than its start.
-    // React immediately to stops and reversals, but average successive
-    // same-direction speeds to avoid a lurch on a long/short frame pair.
+    // The screen and the audio device have independent clocks. Keep
+    // estimating the display interval even after reaching the end of a
+    // movement in the audio thread. Otherwise a long then a short frame
+    // can give a constant pointer drag two very different speeds.
     let dt = dt.clamp(1.0 / 500.0, 1.0 / 20.0);
+    let first = !s.dk.wave_left.is_finite();
+    let dt = if first { dt } else { 0.6 * dt + 0.4 * s.dk.wave_dt };
+    s.dk.wave_dt = dt;
     let step = t - before;
     let behind = before - s.pos / sr;
-    let lead = (step * 0.7).clamp(-0.012, 0.012);
+    // Recognition usually starts halfway through a pointer interval.
+    let lead = (step * if first { 1.4 } else { 0.7 }).clamp(-0.012, 0.012);
     let mut v = if step == 0.0 && behind.abs() < 0.003 {
         0.0
     } else {
-        let correction = 0.5 * (behind + lead * 0.5) / dt;
+        let correction = 0.5 * (behind + lead * (2. / 3.)) / dt;
         (step / dt + correction.clamp(-2.0, 2.0)).clamp(-48.0, 48.0)
     };
     if let crate::deck::Jog::Speed(last) = s.dk.jog {
-        if s.dk.wave_left.is_finite() && last * step > 0. && v * step > 0. {
-            v = 0.5 * (v + last);
+        if !first && last * step > 0. && v * step > 0. {
+            v = 0.6 * v + 0.4 * last;
         }
     }
     s.dk.jog = crate::deck::Jog::Speed(v);
@@ -115,10 +127,10 @@ mod tests {
     use super::{scale_for, scratch_origin};
 
     #[test]
-    fn playing_scratch_starts_with_only_the_recognised_step() {
+    fn playing_scratch_grabs_mid_step_without_shortening_a_flick() {
         for d in [-1., 1.] {
             let now = 100. + 9. * d;
-            assert_eq!(now - scratch_origin(100., now, 3. * d), 3. * d);
+            assert_eq!(now - scratch_origin(100., now, 3. * d), 1.5 * d);
             // A single fast movement can cover the whole distance. A move
             // into the widget before the press must never count towards it.
             assert_eq!(scratch_origin(100., now, 9. * d), 100.);
