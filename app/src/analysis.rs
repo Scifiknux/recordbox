@@ -81,11 +81,29 @@ pub fn analyze_file(path: &str, s: &AnalysisSettings) -> Result<AnalysisResult> 
     analyze_with_grid(path, s, None)
 }
 
-/// When a pack provides the grid, use it for the key and keep the
-/// independent waveform filters. No beat search runs in this mode.
+/// A grid supplied by a library, an edit or a sample pack is authoritative.
+/// Use it for the key and keep the independent waveform filters.
 pub(crate) fn analyze_with_grid(path: &str, s: &AnalysisSettings, supplied: Option<&BeatGrid>) -> Result<AnalysisResult> {
+    analyze_with_track_grid(path, s, supplied.map(|g| (g, g.first_bpm())))
+}
+
+/// For variable-tempo tracks the library BPM can differ from the first beat.
+pub(crate) fn analyze_with_track_grid(path: &str, s: &AnalysisSettings, supplied: Option<(&BeatGrid, f64)>) -> Result<AnalysisResult> {
+    analyze_track(path, s, supplied.map(|(grid, bpm)| SavedGrid { grid, bpm, search_first: false }))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SavedGrid<'a> {
+    pub grid: &'a BeatGrid,
+    pub bpm: f64,
+    /// Analyze Track searches first, then uses the saved beats for the key
+    /// only if that fresh search returns no beats.
+    pub search_first: bool,
+}
+
+pub(crate) fn analyze_track(path: &str, s: &AnalysisSettings, saved: Option<SavedGrid>) -> Result<AnalysisResult> {
     let (dec, mp3) = crate::audio::decode_with_codec(path)?;
-    let mut r = analyze_pcm(&dec, &AnalysisSettings { vocal: false, ..s.clone() }, mp3, supplied);
+    let mut r = analyze_pcm(&dec, &AnalysisSettings { vocal: false, ..s.clone() }, mp3, saved);
     if s.vocal {
         r.vocal = crate::vocal_rb::analyse_file(path, Some(&dec));
     }
@@ -95,11 +113,40 @@ pub(crate) fn analyze_with_grid(path: &str, s: &AnalysisSettings, supplied: Opti
     Ok(r)
 }
 
+/// Analyze Key uses the same file reader and stereo detector as a full
+/// analysis. It never builds a waveform, measures gain or separates stems.
+pub(crate) fn analyze_key_file(path: &str, s: &AnalysisSettings, supplied: Option<(&BeatGrid, f64)>) -> Result<(i32, Option<crate::key_nn::NnKey>)> {
+    let orig = crate::audio::decode_file(path)?;
+    let key = {
+        let conv = rb_reader::for_analysis(&orig);
+        saved_grid_key(conv.as_ref().unwrap_or(&orig), supplied)
+    };
+    let nn = if s.key_nn { crate::key_nn::detect_file(path, &orig) } else { None };
+    Ok((key, nn))
+}
+
+/// Key-only analysis uses the saved beat numbers and whole milliseconds.
+/// Without beats, the reference detector takes the whole-track result.
+fn saved_grid_key(dec: &Decoded, supplied: Option<(&BeatGrid, f64)>) -> i32 {
+    let Some((grid, bpm)) = supplied.filter(|(g, _)| !g.is_empty()) else {
+        return crate::key::detect_key_beats(&dec.samples, dec.sr, 0., &[]);
+    };
+    let bpm = if bpm > 0. { bpm } else { grid.first_bpm() };
+    let Some(list) = grid.current_list() else {
+        // A hand edit may have invalidated the original list. Use its new anchors.
+        return crate::key::detect_key_stereo(&dec.samples, dec.sr, bpm, Some(grid));
+    };
+    let beats: Vec<_> = list.iter().map(|&(time, _, beat)| crate::key::key_rb::GridBeat {
+        num: u16::from(beat), ms: crate::export::anlz::ms(time),
+    }).collect();
+    crate::key::detect_key_beats(&dec.samples, dec.sr, bpm, &beats)
+}
+
 pub fn analyze_decoded(orig: &Decoded, s: &AnalysisSettings) -> AnalysisResult {
     analyze_pcm(orig, s, false, None)
 }
 
-fn analyze_pcm(orig: &Decoded, s: &AnalysisSettings, mp3: bool, supplied: Option<&BeatGrid>) -> AnalysisResult {
+fn analyze_pcm(orig: &Decoded, s: &AnalysisSettings, mp3: bool, saved: Option<SavedGrid>) -> AnalysisResult {
     // Files at rates other than 44.1 / 48 kHz are analysed after rekordbox's own converter, as
     // rekordbox's reader delivers them (analysis/rb_reader.rs).
     let conv = rb_reader::for_analysis(orig);
@@ -107,14 +154,21 @@ fn analyze_pcm(orig: &Decoded, s: &AnalysisSettings, mp3: bool, supplied: Option
     let mono = dec.mono();
     let sr = dec.sr as f64;
     let mut wave = waveform(&mono, sr);
-    let supplied = supplied.filter(|grid| !grid.is_empty());
+    let saved = saved.filter(|prior| !prior.grid.is_empty());
+    let supplied = saved.filter(|prior| !prior.search_first);
     wave.measured = rb_wave::measure(dec, mp3 && conv.is_none(), s.do_grid && supplied.is_none()).map(std::sync::Arc::new);
-    let (bpm, grid) = if let Some(g) = supplied {
-        (g.first_bpm(), Some(g.clone()))
+    let (bpm, grid) = if let Some(prior) = supplied {
+        (if prior.bpm > 0. { prior.bpm } else { prior.grid.first_bpm() }, Some(prior.grid.clone()))
     } else {
         tempo_and_grid_for(dec, &mono, s)
     };
-    let key = if s.do_key { crate::key::detect_key_stereo(&dec.samples, dec.sr, bpm, grid.as_ref()) } else { -1 };
+    let key = if !s.do_key {
+        -1
+    } else if supplied.is_some() || grid.is_none() {
+        saved_grid_key(dec, saved.map(|prior| (prior.grid, prior.bpm)))
+    } else {
+        crate::key::detect_key_stereo(&dec.samples, dec.sr, bpm, grid.as_ref())
+    };
     let (lufs, peak) = loudness_and_peak(dec);
     // No measurement stays unavailable (NaN), never a usable 0 dB or an infinite gain.
     let gain_db = if lufs.is_finite() { (s.target_lufs - lufs).clamp(-24.0, 24.0) as f32 } else { f32::NAN };

@@ -372,6 +372,19 @@ fn grid_from(st: &Stages, sr: u32, dynamic: bool, duration: f64, bpm_min: f64, b
         }
         BeatGrid { anchors, ..Default::default() }
     };
+    // Normal and Dynamic both pass the library's precise positions through
+    // convertToMicrosec. Rebuilding a constant grid from one anchor can put a
+    // beat on the other side of a whole millisecond and change the key vote.
+    // As for high precision, keep the analysed list until the grid is edited.
+    let listed = beats
+        .iter()
+        .map(|b| {
+            let tempo = beat_bpm100(b.iv);
+            let bpm = if tempo > 0 { tempo as f64 / 100.0 } else { grid.first_bpm() };
+            (beat_time(b.pos, sr), bpm, beat_no(b))
+        })
+        .collect();
+    grid = BeatGrid::with_listed(grid.anchors, listed);
     let (lo, hi) = ((bpm_min * 100.0).round() as i32, (bpm_max * 100.0).round() as i32);
     if v19 < lo || v19 > hi {
         while v19 < lo && v19 > 0 {

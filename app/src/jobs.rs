@@ -8,16 +8,52 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisKind {
+    FillMissing,
+    RefreshAudio,
+    Reanalyze,
+    KeyOnly,
+}
+
 pub struct AnalysisJob {
     pub track_id: i64,
     pub path: String,
     pub settings: AnalysisSettings,
-    pub supplied: Option<crate::model::BeatGrid>,
+    pub kind: AnalysisKind,
+    pub previous_grid: Option<crate::model::BeatGrid>,
+    pub previous_bpm: f64,
+    pub previous_key: (i32, bool, String),
+}
+
+pub enum AnalysisReply {
+    Track(Result<AnalysisResult, String>),
+    Key(Result<(i32, Option<crate::key_nn::NnKey>), String>),
+}
+
+impl AnalysisJob {
+    pub(crate) fn run(&self, stopped: bool) -> AnalysisReply {
+        let saved = self.previous_grid.as_ref().map(|g| (g, self.previous_bpm));
+        if self.kind == AnalysisKind::KeyOnly {
+            return AnalysisReply::Key(if stopped {
+                Err("stopped".into())
+            } else {
+                crate::analysis::analyze_key_file(&self.path, &self.settings, saved).map_err(|e| e.to_string())
+            });
+        }
+        let search_first = self.kind == AnalysisKind::Reanalyze && self.settings.do_grid;
+        let prior = saved.map(|(grid, bpm)| crate::analysis::SavedGrid { grid, bpm, search_first });
+        AnalysisReply::Track(if stopped {
+            Err("stopped".into())
+        } else {
+            crate::analysis::analyze_track(&self.path, &self.settings, prior).map_err(|e| e.to_string())
+        })
+    }
 }
 
 pub struct AnalysisPool {
     tx: Sender<AnalysisJob>,
-    pub rx: Receiver<(i64, Result<AnalysisResult, String>)>,
+    pub rx: Receiver<(AnalysisJob, AnalysisReply)>,
     pub pending: Arc<AtomicUsize>,
     pub cancel: Arc<AtomicBool>,
 }
@@ -40,14 +76,9 @@ impl AnalysisPool {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 while let Ok(job) = jrx.recv() {
-                    if cancel.load(Ordering::Relaxed) {
-                        pending.fetch_sub(1, Ordering::Relaxed);
-                        let _ = rtx.send((job.track_id, Err("stopped".into())));
-                        continue;
-                    }
-                    let r = crate::analysis::analyze_with_grid(&job.path, &job.settings, job.supplied.as_ref()).map_err(|e| e.to_string());
+                    let reply = job.run(cancel.load(Ordering::Relaxed));
+                    let _ = rtx.send((job, reply));
                     pending.fetch_sub(1, Ordering::Relaxed);
-                    let _ = rtx.send((job.track_id, r));
                     ctx.request_repaint();
                 }
             });

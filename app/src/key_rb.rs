@@ -36,8 +36,8 @@ pub struct Trace {
 
 /// Hann window without the zero end points: w[i] = 0.5 − 0.5·cos(2π(i+1)/(n+1)).
 fn hann(n: usize) -> Vec<f32> {
-    let d = (n + 1) as f64;
-    (1..=n).map(|i| (0.5 - (i as f64 * 6.28318531 / d).cos() * 0.5) as f32).collect()
+    let step = std::f64::consts::TAU / (n + 1) as f64;
+    (1..=n).map(|i| (0.5 - (i as f64 * step).cos() * 0.5) as f32).collect()
 }
 
 /// Dot product of `x` with the cosine and sine parts of a kernel.
@@ -59,9 +59,8 @@ fn dot2(x: &[f32], c: &[f32], s: &[f32]) -> (f32, f32) {
             for j in 0..4 {
                 let k = b * 16 + 4 * j;
                 let data = vld1q_f32(x.as_ptr().add(k));
-                // Separate mul/add to preserve the original rounding.
-                re[j] = vaddq_f32(re[j], vmulq_f32(data, vld1q_f32(c.as_ptr().add(k))));
-                im[j] = vaddq_f32(im[j], vmulq_f32(data, vld1q_f32(s.as_ptr().add(k))));
+                re[j] = vfmaq_f32(re[j], data, vld1q_f32(c.as_ptr().add(k)));
+                im[j] = vfmaq_f32(im[j], data, vld1q_f32(s.as_ptr().add(k)));
             }
         }
         for j in 0..4 {
@@ -73,8 +72,8 @@ fn dot2(x: &[f32], c: &[f32], s: &[f32]) -> (f32, f32) {
     for b in 0..chunks {
         for j in 0..16 {
             let k = 16 * b + j;
-            ac[j] += c[k] * x[k];
-            as_[j] += s[k] * x[k];
+            ac[j] = c[k].mul_add(x[k], ac[j]);
+            as_[j] = s[k].mul_add(x[k], as_[j]);
         }
     }
     let fold = |a: &[f32; 16]| -> f32 {
@@ -86,8 +85,8 @@ fn dot2(x: &[f32], c: &[f32], s: &[f32]) -> (f32, f32) {
     };
     let (mut rc, mut rs) = (fold(&ac), fold(&as_));
     for i in chunks * 16..n {
-        rc += c[i] * x[i];
-        rs += s[i] * x[i];
+        rc = c[i].mul_add(x[i], rc);
+        rs = s[i].mul_add(x[i], rs);
     }
     (rc, rs)
 }
@@ -112,7 +111,28 @@ impl Fft {
             (i < j).then_some((i, j))
         }).collect();
         let mut table = Self { swaps, cos: [0.; FFT_LEN], sin: [0.; FFT_LEN] };
-        let sine = |i: usize| (2.0 * std::f64::consts::PI * i as f64 / FFT_LEN as f64).sin() as f32;
+        // Generate one quadrant by the second-difference recurrence used by
+        // the analyser. Evaluating sin for every angle rounds differently.
+        const Q: usize = FFT_LEN / 4;
+        let mut quadrant = [0f32; Q + 1];
+        let h = (std::f64::consts::PI / FFT_LEN as f64).sin() as f32;
+        let mut dc = (h * h) * 2.0;
+        let k = dc * 2.0;
+        let mut ds = ((2.0 - dc as f64) * dc as f64).sqrt() as f32;
+        let (mut c, mut s) = (1.0f32, 0.0f32);
+        quadrant[Q] = 1.0;
+        quadrant[Q / 2] = std::f32::consts::FRAC_1_SQRT_2;
+        for i in 1..Q / 2 {
+            c -= dc;
+            dc = c.mul_add(k, dc);
+            s += ds;
+            ds = (-s).mul_add(k, ds);
+            quadrant[i] = s;
+            quadrant[Q - i] = c;
+        }
+        let sine = |i: usize| {
+            if i <= Q { quadrant[i] } else if i < 2 * Q { quadrant[2 * Q - i] } else { -quadrant[i - 2 * Q] }
+        };
         // Pack each stage contiguously so neighbouring bins can run together.
         let mut half = 1;
         while half < FFT_LEN {
@@ -135,7 +155,11 @@ impl Fft {
                 let i = base + k;
                 for lane in 0..WINDOWS {
                     let (xr, xi) = (re[i + HALF][lane], im[i + HALF][lane]);
-                    let (tr, ti) = if INVERSE { (xr * c - xi * s, xi * c + xr * s) } else { (xr * c + xi * s, xi * c - xr * s) };
+                    let (tr, ti) = if INVERSE {
+                        (xr.mul_add(c, -xi * s), xi.mul_add(c, xr * s))
+                    } else {
+                        (xr.mul_add(c, xi * s), xi.mul_add(c, -xr * s))
+                    };
                     re[i + HALF][lane] = re[i][lane] - tr;
                     re[i][lane] += tr;
                     im[i + HALF][lane] = im[i][lane] - ti;
@@ -220,7 +244,10 @@ pub fn decimate(left: &[f32], right: Option<&[f32]>, sr: u32) -> Vec<f32> {
     // PREPDECK_KEY_BLOCK=1: one-second blocks, as this port had them before (for comparisons).
     let secs = if std::env::var("PREPDECK_KEY_BLOCK").map(|v| v == "1").unwrap_or(false) { 1 } else { 2 };
     let block = (secs * sr as usize).max(8);
-    let (wl, wr) = if total < 30 * sr as usize { (0.999f32, 0.00099999f32) } else { (0.99f32, 0.01f32) };
+    // The right gain is the f32 complement of the left gain. Rounding each
+    // gain independently changes the input to the recursive filter.
+    let wl = if total < 30 * sr as usize { 0.999f32 } else { 0.99f32 };
+    let wr = 1.0 - wl;
     let mut mono = vec![0f32; block];
     let (mut pos, mut done) = (0usize, 0usize);
     while done < total && pos < ndec {
@@ -288,10 +315,10 @@ pub fn cut_beats(x: &[f32], rate: f32) -> Vec<f32> {
     let mut mag = [[0f32; WINDOWS]; FFT_LEN / 2];
     let mut sums = [[0f32; WINDOWS]; FFT_LEN / 2];
     let mut env = [0f32; 20];
-    let b = ((((nfft / hop) as f32 * 5.0) / rate) as f64 * -6.28318531).exp() as f32;
+    let b = ((((nfft / hop) as f32 * 5.0) / rate) as f64 * -std::f64::consts::TAU).exp() as f32;
     let a = (1.0 - b as f64) as f32;
     let norm = 1.0 / (nfft as f32 * nfft as f32);
-    let gain = hop as f32 * 2.6667;
+    let gain = hop as f32 * (8.0 / 3.0);
     for f in (0..frames).step_by(WINDOWS) {
         let active = (frames - f).min(WINDOWS);
         // Pad a short final batch with its last complete input. Only
@@ -310,11 +337,11 @@ pub fn cut_beats(x: &[f32], rate: f32) -> Vec<f32> {
         for k in 0..half {
             for j in 0..WINDOWS {
                 let (r, i) = (re[k][j], im[k][j]);
-                mag[k][j] = (r * r + i * i).sqrt();
+                mag[k][j] = i.mul_add(i, r * r).sqrt();
                 let (mut t, mut h) = (0f32, 1f32);
-                if r > 0.00000011921 || r < -0.00000011921 {
+                if r.abs() > f32::EPSILON {
                     t = i / r;
-                    h = (t * t + 1.0).sqrt();
+                    h = t.mul_add(t, 1.0).sqrt();
                 }
                 im[k][j] = if r >= 0.0 { t } else { -t } / h;
                 re[k][j] = if r < 0.0 { -1.0 } else { 1.0 } / h;
@@ -339,7 +366,7 @@ pub fn cut_beats(x: &[f32], rate: f32) -> Vec<f32> {
         }
         for k in 0..20 {
             for m in &mut mag[k][..active] {
-                let y = env[k] + *m * a;
+                let y = m.mul_add(a, env[k]);
                 env[k] = y * b;
                 if *m > y {
                     *m = y;
@@ -396,7 +423,7 @@ fn kernels(freqs: &[f32], rate: f32) -> Kernels {
         let lf = if b == 0 { l0f } else { (two / (freqs[b + 1] - freqs[b])).trunc() };
         let l = (lf as usize).min(l0);
         let w = hann(l);
-        let ang = freqs[b] * 6.2832f32;
+        let ang = freqs[b] * std::f32::consts::TAU;
         for i in 0..l {
             let (s, c) = (ang * t[i]).sin_cos();
             k.cos[b * l0 + i] = c * w[i];
@@ -408,26 +435,26 @@ fn kernels(freqs: &[f32], rate: f32) -> Kernels {
     k
 }
 
-const SEMITONE: [f32; 24] = [
-    1.0594631, 1.122462, 1.1892071, 1.2599211, 1.3348398, 1.4142135, 1.4983071, 1.587401, 1.6817929, 1.7817974, 1.8877486, 2.0, 2.1189263, 2.244924,
-    2.3784142, 2.5198421, 2.6696796, 2.828427, 2.9966142, 3.174802, 3.3635857, 3.5635948, 3.7754972, 4.0,
-];
+// Each pitch is evaluated at an f32 multiple of 1/12, as for the key bank.
+fn semitone(k: usize) -> f32 {
+    (k as f32 * (1.0 / 12.0)).exp2()
+}
 
 /// Score of one reference pitch: the strongest of 24 semitone bins is added up over all frames
 /// in which the same bin was also the strongest in the previous frame.
 fn tuning_score(x: &[f32], rate: f32, reference: f32, hop: usize, last_best: &mut usize) -> f32 {
     let mut freqs = vec![reference; 25];
     for k in 1..25 {
-        freqs[k] = SEMITONE[k - 1] * reference;
+        freqs[k] = semitone(k) * reference;
     }
     // The first kernel's length uses the rounded semitone ratio.
     let two = rate + rate;
-    let l0 = (two / (reference * 0.059463)) as usize;
+    let l0 = (two / (reference * (semitone(1) - 1.0))) as usize;
     let mut ks = kernels(&freqs, rate);
     if ks.stride != l0 {
         // Rebuild with the exact first length (differs by at most one sample).
         freqs[1] = reference + two / l0 as f32;
-        let exact = SEMITONE[0] * reference;
+        let exact = semitone(1) * reference;
         ks = kernels_with_first(&freqs, rate, l0, exact, reference);
     }
     let n = x.len();
@@ -440,12 +467,12 @@ fn tuning_score(x: &[f32], rate: f32, reference: f32, hop: usize, last_best: &mu
     loop {
         let mut prev = *last_best;
         let mut best = 0usize;
-        let mut top = 1.1755e-38f32;
+        let mut top = f32::MIN_POSITIVE;
         for b in 0..24 {
             let l = ks.len[b];
             let o = b * ks.stride;
             let (c, s) = dot2(&x[m..m + l], &ks.cos[o..o + l], &ks.sin[o..o + l]);
-            let e = ks.norm[b] * (c * c + s * s).sqrt();
+            let e = ks.norm[b] * s.mul_add(s, c * c).sqrt();
             if top < e {
                 best = b;
                 if m == 0 {
@@ -478,7 +505,7 @@ fn kernels_with_first(freqs: &[f32], rate: f32, l0: usize, f1: f32, f0: f32) -> 
     for b in 0..bins {
         let l = if b == 0 { l0 } else { ((two / (fr[b + 1] - fr[b])) as usize).min(l0) };
         let w = hann(l);
-        let ang = if b == 0 { f0 } else { fr[b] } * 6.2832f32;
+        let ang = if b == 0 { f0 } else { fr[b] } * std::f32::consts::TAU;
         for i in 0..l {
             let (s, c) = (ang * t[i]).sin_cos();
             k.cos[b * l0 + i] = c * w[i];
@@ -544,7 +571,7 @@ pub const CQ_HOP: usize = 2048;
 impl Bank {
     pub fn new(rate: f32, reference: f32) -> Bank {
         let base = reference * 0.0625;
-        let mut freqs: Vec<f32> = (0..72).map(|i| (i as f32 * 0.083333336f32).exp2() * base).collect();
+        let mut freqs: Vec<f32> = (0..72).map(|i| semitone(i) * base).collect();
         freqs.push(reference * 4.0);
         Bank { k: kernels(&freqs, rate), rate }
     }
@@ -574,7 +601,7 @@ impl Bank {
                 let o = b * l0;
                 let v = if mid >= h && mid - h + l <= n {
                     let (rc, rs) = dot2(&x[mid - h..mid - h + l], &self.k.cos[o..o + l], &self.k.sin[o..o + l]);
-                    (rs * rs + rc * rc).sqrt() * self.k.norm[b]
+                    rc.mul_add(rc, rs * rs).sqrt() * self.k.norm[b]
                 } else {
                     0.0
                 };
@@ -583,26 +610,26 @@ impl Bank {
             }
         }
         let raw = keep_raw.then(|| c.clone());
-        if top.abs() >= 0.00000011921 {
+        if top.abs() >= f32::EPSILON {
             let inv = 1.0 / top;
             for v in c.iter_mut() {
                 *v *= inv;
             }
         }
         // First-order low-pass at 1 Hz along time.
-        let w = (1.0f32 * 3.14159265 / (self.rate / hop as f32)).tan();
+        let w = ((std::f64::consts::PI / (self.rate / hop as f32) as f64) as f32).tan();
         let b0 = w / (w + 1.0);
         let a1 = (w + -1.0) / (w + 1.0);
         let mut oct = [[0f32; 12]; 6];
         for b in 0..72 {
             let mut st = 0f32;
-            let mut sum = 0f32;
-            for f in 0..frames {
+            let row = &mut c[b * frames..(b + 1) * frames];
+            for value in &mut *row {
                 let t = b0 * st;
-                st = c[b * frames + f] - a1 * st;
-                sum += t + st * b0;
+                st = (-a1).mul_add(st, *value);
+                *value = st.mul_add(b0, t);
             }
-            oct[b / 12][b % 12] = sum;
+            oct[b / 12][b % 12] = rules::sum_lanes(row);
         }
         let chroma = rules::fold_octaves(|o, pc| oct[o][pc]);
         Some(ConstantQ { chroma, raw, frames })
@@ -670,9 +697,11 @@ pub fn analyze_decimated(dec: &[f32], total: usize, sr: u32, bpm: f32, beats: &[
     let fsr = sr as f32;
     let rate = fsr * 0.125;
     let n = dec.len();
-    if fsr * 0.42875 > n as f32 {
+    if n == 0 || sr == 0 {
         return tr;
     }
+    let pad = fsr * 0.42875 > n as f32;
+    let segmented = !pad && !beats.is_empty();
     let dur = total as f32 / fsr;
     let step = segment_step(bpm, dur);
     tr.step = step;
@@ -687,13 +716,20 @@ pub fn analyze_decimated(dec: &[f32], total: usize, sr: u32, bpm: f32, beats: &[
         }
     }
     let nseg = pos.len().max(2) - 1;
-    let cut = cut_beats(dec, rate);
+    let mut cut = cut_beats(dec, rate);
+    if pad {
+        // getKey clears the segment flag and allocates a zeroed buffer
+        // rounded up to a whole number of clip lengths. Only the original
+        // frames go through CutBeats, then pitch and key use the full buffer.
+        let min_len = if fsr * 0.0046875 > n as f32 { fsr * 0.1875 } else { fsr * 0.42875 };
+        cut.resize(n * (min_len / n as f32).ceil() as usize, 0.0);
+    }
     tr.tune = reference_pitch(&cut, rate);
     let bank = Bank::new(rate, tr.tune);
     let long = rate * 30.0 <= n as f32;
     tr.whole = bank.keys(&cut, !long, true).unwrap_or((0, 0));
     let mut segs = vec![(0i32, 0i32); nseg];
-    if beats.is_empty() {
+    if !segmented {
         segs[0] = tr.whole;
     } else {
         let (t1, t2, t3) = (fsr * 0.5375, fsr * 0.0046875, fsr * 0.1875);
@@ -729,7 +765,7 @@ pub fn analyze_decimated(dec: &[f32], total: usize, sr: u32, bpm: f32, beats: &[
             prev = pos[i + 1];
         }
     }
-    tr.key = super::key_judge::judge(tr.whole, &segs, !beats.is_empty(), bpm);
+    tr.key = super::key_judge::judge(tr.whole, &segs, segmented, bpm);
     tr.segs = segs;
     tr
 }
@@ -757,12 +793,12 @@ mod tests {
                 let mut a = [0f32; 16];
                 let stop = n / 16 * 16;
                 for i in 0..stop {
-                    a[i % 16] += kernel[i] * x[i];
+                    a[i % 16] = kernel[i].mul_add(x[i], a[i % 16]);
                 }
                 let lane = |j: usize| a[j + 12] + (a[j + 8] + (a[j + 4] + a[j]));
                 let mut v = (lane(0) + lane(1)) + (lane(2) + lane(3));
                 for i in stop..n {
-                    v += kernel[i] * x[i];
+                    v = kernel[i].mul_add(x[i], v);
                 }
                 v
             };

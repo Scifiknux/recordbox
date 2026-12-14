@@ -397,7 +397,6 @@ impl eframe::App for Gui {
         step!(app.poll_stem_waves());
         step!(app.poll_phrases());
         step!(app.poll_vocal());
-        step!(app.poll_key_job());
         step!(key_nn_app::poll(app));
         step!(app.poll_audio_device());
         step!(app.poll_relocate());

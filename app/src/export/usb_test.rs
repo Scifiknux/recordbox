@@ -264,3 +264,66 @@ fn missing_local_file_keeps_drive_copy_in_playlists() {
     assert_eq!(lib.nodes.iter().find(|n| n.name == "Set").unwrap().entries.len(), 2);
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// The first export of an unanalysed file runs analysis in the export worker.
+/// The device should show the same key without requiring another sync.
+#[test]
+fn first_export_includes_the_key_measured_by_the_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("device");
+    std::fs::create_dir(&root).unwrap();
+    let path = tmp.path().join("first.wav");
+    let spec = crate::demo::DemoSpec { name: "first", bpm: 120., root: 9, minor: true, bars: 6 };
+    crate::demo::write_wav(&path, 44100, &crate::demo::synth(&spec, 44100)).unwrap();
+    let mut track = crate::importer::read_track(&path);
+    track.id = 1;
+    assert_eq!(track.key, -1);
+    let item = ExportTrack {
+        track, grid: None, wave: None, cues: vec![], tags: vec![],
+        rb_anlz: None, grid_same: false, vocal: None, phrases: None,
+    };
+    let req = ExportRequest {
+        root: root.clone(),
+        nodes: vec![ExportNode { name: "Set".into(), tracks: vec![1], ..Default::default() }],
+        tracks: [(1, item)].into(),
+        analysis: crate::analysis::AnalysisSettings { vocal: false, ..Default::default() },
+        ..Default::default()
+    };
+    let measured = std::cell::Cell::new(-1);
+    let progress = |p| {
+        if let Progress::Analyzed(1, result) = p {
+            measured.set(result.unwrap().key);
+        }
+    };
+    run_export(req, &progress, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    assert!((0..24).contains(&measured.get()));
+    let device = read_device(&root).unwrap();
+    assert_eq!(device.tracks.len(), 1);
+    assert_eq!(device.tracks.values().next().unwrap().key_name, key_name(measured.get(), false));
+}
+
+#[test]
+fn export_key_respects_the_detector_and_existing_keys() {
+    let mut s = crate::analysis::AnalysisSettings { key_nn: true, ..Default::default() };
+    let nn = Some(crate::key_nn::NnKey { key: 13, conf: 0.84 });
+    let blank = Track { key: -1, ..Default::default() };
+    let mut t = blank.clone();
+    fill_export_key(&mut t, &s, 8, nn);
+    assert_eq!(t.key, 13);
+    for mut t in [
+        Track { key: 3, ..blank.clone() },
+        Track { key_text: "custom".into(), ..blank.clone() },
+        Track { key_manual: true, ..blank.clone() },
+        Track { grid_locked: true, ..blank.clone() },
+    ] {
+        let before = (t.key, t.key_text.clone());
+        fill_export_key(&mut t, &s, 8, nn);
+        assert_eq!((t.key, t.key_text), before);
+    }
+    let mut t = blank;
+    fill_export_key(&mut t, &s, -1, None);
+    assert_eq!(t.key, -1);
+    s.do_key = false;
+    fill_export_key(&mut t, &s, 8, nn);
+    assert_eq!(t.key, -1);
+}

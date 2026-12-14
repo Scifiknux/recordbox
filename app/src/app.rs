@@ -1,6 +1,7 @@
 //! Application state and operations (library, player, analysis, export).
 
 mod grid_edit;
+mod key_analysis;
 
 use eframe::egui;
 use crate::analysis::{AnalysisSettings, BPM_RANGES};
@@ -1259,14 +1260,11 @@ pub struct App {
     pub devices_scanned: Option<Instant>,
     /// Drives already checked for player cue edits while connected.
     pub edits_checked: HashSet<String>,
-    /// Key analysis on the drum-free mix in the background: results (track, key) and the
-    /// number of tracks asked for.
-    pub key_job: Option<(Receiver<(i64, i32)>, usize, usize)>,
     /// Last attempt to reopen a lost audio device, and whether the loss was reported.
     pub audio_retry: Option<(Instant, bool)>,
     /// Folder scan for Relocate Missing Files: file names (folded) to paths.
     pub relocate_rx: Option<Receiver<HashMap<String, Vec<std::path::PathBuf>>>>,
-    /// Tracks whose key was asked for with Analyze Key (their next result replaces the key).
+    /// Only for deduplication. Permission to replace a key travels with the actual job.
     pub key_requested: HashSet<i64>,
     /// Tracks whose vocal detection failed this session (not retried on every load).
     pub vocal_failed: HashSet<i64>,
@@ -1399,7 +1397,6 @@ impl App {
             devices: vec![],
             devices_scanned: None,
             edits_checked: HashSet::new(),
-            key_job: None,
             vocal_failed: HashSet::new(),
             vocal_backfill: Default::default(),
             key_requested: HashSet::new(),
@@ -1897,7 +1894,7 @@ impl App {
             // Waveform and gain are measured again; the grid (possibly edited by hand, and a tag
             // edit in another program also changes the size) is kept for the user to check.
             self.toast(format!("{} audio file(s) changed on disk since they were analysed. Their waveforms are being measured again; check their beat grids.", replaced.len()));
-            self.analyze(&replaced, true);
+            self.queue_analysis(&replaced, true, AnalysisKind::RefreshAudio);
         }
     }
     /// Move a playlist/folder before or after `target`, or into `target` when it is a folder.
@@ -2418,77 +2415,6 @@ impl App {
         self.deck.vocal_rx = Some(rx);
     }
 
-/// Track > Analyze Key. With a downloaded separation model and a GPU the key is found on the
-    /// mix without its drums (the drums stem subtracted), which agrees with rekordbox more
-    /// often; otherwise with the ordinary analysis.
-    pub fn analyze_key_tracks(&mut self, ids: &[i64]) {
-        // (With Enhanced key analysis on, the network decides: the ordinary analysis below.)
-        let stems_ok = !self.prefs.key_nn.enhanced() && crate::stems::CATALOG.iter().any(crate::stems::model_ready) && self.stem.hw.as_ref().map(|h| h.gpu).unwrap_or(false);
-        // Locked tracks keep their key (Analysis Lock).
-        let ids: Vec<i64> = ids.iter().copied().filter(|id| self.track(*id).map(|t| !(t.grid_locked && t.analyzed == 1)).unwrap_or(false)).collect();
-        let ids = &ids[..];
-        if !stems_ok || self.key_job.is_some() {
-            // Ordinary analysis with key detection on whatever the preference says; the key is
-            // replaced only when detection succeeds (the old one stays otherwise).
-            // Only tracks actually submitted get the request (missing or already queued ones
-            // would otherwise carry it to some later, unrelated analysis).
-            let submitted = self.analyze_forcing_key(ids);
-            self.key_requested.extend(submitted);
-            return;
-        }
-        let jobs: Vec<(i64, String)> = ids.iter().filter_map(|id| self.track(*id).filter(|t| !t.missing).map(|t| (t.id, t.path.clone()))).collect();
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let ctx = self.ctx.clone();
-        let n = jobs.len();
-        std::thread::spawn(move || {
-            for (id, path) in jobs {
-                let key = (|| {
-                    let d = crate::audio::decode_file(&path).ok()?;
-                    let mono = crate::stems::mono_44k(&d.samples, d.sr);
-                    let drums = crate::stems::separate_one(0, &d.samples, d.sr, &mut |_| true).ok()?;
-                    let harm: Vec<f32> = mono.iter().zip(&drums).map(|(m, dr)| m - dr).collect();
-                    Some(crate::key::detect_key(&harm, 44100.0))
-                })()
-                .unwrap_or(-1);
-                if tx.send((id, key)).is_err() {
-                    return;
-                }
-                ctx.request_repaint();
-            }
-        });
-        self.key_job = Some((rx, n, 0));
-        self.toast(format!("Analyzing the key of {n} track(s) with the stem model (about a minute each)…"));
-    }
-
-    pub fn poll_key_job(&mut self) {
-        let Some((rx, n, done)) = &mut self.key_job else { return };
-        let mut results = vec![];
-        while let Ok(r) = rx.try_recv() {
-            results.push(r);
-            *done += 1;
-        }
-        let finished = *done >= *n;
-        let total = *n;
-        for (id, key) in results {
-            if key >= 0 && self.track(id).is_some_and(|t| !t.grid_locked) {
-                crate::key_nn_app::forget(self, id);
-                if let Some(t) = self.track_mut(id) {
-                    if t.key == key && t.key_text.is_empty() && !t.key_manual {
-                        continue;
-                    }
-                    t.set_key(key);
-                    t.key_manual = false;
-                }
-                self.save_track(id);
-            }
-        }
-        if finished {
-            self.key_job = None;
-            self.list_dirty = true;
-            self.toast(format!("Key analysis finished for {total} track(s)."));
-        }
-    }
-
 /// The audio device went away (unplugged, switched off): stop, say so once, and try to
     /// reopen the chosen output (else the default) every two seconds until it works.
     pub fn poll_audio_device(&mut self) {
@@ -2975,6 +2901,9 @@ impl App {
         let _ = self.db.conn.execute_batch("BEGIN");
         let mut seen: HashMap<String, String> = self.db.setting("rb_sync_fingerprints").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let first = seen.is_empty();
+        // A cue or My Tag edit changes the entire fingerprint. Keep the previous
+        // imported key separately so those changes don't undo a local Analyze Key.
+        let mut imported_keys: HashMap<String, String> = self.db.setting("rb_sync_key_labels").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         // My Tag categories and tags, matched by name.
         let mut tag_id: HashMap<(String, String), i64> = HashMap::new();
         let mut rb_tag_ids: HashSet<i64> = HashSet::new();
@@ -3013,12 +2942,13 @@ impl App {
             // known: synced before; changed: rekordbox edited it since the last sync.
             let known = seen.contains_key(&rt.rb_id);
             let changed = known && seen.get(&rt.rb_id) != Some(&rt.fingerprint);
+            let old_label = imported_keys.insert(rt.rb_id.clone(), rt.xt.track.key_text.clone());
             let existing = self.db.track_by_path(&rt.xt.track.path);
             // Libraries synced before the key's spelling was kept: fill it in once, where the
             // stored key is still rekordbox's own (not analysed over or chosen by the user).
-            if let Some(mut t) = existing.and_then(|id| self.db.track(id)) {
+            if let Some(mut t) = existing.filter(|_| known && !changed && old_label.is_none()).and_then(|id| self.db.track(id)) {
                 let rb = &rt.xt.track;
-                if t.key_text.is_empty() && !rb.key_text.is_empty() && !t.key_manual && t.key == rb.key {
+                if key_analysis::backfill_spelling(&t, rb, self.keynn.stored.get(&t.id)) {
                     t.key_text = rb.key_text.clone();
                     let _ = self.db.update_track(&t);
                     if let Some(m) = self.track_mut(t.id) {
@@ -3058,7 +2988,7 @@ impl App {
             if changed {
                 if let Some(cur) = &cur {
                     let r = &rt.xt.track;
-                    let t = Track {
+                    let mut t = Track {
                         id,
                         analyzed: cur.analyzed,
                         grid_locked: cur.grid_locked,
@@ -3073,6 +3003,7 @@ impl App {
                         bpm: if locked { cur.bpm } else { r.bpm },
                         ..r.clone()
                     };
+                    key_analysis::preserve_on_sync(&mut t, cur, old_label.as_deref());
                     if let Err(e) = self.db.update_track(&t) {
                         failed.get_or_insert(e.to_string());
                     }
@@ -3110,6 +3041,7 @@ impl App {
             idmap.insert(rt.rb_id, id);
         }
         self.db.set_setting("rb_sync_fingerprints", &serde_json::to_string(&seen).unwrap_or_default());
+        self.db.set_setting("rb_sync_key_labels", &serde_json::to_string(&imported_keys).unwrap_or_default());
         // Playlists: rebuild the mirrored folder.
         if let Some(old) = self.db.setting("rb_folder_id").and_then(|s| s.parse::<i64>().ok()) {
             if self.db.playlists().map(|v| v.iter().any(|n| n.id == old)).unwrap_or(false) {
@@ -3308,45 +3240,52 @@ impl App {
     }
 
     // ------------------------------------------------------------------ analysis
-    /// Re-analyse with key detection on, whatever Preferences > Analysis says.
-    pub fn analyze_forcing_key(&mut self, ids: &[i64]) -> Vec<i64> {
-        let mut s = self.analysis_settings();
-        s.do_key = true;
-        self.analyze_with(ids, true, s)
-    }
-
     pub fn analyze(&mut self, ids: &[i64], force: bool) {
-        let s = self.analysis_settings();
-        self.analyze_with(ids, force, s);
+        self.queue_analysis(ids, force, AnalysisKind::FillMissing);
     }
 
-    /// Queue analysis jobs; returns the tracks actually submitted.
-    fn analyze_with(&mut self, ids: &[i64], force: bool, s: crate::analysis::AnalysisSettings) -> Vec<i64> {
-        let mut submitted = vec![];
-        let mut n = 0;
-        for id in ids {
-            let Some(t) = self.track_mut(*id) else { continue };
-            // Analysis Lock: a locked track is never re-analysed (its grid, key, waveform and
-            // gain stay as they are), even by "Re-analyze".
-            if t.missing || (t.analyzed == 3) || (!force && t.analyzed == 1) || (t.grid_locked && t.analyzed == 1) {
+    /// Analyze Track replaces a stored grid only when BPM analysis is on
+    /// and the new grid has actually been measured.
+    pub fn reanalyze(&mut self, ids: &[i64]) {
+        self.queue_analysis(ids, true, AnalysisKind::Reanalyze);
+    }
+
+    pub fn analyze_key_tracks(&mut self, ids: &[i64]) {
+        self.queue_analysis(ids, true, AnalysisKind::KeyOnly);
+    }
+
+    fn queue_analysis(&mut self, ids: &[i64], force: bool, kind: AnalysisKind) {
+        let mut settings = self.analysis_settings();
+        if kind == AnalysisKind::KeyOnly {
+            settings.do_key = true;
+        }
+        for &id in ids {
+            let Some(t) = self.track(id) else { continue };
+            if t.missing || t.analyzed == 3 || (!force && t.analyzed == 1)
+                || (t.grid_locked && (t.analyzed == 1 || kind == AnalysisKind::KeyOnly)) {
                 continue;
             }
-            t.analyzed = 3;
-            let path = t.path.clone();
-            n += 1;
-            submitted.push(*id);
-            let supplied = crate::sampler_lib::pack_grid::for_analysis(&self.db, *id, &path);
-            self.pool.submit(AnalysisJob { track_id: *id, path, settings: s.clone(), supplied });
+            let job = AnalysisJob::for_track(t, settings.clone(), kind, &self.db);
+            if kind == AnalysisKind::KeyOnly {
+                if !self.key_requested.insert(id) {
+                    continue;
+                }
+            } else if let Some(t) = self.track_mut(id) {
+                t.analyzed = 3;
+            }
+            self.pool.submit(job);
+            self.analysis_total += 1;
         }
-        self.analysis_total += n;
         self.list_dirty = true;
-        submitted
     }
 
     pub fn poll_analysis(&mut self) {
-        while let Ok((id, r)) = self.pool.rx.try_recv() {
+        while let Ok((job, reply)) = self.pool.rx.try_recv() {
             self.analysis_done += 1;
-            self.apply_analysis(id, r);
+            match reply {
+                AnalysisReply::Key(r) => self.apply_key_job(job, r),
+                AnalysisReply::Track(r) => self.apply_analysis_result(job.track_id, r, Some(&job)),
+            }
         }
         if self.pool.pending.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             self.analysis_total = 0;
@@ -3358,11 +3297,27 @@ impl App {
     }
 
     pub fn apply_analysis(&mut self, id: i64, r: Result<crate::analysis::AnalysisResult, String>) {
+        self.apply_analysis_result(id, r, None);
+    }
+
+    fn apply_analysis_result(&mut self, id: i64, r: Result<crate::analysis::AnalysisResult, String>, job: Option<&AnalysisJob>) {
+        let Some(t) = self.track(id) else { return };
+        if job.is_some_and(|j| j.path != t.path) {
+            let status = self.db.track(id).filter(|t| t.analyzed != 3).map_or(0, |t| t.analyzed);
+            if let Some(t) = self.track_mut(id).filter(|t| t.analyzed == 3) {
+                t.analyzed = status;
+                self.list_dirty = true;
+            }
+            return;
+        }
         let existing_grid = self.db.grid(id).filter(|g| !g.is_empty());
+        let grid_unchanged = job.is_none_or(|j| j.same_grid(existing_grid.as_ref()));
+        let key_unchanged = grid_unchanged && job.is_none_or(|j| j.same_key(t));
+        let refresh_key = job.is_some_and(|j| matches!(j.kind, AnalysisKind::Reanalyze | AnalysisKind::RefreshAudio));
+        let refresh_grid = job.is_some_and(|j| j.kind == AnalysisKind::Reanalyze && j.settings.do_grid);
         // Earlier analysis means a stored waveform (a grid alone can come from an import).
         let had_analysis = self.db.has_wave(id);
         let keep_tag_key = self.prefs.keep_tag_key;
-        let key_requested = self.key_requested.remove(&id);
         // Enhanced (beta) key analysis: both keys are kept (recorded at the end); the preference
         // picks the one shown.
         let key_nn_rec = r.as_ref().ok().and_then(|x| x.key_nn.map(|n| (x.key, n)));
@@ -3390,19 +3345,11 @@ impl App {
                 t.raw_samples = res.raw_samples;
                 t.gain_db = res.gain_db;
                 let measured_peak = res.peak;
-                // A locked grid, or one that came with an imported library, is kept as it is.
-                let keep_grid = t.grid_locked || existing_grid.is_some();
-                // A key the user set (or one from an imported library) is only replaced when the
-                // track had no key, or on its first analysis when the key came from tags.
+                let replace_grid = refresh_grid && grid_unchanged && res.grid.as_ref().is_some_and(|g| !g.is_empty());
+                let keep_grid = t.grid_locked || !grid_unchanged || (existing_grid.is_some() && !replace_grid);
                 let res_key = crate::key_nn_app::chosen_key(&key_nn_prefs, res.key, res.key_nn);
-                if !t.grid_locked && (0..24).contains(&res_key) && (key_requested || (!t.key_manual && (t.key < 0 || (first_analysis && !keep_grid && !keep_tag_key)))) {
-                    // Analyze Key asked for it explicitly: replaces even a chosen key.
-                    t.set_key(res_key);
-                    key_nn_applied = true;
-                    if key_requested {
-                        t.key_manual = false;
-                    }
-                }
+                let replace_tag = first_analysis && existing_grid.is_none() && !keep_tag_key;
+                key_nn_applied = key_unchanged && key_analysis::apply_track_key(t, res_key, refresh_key, replace_tag);
                 let mut save_grid = None;
                 if !keep_grid {
                     if let Some(g) = res.grid {
@@ -3410,7 +3357,7 @@ impl App {
                         save_grid = Some(g);
                     }
                 } else if let Some(g) = &existing_grid {
-                    if g.first_bpm() > 0.0 {
+                    if t.bpm <= 0.0 && g.first_bpm() > 0.0 {
                         t.bpm = g.first_bpm();
                     }
                 }
@@ -3501,17 +3448,6 @@ impl App {
         }
         // Analysis results are not user edits: keep them off the undo stack.
         self.save_track_quiet(id);
-    }
-
-    /// Re-analyse ignoring the stored grid (explicit "Analyze Track" from the menu).
-    pub fn reanalyze(&mut self, ids: &[i64]) {
-        for id in ids {
-            let locked = self.track(*id).map(|t| t.grid_locked).unwrap_or(true);
-            if !locked {
-                let _ = self.db.conn.execute("DELETE FROM grids WHERE track_id=?1", [id]);
-            }
-        }
-        self.analyze(ids, true);
     }
 
     // ------------------------------------------------------------------ player
@@ -4391,16 +4327,9 @@ impl App {
             fresh.play_count = t.play_count;
             fresh.missing = t.missing;
             fresh.raw_samples = t.raw_samples;
-            // A key the user chose stays (tags never replace it).
-            fresh.key_manual = t.key_manual;
-            if t.key_manual {
-                fresh.key = t.key;
-                fresh.key_text = t.key_text.clone();
-            }
+            key_analysis::preserve_on_tag_reload(&mut fresh, &t);
             if t.analyzed == 1 {
                 fresh.bpm = t.bpm;
-                fresh.key = t.key;
-                fresh.key_text = t.key_text.clone();
                 fresh.duration = t.duration;
             }
             if let Some(slot) = self.track_mut(*id) {

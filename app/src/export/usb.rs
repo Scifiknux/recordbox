@@ -1237,6 +1237,19 @@ pub fn row_key_name(t: &Track) -> String {
     }
 }
 
+/// An export owns a snapshot. The library receives its analysis separately,
+/// so the first device write must use the new key here as well.
+pub(super) fn fill_export_key(t: &mut Track, settings: &crate::analysis::AnalysisSettings, rb: i32, nn: Option<crate::key_nn::NnKey>) {
+    if !settings.do_key || t.grid_locked || t.key_manual || t.key >= 0 || !t.key_text.trim().is_empty() {
+        return;
+    }
+    let prefs = crate::key_nn_app::KeyNnPrefs { mode: u8::from(settings.key_nn) };
+    let key = crate::key_nn_app::chosen_key(&prefs, rb, nn);
+    if (0..24).contains(&key) {
+        t.set_key(key);
+    }
+}
+
 /// A row rekordbox itself wrote for this local file: no recorded source, the same size, and
 /// the content path rekordbox's rules give this track (artist/album folders, file name, with
 /// or without a "-N" suffix), compared without regard to case or normalisation. Several
@@ -1300,7 +1313,8 @@ pub fn run_export(mut req: ExportRequest, progress: &dyn Fn(Progress), cancel: &
         progress(Progress::Step { done: i, total: n_needs, text: format!("Analyzing {}", et.track.display_title()) });
         // A grid already travelling with this track is authoritative. When
         // only the waveform is missing, analyse it in waveform-only mode.
-        let r = crate::analysis::analyze_with_grid(&et.track.path, &req.analysis, et.grid.as_ref()).map_err(|e| e.to_string());
+        let saved = et.grid.as_ref().map(|g| (g, et.track.bpm));
+        let r = crate::analysis::analyze_with_track_grid(&et.track.path, &req.analysis, saved).map_err(|e| e.to_string());
         if let Ok(res) = &r {
             if et.grid.is_none() {
                 et.grid = res.grid.clone();
@@ -1308,6 +1322,7 @@ pub fn run_export(mut req: ExportRequest, progress: &dyn Fn(Progress), cancel: &
             if et.wave.is_none() {
                 et.wave = Some(res.wave.clone());
             }
+            fill_export_key(&mut et.track, &req.analysis, res.key, res.key_nn);
             et.track.raw_samples = res.raw_samples;
             et.track.sample_rate = res.sample_rate;
             if et.track.duration <= 0.0 {

@@ -437,7 +437,7 @@ fn rank_by_support(top: &[i32], others: &[i32], bonus: [f32; 5]) -> Vec<usize> {
 
 /// Sum in the original's order: four interleaved partial sums, combined pairwise, then the
 /// remaining one to three values.
-fn sum_lanes(v: &[f32]) -> f32 {
+pub(super) fn sum_lanes(v: &[f32]) -> f32 {
     let mut lane = [0f32; 4];
     let quads = v.len() / 4;
     for q in 0..quads {
