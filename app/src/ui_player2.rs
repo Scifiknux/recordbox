@@ -436,12 +436,12 @@ pub fn grid_strip(app: &mut App, ui: &mut Ui, s: Rect, main: Rect) {
     if ib(ui, app, 325.0, "gr", GridIcon::MoveRight, if fc { "Shift Beatgrid right" } else { "Shift the whole Beatgrid right" }, false).clicked() {
         app.grid_shift(step);
     }
-    // Beat intervals: 0.01 BPM a click.
+    // Beat intervals move the reference beat one millisecond per click.
     if ib(ui, app, 359.0, "gw", GridIcon::Wide, "Expand beat intervals", false).clicked() {
-        app.grid_scale_bpm(|v| ((v - 0.01) * 100.0).round() / 100.0);
+        app.grid_interval(1);
     }
     if ib(ui, app, 388.0, "gn", GridIcon::Narrow, "Shrink beat intervals", false).clicked() {
-        app.grid_scale_bpm(|v| ((v + 0.01) * 100.0).round() / 100.0);
+        app.grid_interval(-1);
     }
     if ib(ui, app, 422.0, "g2", GridIcon::Double, "Double the BPM value", false).clicked() {
         app.grid_double_half(true);

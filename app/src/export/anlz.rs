@@ -180,7 +180,8 @@ pub fn pqtz_entries(sec: &[u8]) -> Vec<(u16, u16, u32)> {
 /// | 32 | the last PQTZ entry |
 /// | 40 | u32 number of beats |
 /// | 44 | u32 sum over all PQTZ entries of beat + tempo + ms |
-/// | 48 | 8 zero bytes |
+/// | 48 | u32 beat index + 1 of the explicit bar origin, 0 for automatic |
+/// | 52 | u32 reserved |
 /// | 56 | one u16 per beat: the beat time's microseconds within its millisecond (0–999) |
 ///
 /// `fractions` holds that last value per beat (missing ones are written as 0). Nothing in the
@@ -212,7 +213,8 @@ pub fn pqt2(entries: &[(u16, u16, u32)], fractions: &[u16]) -> Vec<u8> {
 /// EXT file has exactly the same number of beats as the current DAT.
 pub(super) fn pqt2_matches(entries: &[(u16, u16, u32)], sec: &[u8]) -> bool {
     sec.len() == 56 + entries.len() * 2
-        && sec[..56] == pqt2(entries, &[])[..56]
+        && sec[..48] == pqt2(entries, &[])[..48]
+        && u32::from_be_bytes(sec[48..52].try_into().unwrap()) as usize <= entries.len()
         && sec[56..].chunks_exact(2).all(|c| u16::from_be_bytes([c[0], c[1]]) < 1000)
 }
 
@@ -485,6 +487,8 @@ pub fn build(usb_path: &str, beats: &[Beat], wave: &Waveform, cues: &[Cue], raw_
 pub struct Overrides {
     pub sections: std::collections::HashMap<String, Vec<u8>>,
     pub grid_same: bool,
+    /// Zero-based beat explicitly chosen as bar 1.
+    pub bar_origin: Option<usize>,
     /// Recordbox's own phrase section (unmasked), used when rekordbox's can't be.
     pub pssi: Option<Vec<u8>>,
     /// The track's analysis files already on the drive, by extension ("DAT", "EXT", "2EX"), in
@@ -767,7 +771,11 @@ pub fn build_with(usb_path: &str, beats: &[Beat], wave: &Waveform, cues: &[Cue],
                 // written (same count); for rekordbox's grid without its PQT2 they are unknown: 0.
                 let own = take_grid("PQTZ").is_none();
                 let fr: Vec<u16> = if own && beats.len() == entries.len() { beats.iter().map(|b| micros(b.time)).collect() } else { vec![] };
-                ext.push(pqt2(&entries, &fr));
+                let mut grid = pqt2(&entries, &fr);
+                if let Some(i) = ov.and_then(|o| o.bar_origin).filter(|&i| i < entries.len()) {
+                    grid[48..52].copy_from_slice(&(i as u32 + 1).to_be_bytes());
+                }
+                ext.push(grid);
             }
         }
     }
@@ -882,7 +890,7 @@ mod tests {
             }
         }
         device.insert("EXT", list);
-        let ov = Overrides { sections: Default::default(), grid_same: false, pssi: None, device, pvdi: None };
+        let ov = Overrides { sections: Default::default(), grid_same: false, bar_origin: None, pssi: None, device, pvdi: None };
         let again = build_with("/Contents/a.mp3", &g, &w, &[], 441_000, 44100, Some(&ov));
         std::fs::write(dir.join("B.EXT"), &again.ext).unwrap();
         let out = read_section_list(&dir.join("B.EXT"));

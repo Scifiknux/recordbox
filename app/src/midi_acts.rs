@@ -907,8 +907,8 @@ pub fn part_doubles_tick(app: &mut App) {
 /// The grid change the jog asked for while GRID ADJUST / SLIDE is held, at most every 100 ms
 /// as rekordbox's timers 18 / 19 (`UiPlayer::timerCallback` 0x101ab9d40): the platter's
 /// travel in milliseconds of the track (`jog * 60000 / rpm`), whole milliseconds. SLIDE moves
-/// the grid by that time; ADJUST changes the beat interval by that many 0.01 BPM steps
-/// (a decision: the switch events 81 / 82 it sends were not followed).
+/// the grid by that time. ADJUST sends switch 81 (expand) or 82 (shrink)
+/// with the same millisecond travel, measured at the beat near the cursor.
 pub fn grid_tick(app: &mut App, hub: &Arc<Hub>) {
     if app.midi.more.grid_at.map(|t| t.elapsed() < Duration::from_millis(100)).unwrap_or(false) {
         return;
@@ -936,7 +936,7 @@ fn grid_flush(app: &mut App, hub: &Arc<Hub>, n: usize) {
     if mode == 2 {
         app.with_deck(n as u8, |a| a.grid_shift(ms / 1000.0));
     } else {
-        app.with_deck(n as u8, |a| a.grid_scale_bpm(|v| ((v - ms * 0.01) * 100.0).round() / 100.0));
+        app.with_deck(n as u8, |a| a.grid_interval(ms as i64));
     }
 }
 

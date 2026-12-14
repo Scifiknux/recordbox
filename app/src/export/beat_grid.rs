@@ -68,10 +68,23 @@ fn decode(grid: &[u8], parts: Option<&[u8]>) -> Option<BeatGrid> {
         return None;
     }
     // Never splice another analysis pass's fractions into this grid.
-    let fractions = parts
-        .filter(|s| anlz::pqt2_matches(&entries, s))
-        .map(anlz::pqt2_fractions)
-        .unwrap_or_default();
+    let full = parts.filter(|s| anlz::pqt2_matches(&entries, s));
+    let fractions = full.map(anlz::pqt2_fractions).unwrap_or_default();
+    // A manual edit may clear the extended beat list while retaining
+    // the selected bar origin in a 56-byte PQT2 header.
+    let offset_only = parts.filter(|s| {
+        s.len() == 56
+            && &s[..4] == b"PQT2"
+            && s[4..8] == 56u32.to_be_bytes()
+            && s[8..12] == 56u32.to_be_bytes()
+            && s[24..48].iter().all(|b| *b == 0)
+    });
+    let origin = full.or(offset_only).and_then(|s| {
+        let offset = u32::from_be_bytes(s[48..52].try_into().ok()?);
+        (offset as usize)
+            .checked_sub(1)
+            .filter(|&i| i < entries.len())
+    });
     let mut listed = Vec::with_capacity(entries.len());
     for (i, (beat, tempo, ms)) in entries.into_iter().enumerate() {
         if !(1..=4).contains(&beat) || tempo == 0 {
@@ -87,14 +100,16 @@ fn decode(grid: &[u8], parts: Option<&[u8]>) -> Option<BeatGrid> {
         }
         listed.push((time, bpm, beat as u8));
     }
-    Some(BeatGrid::from_timed_beats(listed))
+    let mut g = BeatGrid::from_timed_beats(listed);
+    g.bar_origin = origin;
+    Some(g)
 }
 
 /// Before precise imports, the library held only whole-millisecond tempo
 /// anchors. Only upgrade a previously synced track that still matches that
 /// exact projection. Never replace a locally edited grid on a close match.
 fn is_old_import(local: &BeatGrid, source: &BeatGrid) -> bool {
-    if !local.listed.is_empty() || local.listed_for != 0 {
+    if local.bar_origin.is_some() || !local.listed.is_empty() || local.listed_for != 0 {
         return false;
     }
     let Some(list) = source.current_list() else {
@@ -223,5 +238,19 @@ mod tests {
         malformed.truncate(i + 8);
         std::fs::write(&dat, &malformed).unwrap();
         assert!(read(&dat).is_none());
+    }
+
+    #[test]
+    fn an_offset_only_header_retains_the_bar_origin_without_inventing_fractions() {
+        let files = files();
+        let dat = anlz::section_list(&files.dat);
+        let mut header = anlz::pqt2(&[], &[]);
+        header[48..52].copy_from_slice(&3u32.to_be_bytes());
+        let mut ext = vec![("PQT2".to_string(), header)];
+        let g = from_sections(&dat, &ext).unwrap();
+        assert_eq!(g.bar_origin, Some(2));
+        assert_eq!(g.listed[2], (1.004, 123.4, 1));
+        ext[0].1[48..52].copy_from_slice(&4000u32.to_be_bytes());
+        assert_eq!(from_sections(&dat, &ext).unwrap().bar_origin, None);
     }
 }

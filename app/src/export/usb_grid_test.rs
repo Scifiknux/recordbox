@@ -30,6 +30,7 @@ fn export_grid(grid: &BeatGrid, sr: u32, frames: usize) -> Written {
     let db = crate::db::Db::open(&library).unwrap();
     let saved = db.grid(track.id).unwrap();
     let anchors_match = grid.anchors_key() == saved.anchors_key();
+    assert_eq!(grid.bar_origin, saved.bar_origin);
     let id = track.id;
     let item = ExportTrack {
         track,
@@ -77,6 +78,9 @@ fn export_grid(grid: &BeatGrid, sr: u32, frames: usize) -> Written {
         assert!(imported.grid.is_none());
     } else {
         let read = imported.grid.unwrap();
+        assert_eq!(grid.bar_origin, read.bar_origin);
+        let offset = u32::from_be_bytes(ext["PQT2"][48..52].try_into().unwrap());
+        assert_eq!(offset as usize, grid.bar_origin.map_or(0, |i| i + 1));
         let beats = read.beats(frames as f64 / f64::from(sr) + 3.0);
         assert_eq!(
             beats.len(),
@@ -297,4 +301,25 @@ fn tempo_usb_against_oracle() {
     let n = all.len();
     eprintln!("USB tempo: {n} cases, {beats} beats, exact counts {counts}, PQTZ {grids}, PQT2 fractions {fractions}, stable anchors {anchors}");
     assert_eq!((counts, grids, fractions, anchors), (n, n, n, n));
+}
+
+#[test]
+fn bar_origin_survives_the_library_and_device_without_moving_beats() {
+    let list: Vec<_> = (0..16)
+        .map(|i| ((10523 + i * 500000) as f64 / 1e6, 120., (i % 4 + 1) as u8))
+        .collect();
+    let mut g = BeatGrid::from_timed_beats(list);
+    let plain = g.clone();
+    g.bar_origin = Some(8);
+    assert!(!crate::app::grids_match(&g, &plain));
+    let beats = g.beats(8.);
+    let label = |i: usize| crate::player_ext::bars_from(&beats, beats[i].time, 8);
+    assert_eq!(label(0), "-2.1Bars");
+    assert_eq!(label(7), "-1.4Bars");
+    assert_eq!(label(8), "1.1Bars");
+    assert_eq!(label(12), "2.1Bars");
+    let read = export_grid(&g, 44100, 44100 * 8);
+    assert_eq!(read.entries.len(), 16);
+    assert_eq!(read.fractions, vec![523; 16]);
+    assert_eq!(read.entries[8], (1, 12000, 4010));
 }

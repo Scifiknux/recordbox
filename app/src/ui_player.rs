@@ -739,7 +739,10 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
     if app.deck.track.is_some() {
         // bar.beat readout, ending 2 pt left of the playhead (hot cue letters cover its end)
         let mem: Vec<f64> = if app.prefs.beat_count_mode == 0 { vec![] } else { app.deck.cues.iter().filter(|c| c.kind == CueKind::Memory).map(|c| c.start).collect() };
-        let label = crate::player_ext::beat_count_label(&app.deck.beats, &mem, pos, app.prefs.beat_count_mode);
+        let label = match (app.prefs.beat_count_mode, app.deck.grid.bar_origin) {
+            (0, Some(first)) => crate::player_ext::bars_from(&app.deck.beats, pos, first),
+            (mode, _) => crate::player_ext::beat_count_label(&app.deck.beats, &mem, pos, mode),
+        };
         let ly = if half_mode { fy(r.min.y + 6.5) } else { r.min.y - 10.2 };
         p.text(pos2(cx - 2.0, ly), Align2::RIGHT_CENTER, label, bold(14.0), BEAT_BLUE.c());
     }

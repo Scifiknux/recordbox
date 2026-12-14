@@ -777,11 +777,7 @@ pub fn run(app: &mut App, ka: Ka, unit: u8, press: bool) {
         }),
         GridShift(d, large) => on_deck(app, unit, |a| a.grid_shift(d as f64 * if large { 0.005 } else { 0.001 })),
         GridCenter => on_deck(app, unit, |a| a.grid_center()),
-        GridInterval(d, large) => on_deck(app, unit, |a| {
-            // (Expand = the beats further apart = a lower BPM; 0.01 BPM a step, 0.1 large.)
-            let step = if large { 0.1 } else { 0.01 };
-            a.grid_scale_bpm(|v| ((v - d as f64 * step) * 100.0).round() / 100.0)
-        }),
+        GridInterval(d, large) => on_deck(app, unit, |a| a.grid_interval(i64::from(d) * if large { 3 } else { 1 })),
         GridWhole(whole) => on_deck(app, unit, |a| a.grid_adjust_from(!whole)),
         Tap => on_deck(app, unit, |a| a.grid_tap()),
         Sync => on_deck(app, unit, |a| a.toggle_beat_sync()),
@@ -837,7 +833,7 @@ pub fn run(app: &mut App, ka: Ka, unit: u8, press: bool) {
             app.set_metronome_volume(v % 3 + 1);
         }
         GridHalfDouble(d) => on_deck(app, unit, |a| a.grid_double_half(d)),
-        SetDownbeat => on_deck(app, unit, |a| a.grid_set_downbeat()),
+        SetDownbeat => on_deck(app, unit, |a| a.grid_set_bar_origin()),
         GridUndo(undo) => on_deck(app, unit, |a| if undo { a.grid_undo() } else { a.grid_redo() }),
         MemLoopActive(n) => on_deck(app, unit, |a| toggle_active_loop(a, CueKind::Memory, n as i32)),
         HotLoopActive(n) => on_deck(app, unit, |a| toggle_active_loop(a, CueKind::Hot, n as i32)),

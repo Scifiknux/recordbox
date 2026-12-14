@@ -1034,7 +1034,7 @@ pub(crate) fn grid_panel(app: &mut App, ui: &mut Ui, area: Rect, n: u8, right: b
         resp
     };
     if tb(ui, &p, at(50.0, 273.0, 50.0, 26.0), "set11", "Set", enabled && has_grid).on_hover_text("Set the 1.1 Bars position to the current position.").clicked() && enabled && has_grid {
-        app.grid_set_downbeat();
+        app.grid_set_bar_origin();
     }
     let kc = at(63.0, 306.0, 24.0, 24.0).center();
     let db = app.gain_db();
@@ -1092,8 +1092,8 @@ pub(crate) fn grid_panel(app: &mut App, ui: &mut Ui, area: Rect, n: u8, right: b
     if tb(ui, &p, at(105.0, 335.0, 50.0, 26.0), "tap", "TAP", enabled).on_hover_text("Set BPM with the tapping interval").clicked() && enabled {
         app.grid_tap();
     }
-    // The grid moves (1 ms, fast 3 ms; held 10 / 30) and the interval changes (0.01 BPM, fast
-    // 0.03; held 0.10 / 0.30): `GridViewPanel::buttonClicked`.
+    // The grid moves (1 ms, fast 3 ms; held 10 / 30) and interval changes at the cursor
+    // (same millisecond steps): `GridViewPanel::buttonClicked`.
     let moves: [(f32, &str, f64, &str); 4] = [(160.0, "Grid_Button_MoveLeftFast.svg", -3.0, "Shift Beatgrid left (fast)"), (215.0, "Grid_Button_MoveLeft.svg", -1.0, "Shift Beatgrid left"), (270.0, "Grid_Button_MoveRight.svg", 1.0, "Shift Beatgrid right"), (325.0, "Grid_Button_MoveRightFast.svg", 3.0, "Shift Beatgrid right (fast)")];
     for (x, name, ms, t) in moves {
         let (c, held) = skin_btn(ui, app, at(x, 273.0, 50.0, 26.0), name, name, t, enabled);
@@ -1105,8 +1105,7 @@ pub(crate) fn grid_panel(app: &mut App, ui: &mut Ui, area: Rect, n: u8, right: b
     for (x, name, steps, t) in ints {
         let (c, held) = skin_btn(ui, app, at(x, 304.0, 50.0, 26.0), name, name, t, enabled);
         if c || held {
-            let k = steps * if held { 10.0 } else { 1.0 } * 0.01;
-            app.grid_scale_bpm(|v| ((v + k) * 100.0).round() / 100.0);
+            app.grid_interval(-steps as i64 * if held { 10 } else { 1 });
         }
     }
     if skin_btn(ui, app, at(160.0, 335.0, 50.0, 26.0), "grid_beat2timesBtn.svg", "x2", "Double the BPM value", enabled).0 {
@@ -1321,17 +1320,8 @@ pub(crate) fn control_strip(app: &mut App, ui: &mut Ui, area: Rect, vertical: bo
 /// bar ("12.3Bars"); before the first down beat the bars count backwards from -1, as capture
 /// 01 shows ("-1.2Bars" three beats before the first bar).
 pub(crate) fn bars_text(beats: &[Beat], t: f64) -> String {
-    if beats.is_empty() {
-        return String::new();
-    }
-    let i = beats.partition_point(|b| b.time <= t + 1e-4).max(1) - 1;
-    let fd = beats.iter().position(|x| x.beat == 1).unwrap_or(0);
-    if i < fd {
-        let back = fd - i; // beats to the first down beat: 1..
-        return format!("-{}.{}Bars", (back + 3) / 4, 4 - (back - 1) % 4);
-    }
-    let bars = beats[fd..=i].iter().filter(|x| x.beat == 1).count().max(1);
-    format!("{}.{}Bars", bars, beats[i].beat)
+    let first = beats.iter().position(|x| x.beat == 1).unwrap_or(0);
+    crate::player_ext::bars_from(beats, t, first)
 }
 
 /// The beat-count text of a deck (the bar count, or the count to the next memory cue).
@@ -1340,6 +1330,9 @@ pub(crate) fn beat_count_text(app: &App, pos: f64) -> String {
         return String::new();
     }
     if app.prefs.beat_count_mode == 0 {
+        if let Some(first) = app.deck.grid.bar_origin {
+            return crate::player_ext::bars_from(&app.deck.beats, pos, first);
+        }
         return bars_text(&app.deck.beats, pos);
     }
     let mem: Vec<f64> = app.deck.cues.iter().filter(|c| c.kind == CueKind::Memory).map(|c| c.start).collect();

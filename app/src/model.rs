@@ -306,6 +306,10 @@ pub struct BeatGrid {
     pub listed: Vec<(f64, f64, u8)>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub listed_for: u64,
+    /// Zero-based beat chosen as "1.1 Bars", if explicitly set. On disk
+    /// the extended grid uses index + 1, reserving 0 for the first downbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_origin: Option<usize>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -334,7 +338,7 @@ impl BeatGrid {
     }
     /// A grid with rekordbox's own beat list kept beside its anchors (see `listed`).
     pub fn with_listed(anchors: Vec<GridAnchor>, listed: Vec<(f64, f64, u8)>) -> BeatGrid {
-        let mut g = BeatGrid { anchors, listed, listed_for: 0 };
+        let mut g = BeatGrid { anchors, listed, listed_for: 0, bar_origin: None };
         if !g.listed.is_empty() {
             g.listed_for = g.anchors_key();
         }

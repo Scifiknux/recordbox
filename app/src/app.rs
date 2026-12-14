@@ -713,7 +713,7 @@ mod related_tests {
 pub fn grids_match(a: &BeatGrid, b: &BeatGrid) -> bool {
     // Cached analysis sections can otherwise replace a newly analysed
     // beat list with the same anchors but different fractions or length.
-    a.current_list() == b.current_list() && a.anchors.len() == b.anchors.len() && a.anchors.iter().zip(&b.anchors).all(|(x, y)| (x.time - y.time).abs() < 0.001 && (x.bpm - y.bpm).abs() < 0.01 && x.beat == y.beat)
+    a.bar_origin == b.bar_origin && a.current_list() == b.current_list() && a.anchors.len() == b.anchors.len() && a.anchors.iter().zip(&b.anchors).all(|(x, y)| (x.time - y.time).abs() < 0.001 && (x.bpm - y.bpm).abs() < 0.01 && x.beat == y.beat)
 }
 
 pub fn key_distance(a: i32, b: i32) -> Option<i32> {
@@ -1041,8 +1041,17 @@ pub struct Toast {
     pub error: bool,
 }
 
+pub(crate) struct PendingGridEdit {
+    deck: u8,
+    track: i64,
+    start: Option<usize>,
+    before: BeatGrid,
+    after: BeatGrid,
+}
+
 #[derive(Default)]
 pub struct Dialogs {
+    pub(crate) confirm_grid: Option<PendingGridEdit>,
     pub prefs_open: bool,
     pub prefs_tab: u8,
     /// Shortcuts window, backup/restore, reset confirmations (prefs_ext.rs).
@@ -4032,40 +4041,6 @@ impl App {
         self.deck.grid_undo.push(old);
         self.deck.grid_redo.clear();
         self.set_deck_grid(g, true);
-    }
-    fn anchor_at(&self, t: f64) -> usize {
-        self.deck.grid.anchors.iter().rposition(|x| x.time <= t + 1e-6).unwrap_or(0)
-    }
-    pub fn grid_scale_bpm(&mut self, f: impl Fn(f64) -> f64) {
-        if !self.grid_editable() {
-            return;
-        }
-        let mut g = self.deck.grid.clone();
-        let p = self.pos();
-        let Some(b) = nearest_beat(&self.deck.beats, p) else { return };
-        if self.deck.x.grid_start.is_some() {
-            // Keep the beat at the playhead and change the tempo from there on.
-            let i = self.anchor_at(b.time);
-            let bpm = f(g.anchors[i].bpm).clamp(40.0, 499.0);
-            g.anchors.truncate(i + 1);
-            if (g.anchors[i].time - b.time).abs() < 1e-6 {
-                g.anchors[i].bpm = bpm;
-            } else {
-                g.anchors.push(GridAnchor { time: b.time, bpm, beat: b.beat });
-            }
-        } else {
-            // Whole track: one tempo, keeping the beat nearest the playhead in place.
-            let bpm = f(g.anchors[self.anchor_at(b.time)].bpm).clamp(40.0, 499.0);
-            g = BeatGrid { anchors: vec![GridAnchor { time: b.time, bpm, beat: b.beat }], ..Default::default() };
-        }
-        self.push_grid(g);
-    }
-    pub fn grid_set_bpm(&mut self, bpm: f64) {
-        if !(40.0..=499.0).contains(&bpm) {
-            self.toast_err("BPM value should be between 40 and 499.");
-            return;
-        }
-        self.grid_scale_bpm(|_| bpm);
     }
     pub fn grid_tap(&mut self) {
         if self.deck.track.and_then(|id| self.track(id)).map(|t| t.grid_locked).unwrap_or(false) {

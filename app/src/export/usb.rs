@@ -1500,7 +1500,7 @@ pub fn run_export(mut req: ExportRequest, progress: &dyn Fn(Progress), cancel: &
         // Without "including cue points" a track that is already on the drive keeps its cues.
         let device_cues: Option<Vec<Cue>> = (req.keep_device_cues && lib.tracks.contains_key(&dev_id)).then(|| anlz::parse_cues(device.get("EXT").map(Vec::as_slice).unwrap_or(&[]), device.get("DAT").map(Vec::as_slice).unwrap_or(&[]))).filter(|_| device.values().any(|l| !l.is_empty()));
         let cues: &[Cue] = device_cues.as_deref().unwrap_or(&et.cues);
-        let ov = Some(anlz::Overrides { sections, grid_same: et.grid_same, pssi: phrases.get(&t.id).map(crate::phrase::pssi), device, pvdi: et.vocal.as_deref().map(anlz::pvdi) });
+        let ov = Some(anlz::Overrides { sections, grid_same: et.grid_same, bar_origin: et.grid.as_ref().and_then(|g| g.bar_origin), pssi: phrases.get(&t.id).map(crate::phrase::pssi), device, pvdi: et.vocal.as_deref().map(anlz::pvdi) });
         let files = anlz::build_with(&usb_path, &beats, &wave, cues, t.raw_samples, t.sample_rate, ov.as_ref());
         let base = match anlz_base(&prev.analyze_path) {
             Some(b) => b,

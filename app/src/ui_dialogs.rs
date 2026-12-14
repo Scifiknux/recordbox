@@ -426,6 +426,19 @@ fn export_window(app: &mut App, ctx: &Context) {
 
 fn confirm_windows(app: &mut App, ctx: &Context) {
     let center = egui::Align2::CENTER_CENTER;
+    if app.dialogs.confirm_grid.is_some() {
+        let mut answer = None;
+        kit::dialog(ctx, "Adjust Beatgrid").resizable(false).anchor(center, vec2(0.0, 0.0)).show(ctx, |ui| {
+            kit::apply_style(ui);
+            ui.set_width(360.0);
+            kit::message(ui, "The bpm of the loaded track is not constant.");
+            kit::message_note(ui, "Do you really start adjustment?");
+            answer = kit::dialog_buttons(ui, &["OK", "Cancel"]);
+        });
+        if let Some(button) = answer {
+            app.confirm_grid_interval(button == 0);
+        }
+    }
     if let Some((id, name, folder)) = app.dialogs.confirm_delete_node.clone() {
         let mut answer = None;
         kit::dialog(ctx, if folder { "Delete Folder" } else { "Delete Playlist" }).resizable(false).anchor(center, vec2(0.0, 0.0)).show(ctx, |ui| {

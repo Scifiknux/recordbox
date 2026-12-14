@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 struct Steady {
     anchors: [GridAnchor; 1],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bar_origin: Option<usize>,
     interval_delta_us: Vec<i32>,
 }
 
@@ -46,6 +48,7 @@ impl Steady {
         }
         Some(Self {
             anchors: [a],
+            bar_origin: grid.bar_origin,
             interval_delta_us: deltas,
         })
     }
@@ -66,7 +69,9 @@ impl Steady {
             beat = beat % 4 + 1;
             list.push((t as f64 / 1e6, a.bpm, beat));
         }
-        Some(BeatGrid::with_listed(vec![a], list))
+        let mut g = BeatGrid::with_listed(vec![a], list);
+        g.bar_origin = self.bar_origin.filter(|&i| i < g.listed.len());
+        Some(g)
     }
 }
 

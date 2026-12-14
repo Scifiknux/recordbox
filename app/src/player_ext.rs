@@ -282,6 +282,16 @@ pub fn jump_label(beats: f64, bars: bool) -> String {
     }
 }
 
+/// Count from an explicit bar origin or the grid's first downbeat. The
+/// four beats just before it are -1.1 through -1.4. There is no bar zero.
+pub fn bars_from(beats: &[Beat], t: f64, first: usize) -> String {
+    if first >= beats.len() { return String::new(); }
+    let index = beats.partition_point(|b| b.time <= t + 1e-4).saturating_sub(1);
+    let relative = index as i64 - first as i64;
+    let bar = relative.div_euclid(4) + i64::from(relative >= 0);
+    format!("{}.{}Bars", bar, relative.rem_euclid(4) + 1)
+}
+
 /// Current position as bars.beats ("1.1Bars" on the first downbeat).
 pub fn bars_label(beats: &[Beat], t: f64) -> String {
     if beats.is_empty() {
@@ -1632,7 +1642,7 @@ mod tests {
         let beats = grid(128);
         let mut st = Structure { mood: 1, phrases: vec![Phrase { beat: 1, kind: INTRO }, Phrase { beat: 33, kind: UP }, Phrase { beat: 65, kind: CHORUS }], end_beat: 128, rb: None };
         assert!(cut(&mut st, 49) && set_kind(&mut st, 49, DOWN));
-        let ov = crate::export::anlz::Overrides { sections: Default::default(), grid_same: false, pssi: Some(pssi(&st)), device: Default::default(), pvdi: None };
+        let ov = crate::export::anlz::Overrides { sections: Default::default(), grid_same: false, bar_origin: None, pssi: Some(pssi(&st)), device: Default::default(), pvdi: None };
         let files = crate::export::anlz::build_with("/Contents/a.mp3", &beats, &Waveform::default(), &[], 0, 44100, Some(&ov));
         let ext = crate::export::anlz::section_list(&files.ext);
         let sec = ext.iter().find(|(t, _)| t == "PSSI").map(|(_, b)| b.clone()).expect("PSSI written");
