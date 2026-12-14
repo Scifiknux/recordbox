@@ -25,14 +25,19 @@ pub(super) struct Pcm<'a> {
 impl<'a> Pcm<'a> {
     // Keep any zero-filled tail on the original clock without allocating
     // a second copy of the track or changing the playback decoder.
-    pub(super) fn range(self, start: usize, end: usize) -> impl Iterator<Item = (f32, f32)> + 'a {
+    fn raw(self, start: usize, end: usize) -> impl Iterator<Item = (f32, f32)> + 'a {
         let valid = self.stereo.len() / 2;
         let a = start.min(valid);
         let b = end.min(valid);
         self.stereo[2 * a..2 * b]
             .chunks_exact(2)
-            .map(|p| (reader_sample(p[0]), reader_sample(p[1])))
+            .map(|p| (p[0], p[1]))
             .chain(std::iter::repeat_n((0., 0.), (end - start) - (b - a)))
+    }
+
+    pub(super) fn range(self, start: usize, end: usize) -> impl Iterator<Item = (f32, f32)> + 'a {
+        self.raw(start, end)
+            .map(|(l, r)| (reader_sample(l), reader_sample(r)))
     }
 }
 
@@ -138,9 +143,18 @@ struct Levels {
 }
 
 #[inline]
-fn mix(left: f32, right: f32) -> f64 {
-    let l = left as f64 * (1. / 32767.);
-    let r = right as f64 * (1. / 32767.);
+fn mix<const LIVE: bool>(left: f32, right: f32) -> f64 {
+    // WaveZoom reads floating-point samples straight from the player.
+    // WaveCreator uses the integer file reader, including its divisor.
+    let sample = |x: f32| {
+        if LIVE {
+            x as f64
+        } else {
+            reader_sample(x) as f64 * (1. / 32767.)
+        }
+    };
+    let l = sample(left);
+    let r = sample(right);
     if (l.abs() - r.abs()).abs() >= 0.001 {
         (l + r) * 0.5
     } else if l.abs() > r.abs() {
@@ -180,8 +194,15 @@ fn filter<const LIVE: bool>(stereo: Pcm, sr: usize, n: usize) -> Levels {
         blue: Vec::with_capacity(if LIVE { ms } else { 0 }),
     };
     let mut start = 0;
-    for i in 1..=stereo.frames * 1000 / sr {
-        let end = (i * sr).div_ceil(1000);
+    // The file analyser emits only full windows. For the player also
+    // keep the valid part of a short last window, never old buffer data.
+    let ticks = if LIVE {
+        (stereo.frames * 1000).div_ceil(sr)
+    } else {
+        stereo.frames * 1000 / sr
+    };
+    for i in 1..=ticks {
+        let end = (i * sr).div_ceil(1000).min(stereo.frames);
         let mut p = [0.0f64; 4];
         let mut c = [0.0f64; 3];
         let mut t = [0.0f64; 3];
@@ -192,8 +213,8 @@ fn filter<const LIVE: bool>(stereo: Pcm, sr: usize, n: usize) -> Levels {
         // The reader clock never exceeds 48 samples per millisecond.
         let mut buffer = [0.; 48];
         let samples = &mut buffer[..(end - start)];
-        for (value, (left, right)) in samples.iter_mut().zip(stereo.range(start, end)) {
-            let x = mix(left, right);
+        for (value, (left, right)) in samples.iter_mut().zip(stereo.raw(start, end)) {
+            let x = mix::<LIVE>(left, right);
             max = max.max(x);
             min = min.min(x);
             *value = x;

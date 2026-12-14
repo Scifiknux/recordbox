@@ -2,7 +2,7 @@
 //! images with an integer number of columns. Drawing at fractional
 //! width keeps the envelopes stationary in track time while scrolling.
 
-use super::{display, Detail};
+use super::Detail;
 use crate::analysis::rb_wave::{colour, zoom};
 use eframe::egui::{pos2, Color32, Mesh, Painter, Rect};
 use std::ops::Range;
@@ -94,47 +94,29 @@ impl Detail<'_> {
         let mut mesh = Mesh::default();
         if let Some(z) = self.zoom {
             let width = lane.pps * zoom::TILE_MS as f64 / 1000.;
-            let columns = (width.floor() as usize).clamp(1, 16384);
-            let pitch = width / columns as f64;
+            let target = width.floor().max(1.) as usize;
+            let style = zoom::Style {
+                mode: self.mode,
+                full: lane.full.max(1.),
+                half: lane.half,
+                down: lane.down,
+                gain: self.wave.measured.as_ref().map(|w| w.gain),
+            };
             let start = lane.range.start as f64;
             let end = lane.range.end as f64;
             let first = ((start - lane.zero) / width).floor().max(0.) as usize;
             let last = (((end - lane.zero) / width).ceil().max(0.) as usize)
                 .min(z.len().div_ceil(zoom::TILE_MS));
-            let mut reader = z.reader(self.wave.measured.as_ref().map(|w| w.gain));
-            let mut peaks = Vec::new();
+            let pitch = width / zoom::TILE_MS.div_ceil(zoom::TILE_MS.div_ceil(target)) as f64;
             for tile in first..last {
                 let x = lane.zero + tile as f64 * width;
-                let colour = self.mode < 2;
-                if colour {
-                    let data = if self.mode == 0 { &z.blue } else { &z.colour };
-                    peaks.clear();
-                    peaks.extend((0..columns).map(|i| {
-                        let (a, b) = zoom::tile_span(tile, i, columns);
-                        colour::column(data, a, b)
-                    }));
-                }
-                let mut blue = (self.mode == 0).then(|| colour::Blue::new(columns, z.tile_samples));
-                for i in 0..columns {
+                let data = z.tile(tile, target, style);
+                for (i, col) in data.iter().enumerate() {
                     let left = (x + i as f64 * pitch).max(start);
                     let right = (x + (i + 1) as f64 * pitch).min(end);
-                    let (a, b) = zoom::tile_span(tile, i, columns);
-                    if a >= z.len() {
-                        break;
-                    }
-                    let full = lane.full.max(1.);
-                    if colour {
-                        let layers =
-                            colour::layers(&peaks, i, full, lane.half, lane.down, blue.as_mut());
-                        if right > left {
-                            for l in layers {
-                                lane.colour(&mut mesh, left as f32, right as f32, l);
-                            }
-                        }
-                    } else if right > left {
-                        let levels = reader.column(a, b);
-                        for (h, c) in zoom::layers(levels, full, lane.half) {
-                            lane.solid(&mut mesh, left as f32, right as f32, h, display(c));
+                    if right > left {
+                        for &layer in col {
+                            lane.colour(&mut mesh, left as f32, right as f32, layer);
                         }
                     }
                 }

@@ -6,6 +6,9 @@ use super::{filter, overview, preview_bytes, source, Envelope};
 use crate::audio::Decoded;
 use std::f64::consts::PI;
 
+mod tiles;
+pub(crate) use tiles::Style;
+
 pub(crate) struct Zoom {
     bands: Vec<[i16; 3]>,
     pub(crate) tile_samples: usize,
@@ -14,15 +17,13 @@ pub(crate) struct Zoom {
     pub(crate) whole: Vec<[u8; 3]>,
     pub(crate) rgb: Vec<[u8; 6]>,
     gain: [f32; 3],
+    tiles: tiles::Cache,
 }
 
 impl Zoom {
-    pub(crate) fn compute(audio: &Decoded, mp3: bool) -> Option<Self> {
+    pub(crate) fn compute(audio: &Decoded) -> Option<Self> {
         let converted = crate::analysis::rb_reader::for_analysis(audio);
-        let (pcm, sr, n) = source(
-            converted.as_ref().unwrap_or(audio),
-            mp3 && converted.is_none(),
-        )?;
+        let (pcm, sr, n) = source(converted.as_ref().unwrap_or(audio), false)?;
         let levels = filter::<true>(pcm, sr, n);
         let (whole, scale) = overview(&levels.bands);
         Some(Self {
@@ -33,6 +34,7 @@ impl Zoom {
             rgb: preview_bytes(&levels.preview),
             whole,
             gain: scale.map(|g| g as f32 * 0.01),
+            tiles: Default::default(),
         })
     }
 
@@ -53,11 +55,6 @@ impl Zoom {
 
 /// WaveViewPrepare splits the timeline into fixed-duration images.
 pub(crate) const TILE_MS: usize = 256;
-
-pub(crate) fn tile_span(tile: usize, i: usize, width: usize) -> (usize, usize) {
-    let (a, b) = super::span(i, TILE_MS, width);
-    (tile * TILE_MS + a, tile * TILE_MS + b)
-}
 
 pub(crate) struct Reader<'a> {
     bands: &'a [[i16; 3]],
@@ -133,6 +130,93 @@ pub(crate) fn layers(bands: [f32; 3], full: f32, half: bool) -> [(f32, [u8; 3]);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_peaks_keep_float_precision_and_stop_at_the_last_valid_sample() {
+        // Unlike the signed audio analyser there is no 32768/32767 gain.
+        // A one-sample tail must not repeat the preceding loud window.
+        let mut samples = vec![0.875; 2 * 50];
+        samples[96..98].fill(-0.25);
+        let audio = Decoded {
+            sr: 48000,
+            samples,
+            raw_frames: 50,
+            damaged: 0,
+            truncated: false,
+        };
+        let zoom = Zoom::compute(&audio).unwrap();
+        assert_eq!(zoom.len(), 2);
+        assert_eq!(&zoom.colour[0][..2], &[28672, 28672]);
+        assert_eq!(&zoom.blue[1][..2], &[-8192, -8192]);
+        // Opposite signs, less than 0.001 apart in magnitude before
+        // quantisation and more than 0.001 apart after truncation.
+        let a = 0.5f32;
+        let b = -(a - 0.000999);
+        assert_eq!(super::super::mix::<true>(a, b), 0.5);
+        assert!(super::super::mix::<false>(a, b) < 0.001);
+    }
+
+    #[test]
+    #[ignore = "floating-point player readings from the private 7.2.19 comparison"]
+    fn player_peaks_against_original() {
+        let data = std::fs::read(std::env::var("PREPDECK_PLAYER_ORACLE").unwrap()).unwrap();
+        let mut remaining = &data[..];
+        let mut take = |len| {
+            let (chunk, rest) = remaining.split_at(len);
+            remaining = rest;
+            chunk
+        };
+        let mut complete = 0;
+        let mut tails = 0;
+        let mut differences = 0;
+        for case in 0..16 {
+            let [sr, n, ms, pattern] =
+                std::array::from_fn(|_| u32::from_le_bytes(take(4).try_into().unwrap()) as usize);
+            assert_eq!(sr, [44100, 48000][case / 8]);
+            assert_eq!(pattern, case % 8);
+            let audio = Decoded {
+                sr: sr as u32,
+                samples: take(n * 8)
+                    .chunks_exact(4)
+                    .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+                    .collect(),
+                raw_frames: n,
+                damaged: 0,
+                truncated: false,
+            };
+            let zoom = Zoom::compute(&audio).unwrap();
+            assert_eq!(zoom.len(), ms);
+            for mode in 0..3 {
+                for i in 0..ms {
+                    let [hi, lo, _, a, b, c] =
+                        std::array::from_fn(|_| i16::from_le_bytes(take(2).try_into().unwrap()));
+                    let expected = [hi, lo, a, b, c];
+                    let actual = match mode {
+                        0 => zoom.blue[i],
+                        1 => zoom.colour[i],
+                        _ => {
+                            let [a, b, c] = zoom.bands[i];
+                            [zoom.blue[i][0], zoom.blue[i][1], a, b, c]
+                        }
+                    };
+                    if (i + 1) * sr <= (n - 1) * 1000 {
+                        assert_eq!(actual, expected, "case {case}, mode {mode}, ms {i}");
+                        complete += 1;
+                    } else {
+                        // The reference may include samples left in a previous
+                        // buffer at EOF. Only the very last tick may differ.
+                        assert_eq!(i + 1, ms);
+                        tails += 1;
+                        differences += usize::from(actual != expected);
+                    }
+                }
+            }
+        }
+        assert!(remaining.is_empty());
+        eprintln!(
+            "16 signals, {complete} complete windows, {differences}/{tails} short windows differ"
+        );
+    }
 
     #[test]
     fn strong_middle_band_does_not_cover_quieter_bass() {

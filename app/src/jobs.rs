@@ -87,18 +87,18 @@ pub fn spawn_load(
 ) -> Receiver<(i64, Result<Arc<Decoded>, String>)> {
     let (tx, rx) = unbounded();
     std::thread::spawn(move || {
-        match crate::audio::decode_with_codec(&path) {
+        match crate::audio::decode_file(&path) {
             Err(e) => {
                 let _ = tx.send((track_id, Err(e.to_string())));
                 ctx.request_repaint();
             }
-            Ok((pcm, mp3)) => {
+            Ok(pcm) => {
                 let audio = Arc::new(pcm);
                 if tx.send((track_id, Ok(audio.clone()))).is_err() { return; }
                 ctx.request_repaint();
                 // Keep the audio callback and track load independent of the display.
                 if zoom.strong_count() == 0 { return; }
-                if let Some(columns) = crate::analysis::rb_wave::zoom::Zoom::compute(&audio, mp3) {
+                if let Some(columns) = crate::analysis::rb_wave::zoom::Zoom::compute(&audio) {
                     if let Some(destination) = zoom.upgrade() {
                         let _ = destination.set(columns);
                         ctx.request_repaint();

@@ -250,6 +250,15 @@ pub(crate) fn layers(
                 edge: core,
                 centre: core,
             };
+        } else {
+            // No inner height. The colours still influence adjacent
+            // samples when WaveView resizes the tile.
+            out[1].top = -1.;
+            out[2].top = -1.;
+            out[1].edge = mid;
+            out[1].centre = core;
+            out[2].edge = core;
+            out[2].centre = core;
         }
     } else {
         let [r, g, b] = rgb(peaks[i]);

@@ -555,14 +555,23 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
         } else if app.performance() {
             r.height() + 3.5 - 42.0
         } else {
-            r.height() - 14.0
+            // The Export player has 24 pt around this beat rectangle.
+            // The full-height image leaves 42 pt for the two label rows.
+            r.height() + 24.0 - 42.0
         };
-        let offset = pos * px_per_s;
+        // The single-player image is clipped to the underlying container.
+        // Its beat overlay and cursor include the extra point at the right.
+        let wave_pps = if app.performance() || half_mode {
+            px_per_s
+        } else {
+            px_per_s * f64::from((r.width() - 1.).max(1.)) / f64::from(r.width().max(1.))
+        };
+        let offset = pos * wave_pps;
         let smooth = app.performance() || app.playing() || app.deck.drag_origin.is_some();
         detail.paint(&p, crate::ui_wave::Lane {
             range: r.min.x..r.max.x,
             baseline: if half_wave { fy(r.max.y) } else { mid },
-            vertical: false, half: half_wave, down: flip, full, duration: dur, pps: px_per_s,
+            vertical: false, half: half_wave, down: flip, full, duration: dur, pps: wave_pps,
             zero: f64::from(cx) - if smooth { offset } else { offset.trunc() },
         });
     } else if app.deck.track.is_some() {
