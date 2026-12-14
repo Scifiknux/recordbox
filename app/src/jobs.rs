@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use crate::analysis::{AnalysisResult, AnalysisSettings};
-use crate::audio::{decode_file, Decoded};
+use crate::audio::Decoded;
 use crate::model::Track;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -81,12 +81,31 @@ pub fn spawn_import(paths: Vec<std::path::PathBuf>, ctx: egui::Context) -> Recei
     rx
 }
 
-pub fn spawn_load(track_id: i64, path: String, ctx: egui::Context) -> Receiver<(i64, Result<Arc<Decoded>, String>)> {
+pub fn spawn_load(
+    track_id: i64, path: String, ctx: egui::Context,
+    zoom: std::sync::Weak<std::sync::OnceLock<crate::analysis::rb_wave::zoom::Zoom>>,
+) -> Receiver<(i64, Result<Arc<Decoded>, String>)> {
     let (tx, rx) = unbounded();
     std::thread::spawn(move || {
-        let r = decode_file(&path).map(Arc::new).map_err(|e| e.to_string());
-        let _ = tx.send((track_id, r));
-        ctx.request_repaint();
+        match crate::audio::decode_with_codec(&path) {
+            Err(e) => {
+                let _ = tx.send((track_id, Err(e.to_string())));
+                ctx.request_repaint();
+            }
+            Ok((pcm, mp3)) => {
+                let audio = Arc::new(pcm);
+                if tx.send((track_id, Ok(audio.clone()))).is_err() { return; }
+                ctx.request_repaint();
+                // Keep the audio callback and track load independent of the display.
+                if zoom.strong_count() == 0 { return; }
+                if let Some(columns) = crate::analysis::rb_wave::zoom::Zoom::compute(&audio, mp3) {
+                    if let Some(destination) = zoom.upgrade() {
+                        let _ = destination.set(columns);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
     });
     rx
 }

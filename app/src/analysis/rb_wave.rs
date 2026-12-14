@@ -341,7 +341,7 @@ impl Envelope {
         band: usize,
         release: f64,
     ) -> f64 {
-        if first > self.last_peak {
+        if first > self.last_peak || end < self.end {
             self.end = first;
             self.value = 0.;
             self.last_peak = first;

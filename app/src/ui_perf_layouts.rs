@@ -810,35 +810,7 @@ pub(crate) fn overview(app: &mut App, ui: &mut Ui, o: Pos2, w: f32, g: &DeckGeo,
     let full_h = g.ov_h;
     let x_of = |t: f64| x0 + (t / dur) as f32 * width;
     if let Some(wv) = app.deck.wave.as_ref() {
-        let n = width.max(1.0) as usize;
-        let cols = wv.columns(n);
-        let top = cols.iter().map(|c| { let d = Waveform::disp(c); d[0].max(d[1]) }).max().unwrap_or(255).max(1) as f32;
-        let norm = (255.0 / top).min(4.0);
-        let mut bars = crate::ui_kit::Bars::new();
-        for (i, c) in cols.iter().enumerate() {
-            let x = x0 + i as f32 + 0.5;
-            let played = (i as f64 / n as f64) * dur < pos;
-            let layers: Vec<(f32, Color32)> = if app.prefs.wave_color >= 2 {
-                // 3Band, as in the Export overview: low from the base line, mid on it, high on top.
-                let [lo, mi, hi] = match &app.deck.rb_wave {
-                    Some(rw) if !rw.1.is_empty() => rw.1[(i * rw.1.len() / n.max(1)).min(rw.1.len() - 1)],
-                    _ => crate::export::anlz::three_band_overview(c),
-                };
-                let (b, o2, wh) = (lo as f32 * 0.25 / 24.0, mi as f32 * 0.115 / 24.0, hi as f32 * 0.085 / 24.0);
-                vec![(b + o2 + wh, WAVE_HIGH), (b + o2, WAVE_MID), (b, WAVE_LOW)]
-            } else {
-                let mut d = Waveform::disp(c);
-                for v in d.iter_mut() {
-                    *v = (*v as f32 * norm).min(255.0) as u8;
-                }
-                crate::ui_player::wave_bars(app.prefs.wave_color, d)
-            };
-            for (h, col) in layers {
-                let col = if played { col.gamma_multiply(0.45) } else { col };
-                bars.column(x, base, base - h.min(1.0) * full_h, col);
-            }
-        }
-        bars.paint(&p);
+        crate::ui_wave::overview(&p, &app.deck, wv, app.prefs.wave_color, x0, width, base, full_h, (pos / dur) as f32);
     } else if app.deck.track.is_some() {
         p.text(pos2((x0 + x1) / 2.0, base - full_h / 2.0), Align2::CENTER_CENTER, "Analyzing…", FontId::proportional(11.0), DIM.c());
     }
@@ -1377,49 +1349,17 @@ pub(crate) fn draw_detail_vertical(app: &mut App, ui: &mut Ui, lane: Rect, pos: 
     if app.stem_wave_preparing() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     } else if let Some(w) = app.deck.x.stem_wave.as_ref().filter(|_| stem_view).map(|s| &s.1).or(app.deck.wave.as_ref()) {
-        let fps = WAVE_FPS;
-        let n = w.frames.len();
-        let half = (xr - xl) / 2.0;
+        let mut detail = crate::ui_wave::Detail::new(w, app.prefs.wave_color, (!stem_view).then_some(&app.deck));
         let mut rows = crate::ui_kit::Bars::new();
+        let full = xr - xl - if app.prefs.wave_half { 8.0 } else { 18.0 };
         let mut y = lane.min.y;
         while y < lane.max.y {
-            let (t0, t1) = (t_of(y), t_of(y + 1.0));
-            if t1 >= 0.0 && t0 <= dur {
-                let a = ((t0 * fps).max(0.0) as usize).min(n);
-                let b = (((t1 * fps).ceil()) as usize).clamp(a + 1, n.max(a + 1)).min(n);
-                if a < n {
-                    let mut m = [0u8; 8];
-                    for f in &w.frames[a..b.max(a + 1).min(n)] {
-                        for k in 0..8 {
-                            m[k] = m[k].max(f[k]);
-                        }
-                    }
-                    let s = crate::ui_player::DETAIL_FULL_SCALE;
-                    let mut put = |h: f32, col: Color32| {
-                        let hh = h * half;
-                        if app.prefs.wave_half {
-                            rows.rect(Rect::from_min_max(pos2(xr - 2.0 * hh, y), pos2(xr, y + 1.0)), col);
-                        } else {
-                            rows.rect(Rect::from_min_max(pos2(xc - hh, y), pos2(xc + hh, y + 1.0)), col);
-                        }
-                    };
-                    if app.prefs.wave_color >= 2 {
-                        let [lo, mi, hi] = match &app.deck.rb_wave {
-                            Some(rw) if !rw.0.is_empty() && !stem_view => {
-                                let ia = ((t0.max(0.0) * 150.0) as usize).min(rw.0.len() - 1);
-                                let ib = ((t1.max(0.0) * 150.0).ceil() as usize).clamp(ia + 1, rw.0.len());
-                                rw.0[ia..ib].iter().fold([0u8; 3], |acc, v| [acc[0].max(v[0]), acc[1].max(v[1]), acc[2].max(v[2])])
-                            }
-                            _ => crate::export::anlz::three_band_detail(&m),
-                        };
-                        let f = |v: u8| (v as f32 / 127.0).min(1.0) * s;
-                        put(f(lo), WAVE_LOW);
-                        put(f(mi), WAVE_MID);
-                        put(f(hi), WAVE_HIGH);
-                    } else {
-                        for (h, c) in crate::ui_player::wave_bars(app.prefs.wave_color, Waveform::disp(&m)) {
-                            put(h * s, c);
-                        }
+            let t0 = t_of(y);
+            if t0 <= dur {
+                if let Some(layers) = detail.at(t0, t_of(y + 1.0), full, app.prefs.wave_half) {
+                    for (h, col) in layers {
+                        let (left, right) = if app.prefs.wave_half { (xr - h, xr) } else { (xc - h * 0.5, xc + h * 0.5) };
+                        rows.rect(Rect::from_min_max(pos2(left, y), pos2(right, y + 1.0)), col);
                     }
                 }
             }

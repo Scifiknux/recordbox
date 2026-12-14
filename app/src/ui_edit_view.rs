@@ -474,43 +474,12 @@ fn drop_target(app: &mut App, ui: &mut Ui, r: Rect) {
 
 // ---------------------------------------------------------------------------- waveforms
 
-/// The loudest waveform frame between two song positions (ms).
-fn wave_max(w: &Waveform, ms0: f64, ms1: f64) -> Option<[u8; 8]> {
-    let n = w.frames.len();
-    if ms1 < 0.0 || n == 0 {
-        return None;
-    }
-    let a = (ms0.max(0.0) * 0.001 * WAVE_FPS) as usize;
-    if a >= n {
-        return None;
-    }
-    let b = ((ms1 * 0.001 * WAVE_FPS).ceil() as usize).clamp(a + 1, n);
-    let mut m = [0u8; 8];
-    for f in &w.frames[a..b] {
-        for k in 0..8 {
-            m[k] = m[k].max(f[k]);
-        }
-    }
-    Some(m)
-}
-
-/// Bars of one waveform column in the chosen waveform colours: (share of half the height,
-/// colour), drawn in order.
-fn column_bars(mode: u8, m: &[u8; 8]) -> Vec<(f32, Color32)> {
-    if mode >= 2 {
-        let [lo, mi, hi] = crate::export::anlz::three_band_detail(m);
-        let s = |v: u8| (v as f32 / 127.0).min(1.0) * crate::ui_player::DETAIL_FULL_SCALE;
-        vec![(s(lo), WAVE_LOW), (s(mi), WAVE_MID), (s(hi), WAVE_HIGH)]
-    } else {
-        crate::ui_player::wave_bars(mode, Waveform::disp(m)).into_iter().map(|(h, c)| (h * crate::ui_player::DETAIL_FULL_SCALE, c)).collect()
-    }
-}
-
 /// Draw the score's waveform over `r`: timeline beats `b0`.. at `ppb` points a beat, each
 /// column read from the song where the position score points.
 fn score_wave(p: &egui::Painter, r: Rect, s: &ScoreSet, w: &Waveform, mode: u8, b0: f64, ppb: f64, scale: f32, skip_muted: bool) {
     let mut bars = kit::Bars::new();
     let (mid, half) = (r.center().y, r.height() / 2.0);
+    let mut detail = crate::ui_wave::Detail::new(w, mode, None);
     let len = s.len();
     let db = 1.0 / ppb;
     let mut x = r.min.x;
@@ -528,9 +497,9 @@ fn score_wave(p: &egui::Painter, r: Rect, s: &ScoreSet, w: &Waveform, mode: u8, 
         }
         let Some(sb) = s.song_beat(b) else { continue };
         let (m0, m1) = (s.song_grid.ppq_to_ms(sb), s.song_grid.ppq_to_ms(sb + db));
-        if let Some(m) = wave_max(w, m0, m1) {
-            for (h, c) in column_bars(mode, &m) {
-                let hh = (h * scale).min(1.0) * half;
+        if let Some(layers) = detail.at(m0 / 1000., m1 / 1000., r.height() * crate::ui_player::DETAIL_FULL_SCALE, false) {
+            for (h, c) in layers {
+                let hh = (h * 0.5 * scale).min(half);
                 bars.column(x - 0.5, mid - hh, mid + hh, c);
             }
         }

@@ -135,6 +135,7 @@ mod ui_edit;
 mod ui_edit_view;
 mod ui_feel;
 mod ui_kit;
+mod ui_wave;
 mod ui_library_ext;
 mod ui_midi;
 mod ui_mpl;

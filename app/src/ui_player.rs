@@ -182,9 +182,11 @@ pub fn player_panel(app: &mut App, ui: &mut Ui) {
     p.rect_filled(Rect::from_min_max(pos2(main.min.x, my + 62.0), pos2(main.max.x, my + 208.0)), 0.0, WAVE_BG);
     // ---------------- enlarged waveform (drawn first; the zoom buttons sit on top of it):
     // beats from y 88 to 202, the playhead 692.5 pt from the window's left edge.
-    let det = Rect::from_min_max(pos2(main.min.x, my + 88.0), pos2(main.max.x, my + 202.0));
+    // PlayerPanelL::resized places WaveView three points inside its
+    // 80 pt transport strip and three short of the outer panel edge.
+    let det = Rect::from_min_max(pos2(main.min.x + 3.0, my + 88.0), pos2(main.max.x + 2.0, my + 202.0));
     let mode = if app.deck.ctrl_tab == 1 { DetailMode::GridEdit } else { DetailMode::Full };
-    draw_detail_at(app, ui, det, pos, 2.5 * (main.width() / 1220.0), mode);
+    draw_detail_at(app, ui, det, pos, 0.0, mode);
 
     // ---------------- zoom column (overlaid on the left of the enlarged waveform), on an opaque
     // black strip so the waveform never shows through the buttons.
@@ -356,42 +358,8 @@ pub(crate) fn draw_overview(app: &mut App, ui: &mut Ui, r: Rect, pos: f64) {
     let full_h = 24.0;
     // The overview always shows the whole mix, as in rekordbox: only the enlarged waveform
     // follows the parts that sound.
-    let stem_view = false;
     if let Some(w) = app.deck.wave.as_ref() {
-        let n = r.width().max(1.0) as usize;
-        let cols = w.columns(n);
-        // the overview fills its height at the track's loudest column
-        let top = cols.iter().map(|c| { let d = Waveform::disp(c); d[0].max(d[1]) }).max().unwrap_or(255).max(1) as f32;
-        let norm = (255.0 / top).min(4.0);
-        let mut bars = crate::ui_kit::Bars::new();
-        for (i, c) in cols.iter().enumerate() {
-            let x = r.min.x + i as f32 + 0.5;
-            let played = (i as f64 / n as f64) * dur < pos;
-            let mut d = Waveform::disp(c);
-            for v in d.iter_mut() {
-                *v = (*v as f32 * norm).min(255.0) as u8;
-            }
-            let layers: Vec<(f32, Color32)> = if app.prefs.wave_color >= 2 {
-                // 3Band overview, as the original draws it: low (blue) from the baseline, mid
-                // (orange) stacked on it, high (white) on top. Heights per band unit were
-                // measured from the original's screen (0.25, 0.115, 0.085 pt) against its own
-                // overview values; the values come from the model fitted to its files.
-                let [lo, mi, hi] = match &app.deck.rb_wave {
-                    // rekordbox's own overview values for this file, when available.
-                    Some(rw) if !rw.1.is_empty() && !stem_view => rw.1[(i * rw.1.len() / n.max(1)).min(rw.1.len() - 1)],
-                    _ => crate::export::anlz::three_band_overview(c),
-                };
-                let (b, o, w) = (lo as f32 * 0.25 / full_h, mi as f32 * 0.115 / full_h, hi as f32 * 0.085 / full_h);
-                vec![(b + o + w, WAVE_HIGH), (b + o, WAVE_MID), (b, WAVE_LOW)]
-            } else {
-                wave_bars(app.prefs.wave_color, d)
-            };
-            for (h, col) in layers {
-                let col = if played { col.gamma_multiply(0.45) } else { col };
-                bars.column(x, base, base - h.min(1.0) * full_h, col);
-            }
-        }
-        bars.paint(&p);
+        crate::ui_wave::overview(&p, &app.deck, w, app.prefs.wave_color, r.min.x - 0.5, r.width() + 0.5, base - 0.5, full_h, (pos / dur) as f32);
     } else if app.deck.track.is_some() {
         p.text(r.center(), Align2::CENTER_CENTER, "Analyzing…", FontId::proportional(11.0), DIM.c());
     }
@@ -538,7 +506,6 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
     app.deck.detail_map = Some((r, pos, px_per_s));
     let x_of = |t: f64| cx + ((t - pos) * px_per_s) as f32;
     let mid = r.center().y + 0.5;
-    let half = r.height() / 2.0 - 9.0;
     let dur = app.deck.duration;
     // loops
     if app.loop_active().is_none() {
@@ -572,7 +539,7 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
             if half_mode && b.beat == 1 {
                 continue;
             }
-            let x = x_of(b.time);
+            let x = (x_of(b.time) - 0.5).round() + 0.5;
             p.line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(1.0_f32, hex(0x4C4C4C)));
         }
     }
@@ -581,62 +548,29 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
         // Empty while the waveform of the sounding parts is worked out.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     } else if let Some(w) = app.deck.x.stem_wave.as_ref().filter(|_| stem_view).map(|s| &s.1).or(app.deck.wave.as_ref()) {
-        let fps = WAVE_FPS;
-        let n = w.frames.len();
-        let mut x = r.min.x;
+        let mut detail = crate::ui_wave::Detail::new(w, app.prefs.wave_color, (!stem_view).then_some(&app.deck));
         let mut cols = crate::ui_kit::Bars::new();
+        let half_wave = half_mode || app.prefs.wave_half;
+        let full = if half_wave {
+            r.height() - 8.0
+        } else if app.performance() {
+            r.height() + 3.5 - 42.0
+        } else {
+            r.height() - 10.0
+        };
+        let mut x = r.min.x;
         while x < r.max.x {
-            let t0 = t_of(x);
-            let t1 = t_of(x + 1.0);
-            if t1 >= 0.0 && t0 <= dur {
-                let a = ((t0 * fps).max(0.0) as usize).min(n);
-                let b = (((t1 * fps).ceil()) as usize).clamp(a + 1, n.max(a + 1)).min(n);
-                if a < n {
-                    let mut m = [0u8; 8];
-                    for f in &w.frames[a..b.max(a + 1).min(n)] {
-                        for k in 0..8 {
-                            m[k] = m[k].max(f[k]);
-                        }
-                    }
-                    let bars = if app.prefs.wave_color >= 2 {
-                        // 3Band detail: each band centred at its own height, low, then mid, then
-                        // high drawn over it (the original's layering), from the fitted model.
-                        let [lo, mi, hi] = match &app.deck.rb_wave {
-                            // rekordbox's own detail values (150 per second), when available.
-                            Some(rw) if !rw.0.is_empty() && !stem_view => {
-                                let ia = ((t0.max(0.0) * 150.0) as usize).min(rw.0.len() - 1);
-                                let ib = ((t1.max(0.0) * 150.0).ceil() as usize).clamp(ia + 1, rw.0.len());
-                                rw.0[ia..ib].iter().fold([0u8; 3], |acc, v| [acc[0].max(v[0]), acc[1].max(v[1]), acc[2].max(v[2])])
-                            }
-                            _ => crate::export::anlz::three_band_detail(&m),
-                        };
-                        // Measured against rekordbox 7.2.19 (its own PWV7 values for a track vs
-                        // its enlarged waveform, export/01 of the reference set): 0.39 pt of
-                        // half-height per unit in a 147 pt tall waveform, so full scale (127)
-                        // reaches 0.68 of half the area.
-                        let s = |v: u8| (v as f32 / 127.0).min(1.0) * DETAIL_FULL_SCALE;
-                        vec![(s(lo), WAVE_LOW), (s(mi), WAVE_MID), (s(hi), WAVE_HIGH)]
-                    } else {
-                        // BLUE and RGB use the same share of the area as 3Band.
-                        wave_bars(app.prefs.wave_color, Waveform::disp(&m)).into_iter().map(|(h, c)| (h * DETAIL_FULL_SCALE, c)).collect()
-                    };
-                    // Heights are a share of half the waveform area (not of the area less
-                    // its margins), as measured.
-                    let half = r.height() / 2.0;
-                    for (h, col) in bars {
-                        let hh = h * half;
+            let t0 = t_of(x - 0.5);
+            if t0 <= dur {
+                if let Some(layers) = detail.at(t0, t_of(x + 0.5), full, half_wave) {
+                    for (h, col) in layers {
                         if half_mode {
-                            // Half of the waveform, from this deck's edge of the shared area.
-                            let hh = h * r.height();
-                            cols.column(x + 0.5, fy(r.max.y), fy(r.max.y - hh), col);
-                            continue;
+                            cols.column(x + 0.5, fy(r.max.y), fy(r.max.y - h), col);
+                        } else if app.prefs.wave_half {
+                            cols.column(x + 0.5, r.max.y - h, r.max.y, col);
+                        } else {
+                            cols.column(x + 0.5, mid - h * 0.5, mid + h * 0.5, col);
                         }
-                        // Preferences > View > Color: Half Waveform draws the upper half only.
-                        if app.prefs.wave_half {
-                            cols.column(x + 0.5, mid + half - 2.0 * hh, mid + half, col);
-                            continue;
-                        }
-                        cols.column(x + 0.5, mid - hh, mid + hh, col);
                     }
                 }
             }

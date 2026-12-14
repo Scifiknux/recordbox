@@ -483,6 +483,9 @@ impl Db {
         self.conn.execute("INSERT OR REPLACE INTO grids(track_id,json) VALUES(?1,?2)", params![track, grid::encode(g)?])?;
         Ok(())
     }
+    pub fn has_wave(&self, track: i64) -> bool {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM waves WHERE track_id=?1)", [track], |r| r.get(0)).unwrap_or(false)
+    }
     pub fn wave(&self, track: i64) -> Option<Waveform> {
         let b: Option<Vec<u8>> = self.conn.query_row("SELECT data FROM waves WHERE track_id=?1", [track], |r| r.get(0)).optional().ok().flatten();
         b.map(|b| Waveform::from_bytes(&b))

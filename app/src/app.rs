@@ -960,8 +960,10 @@ pub struct Deck {
     pub phrases: Option<crate::phrase::Structure>,
     /// Phrase analysis running in the background for (track id).
     pub phrases_rx: Option<Receiver<(i64, Option<crate::phrase::Structure>)>>,
-    /// rekordbox's own 3-band waveforms for this audio file (detail at 150 per second, and
-    /// the 1200-column overview), when the track came from the rekordbox library.
+    /// Current decode only. The loader computes millisecond peaks after
+    /// delivering the playable audio. A different track gets a fresh cell.
+    pub zoom: Arc<std::sync::OnceLock<crate::analysis::rb_wave::zoom::Zoom>>,
+    /// Device columns from the imported analysis or local waveform cache.
     pub rb_wave: Option<crate::model::BandWave>,
     /// Vocal activity (rekordbox's PVDI, else Recordbox's): (seconds per entry, level 0–4).
     pub vocal: Option<std::sync::Arc<(f64, Vec<u8>)>>,
@@ -1005,6 +1007,7 @@ impl Default for Deck {
         Deck {
             phrases: None,
             phrases_rx: None,
+            zoom: Default::default(),
             rb_wave: None,
             vocal: None,
             vocal_rx: None,
@@ -3294,7 +3297,7 @@ impl App {
     pub fn apply_analysis(&mut self, id: i64, r: Result<crate::analysis::AnalysisResult, String>) {
         let existing_grid = self.db.grid(id).filter(|g| !g.is_empty());
         // Earlier analysis means a stored waveform (a grid alone can come from an import).
-        let had_analysis = self.db.wave(id).is_some();
+        let had_analysis = self.db.has_wave(id);
         let keep_tag_key = self.prefs.keep_tag_key;
         let key_requested = self.key_requested.remove(&id);
         // Enhanced (beta) key analysis: both keys are kept (recorded at the end); the preference
@@ -3402,15 +3405,25 @@ impl App {
                         crate::prefs_ext::memory_cue_at_first_beat(self, id, g);
                     }
                 }
-                if self.deck.track == Some(id) {
-                    self.deck.rb_wave = self.track(id).and_then(|t| self.rb_waveforms(&t.path))
+                // A worker can finish after the user changes active decks.
+                // Refresh every copy of the track, including instant doubles.
+                let decks: Vec<_> = (0..4).filter(|&d| self.deck_of(d).track == Some(id)).collect();
+                if !decks.is_empty() {
+                    let bands = self.track(id).and_then(|t| self.rb_waveforms(&t.path))
                         .or_else(|| res.wave.measured.as_ref().map(|w| w.bands.clone()));
-                    self.deck.wave = Some(res.wave);
-                    if self.deck.audio.is_none() {
-                        self.deck.duration = res.duration;
-                    }
-                    if let Some(g) = self.db.grid(id) {
-                        self.set_deck_grid(g, false);
+                    let grid = self.db.grid(id);
+                    let mut result = Some(res.wave);
+                    for (i, &d) in decks.iter().enumerate() {
+                        self.with_deck(d, |a| {
+                            a.deck.rb_wave = bands.clone();
+                            a.deck.wave = if i + 1 == decks.len() { result.take() } else { result.clone() };
+                            if a.deck.audio.is_none() {
+                                a.deck.duration = res.duration;
+                            }
+                            if let Some(g) = &grid {
+                                a.set_deck_grid(g.clone(), false);
+                            }
+                        });
                     }
                 }
             }
@@ -3532,7 +3545,7 @@ impl App {
         let first_mem = self.deck.cues.iter().filter(|c| c.kind == CueKind::Memory).map(|c| c.start).fold(f64::NAN, f64::min);
         self.deck.cue_point = if first_mem.is_nan() { self.deck.beats.first().map(|b| b.time).unwrap_or(0.0) } else { first_mem };
         crate::prefs_bridge::on_load(self);
-        self.deck.loading = Some(spawn_load(id, t.path.clone(), self.ctx.clone()));
+        self.deck.loading = Some(spawn_load(id, t.path.clone(), self.ctx.clone(), Arc::downgrade(&self.deck.zoom)));
         {
             let mut st = self.player.state.lock();
             st.stems = None;
