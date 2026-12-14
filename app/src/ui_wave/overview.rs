@@ -292,16 +292,21 @@ mod tests {
     #[test]
     #[ignore = "needs generated whole-track images"]
     fn compare_overview_images() {
-        const ROW: usize = 4 + 1200 * 6 + 1200 * 25 * 4;
+        const DIMS: [[usize; 2]; 4] = [[2254, 58], [1127, 29], [1272, 28], [640, 28]];
+        let scaled_len: usize = DIMS.iter().map(|[w, h]| w * h).sum();
+        let row_len = 4 + 1200 * 6 + (1200 * 25 + scaled_len) * 4;
         let path = std::env::var("PREPDECK_STRIP_ORACLE").unwrap();
         let data = std::fs::read(path).unwrap();
-        assert_eq!(data.len(), 45 * ROW);
+        assert_eq!(data.len(), 45 * row_len);
         let mut counts = [0; 3];
         let mut differences = [0; 3];
+        let mut scaled_counts = [0; 4];
+        let mut scaled_errors = [0; 4];
         let mut elapsed = [std::time::Duration::ZERO; 3];
-        for row in data.chunks_exact(ROW) {
+        for row in data.chunks_exact(row_len) {
             let mode = u32::from_le_bytes(row[..4].try_into().unwrap()) as usize;
-            let (raw, expected) = row[4..].split_at(1200 * 6);
+            let (raw, rest) = row[4..].split_at(1200 * 6);
+            let (expected, mut sizes) = rest.split_at(1200 * 25 * 4);
             let columns = raw.as_chunks::<6>().0;
             let start = std::time::Instant::now();
             let image = if mode == 2 {
@@ -319,10 +324,27 @@ mod tests {
                 .zip(expected.chunks_exact(4))
                 .filter(|(a, b)| a.to_array() != *b)
                 .count();
+            for (i, [w, h]) in DIMS.into_iter().enumerate() {
+                let (bgra, rest) = sizes.split_at(w * h * 4);
+                sizes = rest;
+                let output = retina::scaled(&image, [w, h]).unwrap();
+                assert_eq!(output.size, [w, h]);
+                assert_eq!(output.pixels.len(), w * h);
+                for (actual, &[b, g, r, a]) in output.pixels.iter().zip(bgra.as_chunks::<4>().0) {
+                    let tint = |v| ((v as f32 * a as f32) / 255.).round() as u8;
+                    let reference = [tint(r), tint(g), tint(b), a];
+                    scaled_counts[i] += 1_usize;
+                    scaled_errors[i] += usize::from(actual.to_array() != reference);
+                }
+            }
+            assert!(sizes.is_empty());
         }
         eprintln!("Blue, RGB, 3Band {counts:?} pixels, {differences:?} differences in {elapsed:?}");
+        eprintln!("Scaled images {scaled_counts:?} pixels, {scaled_errors:?} differences");
         assert_eq!(counts, [450_000; 3]);
         assert_eq!(differences, [0; 3]);
+        assert_eq!(scaled_counts, DIMS.map(|[w, h]| w * h * 45));
+        assert_eq!(scaled_errors, [0; 4]);
     }
 
     #[test]

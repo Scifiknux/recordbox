@@ -3,7 +3,9 @@
 //! partially covered edges a second time. A single linear texture lookup
 //! makes the quiet transients noticeably brighter and thicker.
 
-use core_graphics::base::kCGImageAlphaPremultipliedLast;
+use core_graphics::base::{
+    kCGBitmapByteOrder32Little, kCGImageAlphaPremultipliedFirst, kCGImageAlphaPremultipliedLast,
+};
 use core_graphics::color_space::{kCGColorSpaceSRGB, CGColorSpace};
 use core_graphics::context::CGContext;
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
@@ -84,12 +86,27 @@ pub(super) fn scaled(image: &ColorImage, [w, h]: [usize; 2]) -> Option<ColorImag
         return None;
     }
     let space = srgb()?;
-    let mut source = bitmap(&space, sw, sh);
+    // Core Graphics uses different interpolation paths for RGBA and
+    // native BGRA bitmaps. For an opaque blue row against transparency
+    // the former yields 169 with coverage 192 instead of 168 with 191.
+    let native = |w: usize, h: usize| {
+        CGContext::create_bitmap_context(
+            None,
+            w,
+            h,
+            8,
+            w * 4,
+            &space,
+            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
+        )
+    };
+    let mut source = native(sw, sh);
     for (dest, pixel) in source.data().chunks_exact_mut(4).zip(&image.pixels) {
-        dest.copy_from_slice(&pixel.to_array());
+        let [r, g, b, a] = pixel.to_array();
+        dest.copy_from_slice(&[b, g, r, a]);
     }
     let src = source.create_image()?;
-    let mut result = bitmap(&space, w, h);
+    let mut result = native(w, h);
     let area = CGRect::new(&CGPoint::new(0., 0.), &CGSize::new(w as f64, h as f64));
     result.draw_image(area, &src);
     // The intermediate already contains premultiplied colour. The second
@@ -97,6 +114,7 @@ pub(super) fn scaled(image: &ColorImage, [w, h]: [usize; 2]) -> Option<ColorImag
     // bottom edge of the blue band goes from 225 to 168 to 126.
     let pixels = result.data();
     for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
         let coverage = u16::from(pixel[3]);
         if coverage != 255 {
             for c in &mut pixel[..3] {
@@ -122,7 +140,7 @@ mod tests {
         assert_eq!(image.pixels[5], Color32::WHITE);
         assert_eq!(image.pixels[52 * 24 + 5], blue);
         let at = |row: usize| image.pixels[row * 24 + 5].b();
-        assert!((119..=131).contains(&at(55)));
+        assert_eq!(image.pixels[55 * 24 + 5].to_array(), [0, 47, 126, 191]);
         assert!(at(56) < 5);
         assert!(scaled(&source, [0, 58]).is_none());
         assert!(scaled(&source, [usize::MAX, 58]).is_none());
