@@ -1077,12 +1077,20 @@ pub enum UiEvent {
     Gone { device: String },
 }
 
+// A rehearsal with output disabled can still inspect the final bytes after
+// queueing and blinking. A monitor never opens a CoreMIDI destination.
+type LedMonitor = Arc<dyn Fn([u8; 3]) + Send + Sync>;
+enum LedOutput {
+    Port(midir::MidiOutputConnection),
+    Monitor(LedMonitor),
+}
+
 struct OutState {
     queue: OutQueue,
     blink: Blinker,
     /// Blinking codes: the entry to light and its priority.
     blinking: HashMap<u16, (Entry, i32)>,
-    conn: Option<midir::MidiOutputConnection>,
+    conn: Option<LedOutput>,
 }
 
 /// One connected controller.
@@ -1249,8 +1257,10 @@ impl Device {
             }
             match out.queue.pop() {
                 Some(msg) => {
-                    if let Some(c) = out.conn.as_mut() {
-                        let _ = c.send(&msg);
+                    match out.conn.as_mut() {
+                        Some(LedOutput::Port(c)) => { let _ = c.send(&msg); }
+                        Some(LedOutput::Monitor(observe)) => observe(msg),
+                        None => {}
                     }
                     self.sent.fetch_add(1, Relaxed);
                     drop(out);
@@ -1488,6 +1498,9 @@ pub struct Hub {
     /// Pads held, per deck (for the on-screen pads, which end a hold when no pointer is down).
     pub pads_down: [AtomicU8; 4],
     jog_bend: [AtomicU64; 4],
+    // The worker may apply AND release a jog bend between two UI frames.
+    turn_bend: [AtomicU64; 4],
+    test_monitors: Mutex<HashMap<String, LedMonitor>>,
     takeover: Mutex<[TempoTakeover; 4]>,
     pickup: Mutex<[[Pickup; 3]; 4]>,
     /// Jog vinyl mode per deck (on by default, as in rekordbox).
@@ -1539,6 +1552,8 @@ impl Hub {
             hot_preview: std::array::from_fn(|_| AtomicU64::new(nan_bits())),
             pads_down: std::array::from_fn(|_| AtomicU8::new(0)),
             jog_bend: std::array::from_fn(|_| AtomicU64::new(0f64.to_bits())),
+            turn_bend: Default::default(),
+            test_monitors: Default::default(),
             takeover: Mutex::new([TempoTakeover::default(); 4]),
             pickup: Mutex::new([[Pickup::default(); 3]; 4]),
             vinyl: std::array::from_fn(|_| AtomicBool::new(true)),
@@ -1717,6 +1732,11 @@ impl Hub {
         }
     }
 
+    pub fn monitor_test_leds(&self, port: &str, observe: impl Fn([u8; 3]) + Send + Sync + 'static) {
+        assert!(port.starts_with("rbxtest-"));
+        self.test_monitors.lock().insert(port.to_owned(), Arc::new(observe));
+    }
+
     fn connect(self: &Arc<Self>, name: &str, port: &midir::MidiInputPort, port_name: &str) -> Option<Arc<Device>> {
         // The user's file is made with its header the first time a device is seen.
         let uf = self.user_file(name);
@@ -1730,10 +1750,17 @@ impl Hub {
         let no_out = std::env::var("PREPDECK_MIDI_NO_OUT").map(|v| v == "1").unwrap_or(false);
         let only_ids = self.only_ids.lock().clone();
         let only = self.only.lock().clone();
-        let conn = (!no_out).then(|| midir::MidiOutput::new("recordbox").ok()).flatten().and_then(|out| {
-            let p = out.ports().into_iter().find(|p| out.port_name(p).map(|n| n == port_name).unwrap_or(false) && only_ids.as_ref().map(|o| o.contains(&p.id()) || only.as_ref().is_some_and(|n| n.iter().any(|x| x == port_name))).unwrap_or(true))?;
-            out.connect(&p, "recordbox-out").ok()
-        });
+        let conn = if no_out {
+            self.test_monitors.lock().get(port_name).cloned().map(LedOutput::Monitor)
+        } else {
+            midir::MidiOutput::new("recordbox").ok().and_then(|out| {
+                let p = out.ports().into_iter().find(|p| {
+                    out.port_name(p).is_ok_and(|n| n == port_name)
+                        && only_ids.as_ref().is_none_or(|o| o.contains(&p.id()) || only.as_ref().is_some_and(|n| n.iter().any(|x| x == port_name)))
+                })?;
+                out.connect(&p, "recordbox-out").ok().map(LedOutput::Port)
+            })
+        };
         let cpr = jog_counts(name);
         let dev = Arc::new(Device {
             name: name.to_string(),
@@ -1782,7 +1809,7 @@ impl Hub {
         let _ = std::thread::Builder::new().name(format!("midi-out {name}")).spawn(move || d.run_output());
         let summary = self.mapping_summary(&dev);
         eprintln!("{}", open_line(name, &summary));
-        crate::midi_log::port(name, "connected", &format!("{summary}; output {}", if dev.has_output { "open" } else if no_out { "closed (PREPDECK_MIDI_NO_OUT=1)" } else { "none" }));
+        crate::midi_log::port(name, "connected", &format!("{summary}; output {}", if no_out && dev.has_output { "monitored in memory" } else if dev.has_output { "open" } else if no_out { "closed (PREPDECK_MIDI_NO_OUT=1)" } else { "none" }));
         self.devices.lock().push(dev.clone());
         let _ = self.tx.send(UiEvent::Connected { device: name.to_string(), summary });
         Some(dev)
@@ -2118,13 +2145,26 @@ impl Hub {
 
     // ------------------------------------------------------------------ jog
 
+    /// Last non-zero bend actually applied since this rehearsal case began.
+    pub fn take_turn_bend(&self, n: usize) -> f64 {
+        f64::from_bits(self.turn_bend[n].swap(0, Relaxed))
+    }
+
+    pub fn jog_bend(&self, n: usize) -> f64 {
+        f64::from_bits(self.jog_bend[n].load(Relaxed))
+    }
+
     fn jog_out(&self, n: usize, out: JogOut) {
         match out {
             JogOut::Nothing => {}
             JogOut::Bend(b) => {
-                self.jog_bend[n].store(b.to_bits(), Relaxed);
                 let base = self.snap.lock().decks[n].button_bend;
-                self.decks[n].lock().bend = base + b;
+                let mut deck = self.decks[n].lock();
+                self.jog_bend[n].store(b.to_bits(), Relaxed);
+                deck.bend = base + b;
+                if b != 0.0 && (cfg!(test) || crate::midi_rig::on()) {
+                    self.turn_bend[n].store(deck.bend.to_bits(), Relaxed);
+                }
             }
             other => jog_scratch(self, n, other),
         }
@@ -2463,8 +2503,8 @@ pub fn jog_scratch(hub: &Hub, n: usize, out: JogOut) {
         JogOut::Scratch(speed) => crate::deck::Jog::Speed(speed),
         _ => crate::deck::Jog::None,
     };
-    hub.jog_bend[n].store(0f64.to_bits(), Relaxed);
     let mut s = hub.decks[n].lock();
+    hub.jog_bend[n].store(0f64.to_bits(), Relaxed);
     // (The pointer holds the record: `Hub::pointer_holds`. A controller's late stop or
     // release does not take it away.)
     if s.dk.jog != crate::deck::Jog::None && s.dk.jog_left.is_nan() {
@@ -2547,14 +2587,11 @@ fn start(app: &mut App) {
     // The window's scripted runs use their own virtual controller only: a real controller on
     // the machine is not opened by them.
     if std::env::var("PREPDECK_SHOT_PLAYER").map(|v| v.split(',').any(|x| matches!(x.trim(), "miditest" | "mids1test"))).unwrap_or(false) || std::env::var("PREPDECK_SHOT_MIDI").is_ok() {
+        hub.monitor_test_leds(crate::ui_midi::TEST_NAME, crate::ui_midi::test_led);
         *hub.only.lock() = Some(vec![crate::ui_midi::TEST_NAME.to_string()]);
     }
-    // The rehearsal's virtual ports only (their names are those of the real rig): by id.
     if crate::midi_rig::on() {
-        *hub.only_ids.lock() = Some(crate::midi_rig::ids().unwrap_or_default());
-        for i in 0..3 {
-            hub.alias.lock().insert(crate::midi_rig::PORT_NAMES[i].to_string(), crate::midi_rig::PORTS[i].to_string());
-        }
+        crate::midi_rig::bind(&hub);
     }
     // The first client is made here, on the main thread, whose run loop delivers CoreMIDI's
     // notices of devices coming and going.
@@ -2857,18 +2894,12 @@ pub fn ui_state(app: &App, deck: u8) -> String {
 }
 
 /// Called at the end of `push_deck_controls`: the values a worker set since the interface
-/// last looked are put back over what the interface just wrote, and the jog's bend is added.
+/// last looked are put back over what the interface just wrote.
 pub fn after_push(app: &mut App) {
     let Some(hub) = app.midi.hub.as_ref() else { return };
     let pending: Vec<(u8, Param, f32, u64)> = hub.overlay.lock().clone();
     for (n, p, v, _) in pending {
         hub.set_param(n as usize, p, v);
-    }
-    for n in 0..4 {
-        let b = f64::from_bits(hub.jog_bend[n].load(Relaxed));
-        if b != 0.0 {
-            hub.decks[n].lock().bend += b;
-        }
     }
 }
 
@@ -4612,6 +4643,26 @@ mod tests {
     }
 
     #[test]
+    fn the_rehearsal_observes_a_bend_even_when_the_next_frame_is_late() {
+        let (hub, dev, _rx) = test_device("PIONEER DDJ-ERGO",
+            "@file,1,PIONEER DDJ-ERGO\r\nJogPitchBend,,JogRotate,,B023,B123,,,,,,,,RO;,\r\n");
+        hub.decks[1].lock().playing = true;
+        for (value, direction) in [(0x4a, 1.0), (0x36, -1.0)] {
+            hub.take_turn_bend(1);
+            for i in 0..30 {
+                feed(&hub, &dev, &[0xb1, 0x23, value], i as f64 * 8.0).unwrap();
+            }
+            assert!(hub.decks[1].lock().bend * direction > 0.0);
+            // No UI frame was drawn between the first count and the worker's idle tick.
+            hub.jog_out(1, dev.jog.lock()[1].idle(500.0));
+            assert_eq!(hub.decks[1].lock().bend, 0.0);
+            assert!(hub.take_turn_bend(1) * direction > 0.0);
+            assert_eq!(hub.take_turn_bend(1), 0.0, "no carry into the next case");
+            assert_eq!(hub.take_turn_bend(0), 0.0, "the other deck was idle");
+        }
+    }
+
+    #[test]
     fn the_platter_scratches_the_distance_it_turns_and_the_rim_bends() {
         // The helper sends the platter on the "PIONEER DDJ-ERGO" port: 2300 counts a turn.
         let (hub, dev, _rx) = test_device("PIONEER DDJ-ERGO", "@file,1,PIONEER DDJ-ERGO\r\nJogScratch,,JogRotate,,B022,B122,,,,,,,,RO;,\r\nJogPitchBend,,JogRotate,,B023,B123,,,,,,,,RO;,\r\nJogTouch,,JogTouch,,9036,9136,,,,,,,,RO;,\r\nJogSearch,,Difference,,B027,B127,,,,,,,,RO;,\r\n");
@@ -5068,6 +5119,8 @@ mod tests {
         // Only this test's own port: a real controller on the machine (a DDJ-S1 was) is not
         // opened, so nothing is sent to it.
         *hub.only.lock() = Some(vec![name.clone()]);
+        let monitor = leds.clone();
+        hub.monitor_test_leds(&name, move |msg| monitor.lock().push(msg.to_vec()));
         {
             let mut s = hub.snap.lock();
             s.decks[0].loaded = true;
@@ -5177,7 +5230,7 @@ mod tests {
             ctl_out.send(&[0xB0, 0x23, 0x50]).unwrap();
             std::thread::sleep(Duration::from_millis(8));
         }
-        wait("the bend", || decks[0].lock().bend > 0.0);
+        wait("the bend", || hub.take_turn_bend(0) > 0.0);
         wait("the bend to end", || decks[0].lock().bend == 0.0);
         // A row without Fast (SYNC) is left to the interface.
         while rx.try_recv().is_ok() {}

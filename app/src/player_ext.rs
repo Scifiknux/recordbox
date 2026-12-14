@@ -730,7 +730,10 @@ impl App {
 
             let mut s = st.lock();
             s.tempo = tempo;
-            s.bend = if two { x.bend as f64 * BEND_AMOUNT } else { 0.0 };
+            // Combine both sources while holding the deck lock. Adding the jog
+            // later could double a worker update or restore an already-ended turn.
+            let jog = self.midi.hub.as_ref().map_or(0.0, |hub| hub.jog_bend(n as usize));
+            s.bend = jog + if two { x.bend as f64 * BEND_AMOUNT } else { 0.0 };
             s.master_tempo = two && x.master_tempo;
             s.key_shift = if keys { x.key_shift as f32 } else { 0.0 };
             s.smooth = true;

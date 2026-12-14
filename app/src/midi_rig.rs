@@ -2,19 +2,16 @@
 //! `PREPDECK_BENCH=<frames>` to keep the window up): a dress rehearsal of the owner's DDJ-S1
 //! rig before a real controller is plugged in.
 //!
-//! Three CoreMIDI virtual port pairs are made under the exact names of the rig: "PIONEER
-//! DDJ-S1" (the controller itself), "DDJ-S1 Jog Helper" and "PIONEER DDJ-ERGO" (the two ports
-//! of the owner's helper program). The helper's real ports may exist at the same time under
-//! the same names, so the hub is told to open only these ports, by CoreMIDI's unique id
-//! (`Hub::only_ids`): nothing is read from or sent to the real helper or controller. The
-//! mappings are the owner's own files, read where recordbox reads them (rekordbox's folder,
-//! read only; recordbox's own folder is the throwaway data folder).
+//! The three virtual port pairs have rbxtest- names. Only the new CoreMIDI ids are
+//! selected, and the hub aliases them to the rig's mapping names. With
+//! PREPDECK_MIDI_NO_OUT=1 the test observes queued LED bytes in memory instead
+//! of transmitting to a MIDI destination. The real controller stays closed.
 //!
 //! Every input row of the three mappings is sent with its own code(s), as the hardware and
 //! the helper send them (the S1's 7-bit knobs, its 14-bit tempo fader, its relative encoders,
 //! the helper's jog in each mode), and what changed in the app is compared with what rekordbox
 //! does for that function. Then the lights: states are set and the bytes that reach the
-//! port are compared. Then what only shows with hardware: start-up with the ports there,
+//! port or in-memory monitor are compared. Then start-up with the ports there,
 //! unplug and replug, the helper restarting, a jog flood while both decks play, the window
 //! minimised. One line per check on stderr ("midirig:") and a Markdown report
 //! (`PREPDECK_MIDI_RIG_OUT`, default `<data folder>/midirig.md`); the app quits when done.
@@ -99,9 +96,23 @@ fn make_port(idx: usize, name: &str, got: Got, t0: Instant) -> Option<VPort> {
     Some(VPort { name: name.into(), src: Arc::new(Mutex::new(Some(src))), dst: Some(dst), src_id: src_id?, dst_id: dst_id? })
 }
 
-/// The unique ids of the rig's ports, for the hub (`midi::start`). None until they exist.
-pub fn ids() -> Option<Vec<String>> {
-    RIG.lock().as_ref().map(|r| r.ports.iter().flat_map(|p| [p.src_id.clone(), p.dst_id.clone()]).collect())
+/// Start with no allowed ports if CoreMIDI starts before the first scripted frame.
+pub fn bind(hub: &crate::midi::Hub) {
+    match RIG.lock().as_ref() {
+        Some(r) => bind_ports(hub, r),
+        None => *hub.only_ids.lock() = Some(vec![]),
+    }
+}
+
+fn bind_ports(hub: &crate::midi::Hub, r: &Rig) {
+    for (i, p) in r.ports.iter().enumerate() {
+        let (got, t0) = (r.got.clone(), r.t0);
+        hub.monitor_test_leds(&p.name, move |msg| {
+            got.lock().push((i, t0.elapsed().as_secs_f64() * 1000.0, msg));
+        });
+        hub.alias.lock().insert(p.name.clone(), PORTS[i].to_string());
+    }
+    *hub.only_ids.lock() = Some(r.ports.iter().flat_map(|p| [p.src_id.clone(), p.dst_id.clone()]).collect());
 }
 
 // ---------------------------------------------------------------------- state snapshots
@@ -337,7 +348,7 @@ fn plan(c: &Case) -> Vec<Msg> {
         (_, Kind::Rotary) => vec![msg(st, d1, 0x01)],
         (_, Kind::JogTouch) => press(0x7F),
         (_, Kind::JogRotate | Kind::Difference) => {
-            // 30 counts of +5 every 8 ms (the helper's 7-bit form, 0x40 + delta).
+            // 30 messages of +10 every 8 ms (the helper's 7-bit form, 0x40 + delta).
             // (+10 counts every 8 ms: the platter at about its nominal speed; slower turns do
             // not bend at all, `|speed| > 0.5`.)
             (0..30).map(|_| Msg { m: [st, d1, 0x4A], gap_ms: 8 }).collect()
@@ -913,15 +924,8 @@ pub fn frame(app: &mut App, frame: u32) {
     let frame = since;
     match r.stage {
         Stage::Setup => {
-            // The hub opens only the rig's ports (midi::start reads `ids`); once they are open,
-            // deck 2 gets a track too.
-            if let Some(h) = app.midi.hub.clone() {
-                let ids = r.ports.iter().flat_map(|p| [p.src_id.clone(), p.dst_id.clone()]).collect();
-                *h.only_ids.lock() = Some(ids);
-                let mut al = h.alias.lock();
-                for i in 0..3 {
-                    al.insert(PORT_NAMES[i].to_string(), PORTS[i].to_string());
-                }
+            if let Some(hub) = app.midi.hub.as_ref() {
+                bind_ports(hub, r);
             }
             if !app.performance() {
                 return;
@@ -1004,13 +1008,16 @@ pub fn frame(app: &mut App, frame: u32) {
             };
             let plan_v = plan(&c);
             let long = c.variant == "long";
-            // Frames: 0 prep, 4 before + first message, 8 mid + the rest, 14 after (Load and
-            // Instant Doubles wait for the track: 60).
+            // Ticks: 0 prep, 4 before + first message, 8 mid + the rest, 14 after.
+            // Observe a whole turn on the worker. It can start and stop between frames.
             let jog = matches!(c.kind, Kind::JogRotate | Kind::Difference);
             let settle = if matches!(c.func.as_str(), "Load" | "InstDoubles") { 150 } else if long { 90 } else if jog { 40 } else { 14 };
             match since {
                 0 => {
-                            prep(app, &c);
+                    prep(app, &c);
+                    if jog {
+                        app.midi.hub.as_ref().unwrap().take_turn_bend(c.n());
+                    }
                     r.mark = r.got.lock().len();
                 }
                 4 => {
@@ -1031,6 +1038,16 @@ pub fn frame(app: &mut App, frame: u32) {
                     r.snaps[1] = snap(app);
                 }
                 s if s >= settle => {
+                    if jog {
+                        let n = c.n();
+                        let b = app.midi.hub.as_ref().unwrap().take_turn_bend(n);
+                        if b != 0.0 {
+                            r.snaps[1].d[n].e_bend = b;
+                        }
+                        if hold(r, r.sending.as_ref().is_none_or(|h| h.is_finished())) {
+                            return;
+                        }
+                    }
                     if long && s == settle {
                         send(r, c.port, &[msg(c.st(), c.d1(), 0)]);
                     }
@@ -1047,7 +1064,7 @@ pub fn frame(app: &mut App, frame: u32) {
                     let sent = plan_v.iter().map(|m| format!("{:02X} {:02X} {:02X}", m.m[0], m.m[1], m.m[2])).collect::<Vec<_>>();
                     let sent = if sent.len() > 4 { format!("{} x{}", sent[0], sent.len()) } else { sent.join(", ") };
                     let lights: Vec<String> = r.got.lock()[r.mark..].iter().filter(|g| g.0 == c.port).map(|g| format!("{:02X}{:02X}={:02X}", g.2[0], g.2[1], g.2[2])).collect();
-                    let note = if lights.is_empty() { String::new() } else { format!("lights sent meanwhile: {}", lights.iter().take(6).cloned().collect::<Vec<_>>().join(" ")) };
+                    let note = if lights.is_empty() { String::new() } else { format!("lights observed meanwhile: {}", lights.iter().take(6).cloned().collect::<Vec<_>>().join(" ")) };
                     say(&format!("{} [{}] {} deck {} {}: {} -> {}", match pass { Some(true) => "PASS", Some(false) => "FAIL", None => "----" }, PORTS[c.port], hex(c.code), c.deck, c.func, sent, changed));
                     r.results.push(Result_ { port: c.port, code: hex(c.code), func: format!("{}{}", c.func, if c.variant.is_empty() { String::new() } else { format!(" ({})", c.variant) }), deck: c.deck, sent, changed, pass, note });
                     r.i += 1;
@@ -1116,6 +1133,18 @@ fn jogs(app: &mut App, r: &mut Rig, frame: u32) {
         say(&format!("{} [jog] {code} {func}: {sent} -> {changed}", if pass { "PASS" } else { "FAIL" }));
         r.jog.push(Result_ { port: ERGO, code: code.into(), func: func.into(), deck: 1, sent, changed, pass: Some(pass), note: note.into() });
     };
+    // The UI can miss the entire burst. Use the worker's observation for the
+    // turn and check the actual deck again after the last count has expired.
+    if (2..=4).contains(&step) {
+        if ph == 0 {
+            hub.take_turn_bend(0);
+        } else if ph == 39 {
+            let finished = r.sending.as_ref().is_none_or(|h| h.is_finished());
+            if hold(r, finished && app.player.decks[0].lock().bend == 0.0) {
+                return;
+            }
+        }
+    }
     match (step, ph) {
         // 1. Scratch: vinyl on, paused deck 1, touch, 2300 counts forward (one ERGO platter
         // turn: 100 messages of +23 every 5 ms), let go. rekordbox's ERGO: 2300 counts a turn,
@@ -1173,23 +1202,16 @@ fn jogs(app: &mut App, r: &mut Rig, frame: u32) {
             play(app, 0, true);
             send_timed(r, ERGO, (0..40).map(|_| Msg { m: [0xB0, 0x21, 0x48], gap_ms: 8 }).collect());
         }
-        (2, 20) => {
-            let b = app.player.decks[0].lock().bend;
-            r.note = format!("{b:+.4}");
-        }
         (2, 39) => {
             let after = app.player.decks[0].lock().bend;
-            let during: f64 = r.note.parse().unwrap_or(0.0);
-            push(r, "B021", "WheelPitchBend (rim)", "B0 21 48 x40 every 8 ms".into(), format!("bend while turning {during:+.4}, 60 ms after the last count {after:+.4}"), during > 0.0 && after == 0.0, "");
+            let during = hub.take_turn_bend(0);
+            push(r, "B021", "WheelPitchBend (rim)", "B0 21 48 x40 every 8 ms".into(), format!("bend while turning {during:+.4}, after {after:+.4}"), during > 0.0 && after == 0.0, "");
         }
         (3, 0) => {
             send_timed(r, ERGO, (0..40).map(|_| Msg { m: [0xB0, 0x23, 0x38], gap_ms: 8 }).collect());
         }
-        (3, 20) => {
-            r.note = format!("{:+.4}", app.player.decks[0].lock().bend);
-        }
         (3, 39) => {
-            let during: f64 = r.note.parse().unwrap_or(0.0);
+            let during = hub.take_turn_bend(0);
             let after = app.player.decks[0].lock().bend;
             push(r, "B023", "JogPitchBend (untouched top, backwards)", "B0 23 38 x40 every 8 ms".into(), format!("bend while turning {during:+.4}, after {after:+.4}"), during < 0.0 && after == 0.0, "");
         }
@@ -1203,15 +1225,17 @@ fn jogs(app: &mut App, r: &mut Rig, frame: u32) {
         }
         (4, 20) => {
             let s = app.player.decks[0].lock();
-            r.note = format!("{}|{:+.4}|{:?}", s.playing, s.bend, s.dk.jog);
+            r.note = format!("{}|{:?}", s.playing, s.dk.jog);
         }
         (4, 39) => {
             send(r, ERGO, &[msg(0x90, 0x36, 0x00)]);
             hub.vinyl[0].store(true, Relaxed);
             let n = r.note.clone();
             let p: Vec<&str> = n.split('|').collect();
-            let ok = p.first() == Some(&"true") && p.get(1).and_then(|b| b.parse::<f64>().ok()).unwrap_or(0.0) > 0.0 && p.get(2) == Some(&"None");
-            push(r, "9036 + B023", "Vinyl off: touch + top", "90 36 7F, B0 23 48 x30".into(), format!("playing {}, bend {}, jog {}", p.first().unwrap_or(&"?"), p.get(1).unwrap_or(&"?"), p.get(2).unwrap_or(&"?")), ok, "");
+            let during = hub.take_turn_bend(0);
+            let after = app.player.decks[0].lock().bend;
+            let ok = p.first() == Some(&"true") && p.get(1) == Some(&"None") && during > 0.0 && after == 0.0;
+            push(r, "9036 + B023", "Vinyl off: touch + top", "90 36 7F, B0 23 48 x30".into(), format!("playing {}, bend {during:+.4}, after {after:+.4}, jog {}", p.first().unwrap_or(&"?"), p.get(1).unwrap_or(&"?")), ok, "");
         }
         // 5. JogSearch as the helper sends it: a running 7-bit position (Shift + jog). rekordbox
         // reads each byte as position - 64 (`MidiDifference` 0x101322c68, no differencing).
@@ -1717,6 +1741,9 @@ static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0
 fn report(r: &Rig, app: &App) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# DDJ-S1 rig rehearsal (virtual ports)\n");
+    if std::env::var("PREPDECK_MIDI_NO_OUT").as_deref() == Ok("1") {
+        let _ = writeln!(s, "LED bytes captured in memory after the output queue. No MIDI destinations opened.\n");
+    }
     let _ = writeln!(s, "Run: `PREPDECK_SHOT_PLAYER=midirig` at {}. Mappings as the hub loaded them:\n", chrono::Local::now().format("%Y-%m-%d %H:%M"));
     if let Some(h) = app.midi.hub.as_ref() {
         for n in PORTS {

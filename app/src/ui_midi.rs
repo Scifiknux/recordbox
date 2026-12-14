@@ -1186,6 +1186,12 @@ fn test_send(msg: [u8; 3]) {
     }
 }
 
+pub fn test_led(msg: [u8; 3]) {
+    if let Some(t) = TEST.lock().as_ref() {
+        t.leds.lock().push(msg);
+    }
+}
+
 fn test_leds() -> Vec<[u8; 3]> {
     TEST.lock().as_ref().map(|t| std::mem::take(&mut *t.leds.lock())).unwrap_or_default()
 }
