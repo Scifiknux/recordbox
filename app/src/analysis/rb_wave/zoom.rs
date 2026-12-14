@@ -1,0 +1,206 @@
+//! The enlarged waveform uses millisecond filter peaks, independently of
+//! the 150 Hz player files. Traced in WaveZoom::readWaveZoom and
+//! WaveView::create3BandsWaveInfo. Keep this data only for loaded decks.
+
+use super::{overview, peaks, preview_bytes, source, Envelope};
+use crate::audio::Decoded;
+use std::f64::consts::PI;
+
+pub(crate) struct Zoom {
+    bands: Vec<[i16; 3]>,
+    pub(crate) colour: Vec<[i16; 5]>,
+    pub(crate) whole: Vec<[u8; 3]>,
+    pub(crate) rgb: Vec<[u8; 6]>,
+    gain: [f32; 3],
+}
+
+impl Zoom {
+    pub(crate) fn compute(audio: &Decoded, mp3: bool) -> Option<Self> {
+        let converted = crate::analysis::rb_reader::for_analysis(audio);
+        let (pcm, sr, n) = source(
+            converted.as_ref().unwrap_or(audio),
+            mp3 && converted.is_none(),
+        )?;
+        let levels = peaks(pcm, sr, n);
+        let (whole, scale) = overview(&levels.bands);
+        Some(Self {
+            bands: levels.bands,
+            colour: levels.colour,
+            rgb: preview_bytes(&levels.preview),
+            whole,
+            gain: scale.map(|g| g as f32 * 0.01),
+        })
+    }
+
+    pub(crate) fn reader(&self, gain: Option<[u16; 3]>) -> Reader<'_> {
+        Reader {
+            bands: &self.bands,
+            state: Default::default(),
+            gain: gain
+                .map(|g| g.map(|v| v as f32 * 0.01))
+                .unwrap_or(self.gain),
+        }
+    }
+}
+
+pub(crate) struct Reader<'a> {
+    bands: &'a [[i16; 3]],
+    state: [Envelope; 3],
+    gain: [f32; 3],
+}
+
+impl Reader<'_> {
+    fn raw(&mut self, first: usize, end: usize) -> [f32; 3] {
+        std::array::from_fn(|k| {
+            self.state[k].at(
+                self.bands,
+                first.saturating_sub(300 - 100 * k),
+                end,
+                k,
+                [0.99, 0.98, 0.97][k],
+            ) as f32
+        })
+    }
+
+    // Samples under one screen column in ascending time order.
+    // Several columns can cover the same tick.
+    pub(crate) fn column(&mut self, first: usize, end: usize) -> [f32; 3] {
+        let n = self.bands.len();
+        let first = first.min(n - 1);
+        let end = end.clamp(first + 1, n);
+        let [lo, mid, hi] = self.raw(first, end);
+        [
+            lo * self.gain[0] / 32768.,
+            mid * self.gain[1] / 32768.,
+            (0.5 - 0.5 * ((hi / 32768.) as f64 * PI).cos()) as f32 * self.gain[2],
+        ]
+    }
+}
+
+/// Back to front. The outer colour is the tallest band, then a colour
+/// shared by the two taller bands, then the three-way overlap. The
+/// priority of equal-height layers also affects narrow quiet columns.
+pub(crate) fn layers(bands: [f32; 3], full: f32, half: bool) -> [(f32, [u8; 3]); 3] {
+    let mut h = bands.map(|v| v.clamp(0., 1.) * full);
+    for value in &mut h {
+        if *value < 1. {
+            *value = if half { 1. } else { *value + 1. };
+        }
+    }
+    let [l, m, t] = h;
+    let (first, second, last) = if l <= m && l <= t {
+        if m >= t {
+            (1, 2, 0)
+        } else {
+            (2, 1, 0)
+        }
+    } else if m <= t {
+        if l > t {
+            (0, 2, 1)
+        } else {
+            (2, 0, 1)
+        }
+    } else if l > m {
+        (0, 1, 2)
+    } else {
+        (1, 0, 2)
+    };
+    const SINGLE: [[u8; 3]; 3] = [[0, 85, 225], [255, 166, 0], [255, 255, 255]];
+    const PAIR: [[u8; 3]; 3] = [[255, 240, 215], [210, 220, 250], [180, 105, 10]];
+    [
+        (h[first], SINGLE[first]),
+        (h[second], PAIR[last]),
+        (h[last], [245, 235, 215]),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strong_middle_band_does_not_cover_quieter_bass() {
+        assert_eq!(
+            layers([0.5, 0.75, 0.25], 80., false),
+            [
+                (60., [255, 166, 0]),
+                (40., [180, 105, 10]),
+                (20., [245, 235, 215])
+            ]
+        );
+        assert_eq!(layers([0., 0., 0.], 80., false).map(|(h, _)| h), [1.; 3]);
+        assert_eq!(
+            layers([0., 0.25, 0.75], 80., true),
+            [
+                (60., [255, 255, 255]),
+                (20., [255, 240, 215]),
+                (1., [245, 235, 215])
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "drawn columns from the private 7.2.19 comparison"]
+    fn zoom_against_original() {
+        let file = std::fs::read(std::env::var("PREPDECK_ZOOM_ORACLE").unwrap()).unwrap();
+        let mut remaining = &file[..];
+        let mut take = |len| {
+            let (chunk, rest) = remaining.split_at(len);
+            remaining = rest;
+            chunk
+        };
+        let mut cols = 0;
+        let mut max_err = 0f32;
+        let mut colour_errors = 0;
+        for case in 0..160 {
+            let [w, n, height, kind] =
+                std::array::from_fn(|_| u32::from_le_bytes(take(4).try_into().unwrap()) as usize);
+            let gain = std::array::from_fn(|_| {
+                u16::from_le_bytes(take(2).try_into().unwrap()) as f32 * 0.01
+            });
+            let bands: Vec<_> = (0..n)
+                .map(|_| std::array::from_fn(|_| i16::from_le_bytes(take(2).try_into().unwrap())))
+                .collect();
+            let mut reader = Reader {
+                bands: &bands,
+                state: Default::default(),
+                gain,
+            };
+            let first = w / 2 - w * (n / 2) / n;
+            let full = (height
+                - match kind {
+                    0 => 42,
+                    0x124 => 18,
+                    0x244 => 30,
+                    1 | 3 => 8,
+                    _ => unreachable!(),
+                }) as f32;
+            for i in 0..w - first {
+                let (a, b) = super::super::span(i, n, w);
+                let expected: [f32; 3] =
+                    std::array::from_fn(|_| f32::from_le_bytes(take(4).try_into().unwrap()));
+                let actual = reader.column(a, b);
+                let raw = reader.raw(a, b);
+                assert_eq!(raw, expected, "case {case}, col {i}/{w}, {a}..{b}");
+                for (h, c) in layers(actual, full, matches!(kind, 1 | 3)) {
+                    let target = f32::from_le_bytes(take(4).try_into().unwrap());
+                    let colour = take(3);
+                    max_err = max_err.max((h - target).abs());
+                    if (h - target).abs() > 0.0001 {
+                        panic!("case {case}, col {i}/{w} {actual:?}: {h} vs {target}");
+                    }
+                    if colour != c {
+                        if colour_errors < 5 {
+                            eprintln!("case {case}, col {i}/{w} {actual:?}: {c:?} vs {colour:?}");
+                        }
+                        colour_errors += 1;
+                    }
+                }
+                cols += 1;
+            }
+        }
+        assert!(remaining.is_empty());
+        eprintln!("160 views, {cols} columns, maximum span delta {max_err}, {colour_errors} colour errors");
+        assert_eq!(colour_errors, 0);
+    }
+}

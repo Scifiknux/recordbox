@@ -83,34 +83,41 @@ impl Onsets {
         let previous = self.peak;
         let mut attack = false;
         let mut decay = 0;
-        for &x in signal {
-            self.elapsed += 1;
-            if !self.active {
-                if x > 0.01 {
-                    self.active = true;
-                    self.pending = x;
+        // Until the next attack becomes eligible, the peak can only rise.
+        // Still commit the column at stream end.
+        if self.active && self.elapsed + signal.len() < t.attack {
+            self.peak = signal.iter().copied().fold(self.peak, f32::max);
+            self.elapsed += signal.len();
+        } else {
+            for &x in signal {
+                self.elapsed += 1;
+                if !self.active {
+                    if x > 0.01 {
+                        self.active = true;
+                        self.pending = x;
+                        self.peak = x;
+                        self.elapsed = 0;
+                        attack = true;
+                    }
+                } else if !detects(self.peak, x, 0.01, ratio) {
+                    if self.elapsed > t.release {
+                        decay += 1;
+                        if decay >= t.decay {
+                            self.peak = (self.peak * 0.9938303).max(0.01);
+                            decay = 0;
+                        }
+                    }
+                } else if self.elapsed >= t.attack {
+                    self.advance(block, t);
+                    self.pending = previous;
+                    self.energy += self.peak.trunc();
                     self.peak = x;
                     self.elapsed = 0;
+                    decay = 0;
                     attack = true;
+                } else {
+                    self.peak = self.peak.max(x);
                 }
-            } else if !detects(self.peak, x, 0.01, ratio) {
-                if self.elapsed > t.release {
-                    decay += 1;
-                    if decay >= t.decay {
-                        self.peak = (self.peak * 0.9938303).max(0.01);
-                        decay = 0;
-                    }
-                }
-            } else if self.elapsed >= t.attack {
-                self.advance(block, t);
-                self.pending = previous;
-                self.energy += self.peak.trunc();
-                self.peak = x;
-                self.elapsed = 0;
-                decay = 0;
-                attack = true;
-            } else {
-                self.peak = self.peak.max(x);
             }
         }
         if end {
@@ -146,16 +153,21 @@ impl Dot {
             self.column = col;
         }
         let mut decay = 0usize;
-        let mut high = 0f32;
         let mut found = None;
-        for (i, &x) in signal.iter().enumerate() {
-            self.elapsed += 1;
-            high = high.max(x);
-            if self.elapsed % 4 != 0 && !(end && signal.len() < t.step && i + 1 == signal.len()) {
-                continue;
-            }
-            let sample = high;
-            high = 0.;
+        if self.active && self.elapsed + signal.len() < t.attack {
+            self.peak = signal.iter().copied().fold(self.peak, f32::max);
+            self.elapsed += signal.len();
+            return;
+        }
+        // The two possible block sizes (588 and 640) are multiples
+        // of four. Only the last block can have a partial group.
+        for four in signal.chunks(4) {
+            self.elapsed += four.len();
+            let sample = match four {
+                &[a, b, c, d] => a.max(b).max(c.max(d)),
+                rest if end && signal.len() < t.step => rest.iter().copied().fold(0., f32::max),
+                _ => continue,
+            };
             if !self.active {
                 if sample > 327.68 {
                     self.peak = sample;
@@ -286,6 +298,8 @@ pub(in crate::analysis) fn compute(
         for (j, (left, right)) in samples.range(start, start + len).enumerate() {
             let sample = (left + right) * 0.5;
             input[j] = sample;
+        }
+        for (j, &sample) in input[..len].iter().enumerate() {
             let x = sample as f64;
             signals[0][j] = (lo2.step(lo1.step(x)) as f32).abs();
             signals[1][j] = (m4.step(m3.step(m2.step(m1.step(x)))) as f32).abs();

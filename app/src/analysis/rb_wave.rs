@@ -7,6 +7,8 @@
 
 // Matching the analyser's one-millisecond clock matters even at 44.1 kHz.
 // Each window starts at the first sample on or after its left edge.
+pub(crate) mod zoom;
+
 use super::rb_beat1::{preview, reader_sample};
 use crate::audio::Decoded;
 use crate::model::MeasuredWave;
@@ -34,20 +36,7 @@ impl<'a> Pcm<'a> {
 }
 
 pub(super) fn measure(dec: &Decoded, mp3: bool, sensor: bool) -> Option<MeasuredWave> {
-    let n = dec.samples.len() / 2;
-    let sr = dec.sr as usize;
-    if !matches!(sr, 44100 | 48000) || n < 2 {
-        return None;
-    }
-    // FileReadMp3 feeds one MPEG-1 Layer III frame at a time. Its last
-    // pending frame is silent, even though the duration includes it.
-    let valid = if mp3 { n.saturating_sub(1152) } else { n };
-    // CBeatAnalyzeThread hands the analyser the last sample index as
-    // the number of samples. WaveCreator sizes its output from the reader.
-    let input = Pcm {
-        stereo: &dec.samples[..2 * valid],
-        frames: n - 1,
-    };
+    let (input, sr, n) = source(dec, mp3)?;
     let size = (n * 150).div_ceil(sr);
     let levels = peaks(input, sr, n);
     let (whole, gain) = overview(&levels.bands);
@@ -66,6 +55,28 @@ pub(super) fn measure(dec: &Decoded, mp3: bool, sensor: bool) -> Option<Measured
         bands: Arc::new((zoom, whole)),
         gain,
     })
+}
+
+fn source(dec: &Decoded, mp3: bool) -> Option<(Pcm<'_>, usize, usize)> {
+    let n = dec.samples.len() / 2;
+    let sr = dec.sr as usize;
+    if !matches!(sr, 44100 | 48000) || n < 2 {
+        return None;
+    }
+    // FileReadMp3 feeds one MPEG-1 Layer III frame at a time. Its last
+    // pending frame is silent, even though the duration includes it.
+    let valid = if mp3 && dec.damaged == 0 && !dec.truncated {
+        n.saturating_sub(1152)
+    } else {
+        n
+    };
+    // CBeatAnalyzeThread hands the analyser the last sample index as
+    // the number of samples. WaveCreator sizes its output from the reader.
+    let input = Pcm {
+        stereo: &dec.samples[..2 * valid],
+        frames: n - 1,
+    };
+    Some((input, sr, n))
 }
 
 #[derive(Clone, Copy)]
@@ -169,10 +180,18 @@ fn peaks(stereo: Pcm, sr: usize, n: usize) -> Levels {
         let mut t = [0.0f64; 3];
         let mut wins = [0u32; 3];
         let (mut max, mut min) = (f64::NEG_INFINITY, f64::INFINITY);
-        for (left, right) in stereo.range(start, end) {
+        // Mixing once per millisecond lets the two filter banks run
+        // separately. Each hot loop can keep its own history in registers.
+        // The reader clock never exceeds 48 samples per millisecond.
+        let mut buffer = [0.; 48];
+        let samples = &mut buffer[..(end - start)];
+        for (value, (left, right)) in samples.iter_mut().zip(stereo.range(start, end)) {
             let x = mix(left, right);
             max = max.max(x);
             min = min.min(x);
+            *value = x;
+        }
+        for &x in samples.iter() {
             let lo = p1.step(p0.step(x));
             let mid = p5.step(p4.step(p3.step(p2.step(x))));
             let hi = p7.step(p6.step(x));
@@ -181,14 +200,12 @@ fn peaks(stereo: Pcm, sr: usize, n: usize) -> Levels {
             p[2] = p[2].max(mid.abs());
             p[3] = p[3].max(hi.abs());
             let top = lo.max(mid).max(hi);
-            let winner = if top == lo {
-                0
-            } else if top == hi {
-                2
-            } else {
-                1
-            };
-            wins[winner] += 1;
+            // The winner is the signed maximum. Ties go to bass,
+            // then treble. The remainder necessarily belongs to mid.
+            wins[0] += (top == lo) as u32;
+            wins[2] += ((top == hi) & (top != lo)) as u32;
+        }
+        for &x in samples.iter() {
             c[0] = c[0].max(c0.step(x).abs());
             c[1] = c[1].max(c2.step(c1.step(x)).abs());
             c[2] = c[2].max(c3.step(x).abs());
@@ -196,6 +213,7 @@ fn peaks(stereo: Pcm, sr: usize, n: usize) -> Levels {
             t[1] = t[1].max(t2.step(t1.step(x)).abs());
             t[2] = t[2].max(t4.step(t3.step(x)).abs());
         }
+        wins[1] = (end - start) as u32 - wins[0] - wins[2];
         let weighted = |band: usize| {
             let peak = p[1 + band];
             if peak >= 1. {
@@ -302,31 +320,66 @@ fn overview(bands: &[[i16; 3]]) -> (Vec<[u8; 3]>, [u16; 3]) {
     (whole, normal)
 }
 
+/// When a new peak overtakes the decaying envelope, it supersedes
+/// everything before it. The next moving window can reuse that state
+/// while the peak is still in range. On a long decay with no new
+/// peaks, restart at the exact left edge of the requested history.
+#[derive(Default, Clone, Copy)]
+struct Envelope {
+    value: f64,
+    last_peak: usize,
+    end: usize,
+}
+
+impl Envelope {
+    #[inline(always)]
+    fn at(
+        &mut self,
+        frames: &[[i16; 3]],
+        first: usize,
+        end: usize,
+        band: usize,
+        release: f64,
+    ) -> f64 {
+        if first > self.last_peak {
+            self.end = first;
+            self.value = 0.;
+            self.last_peak = first;
+        }
+        for (i, frame) in frames[self.end..end].iter().enumerate() {
+            let sample = frame[band] as f64;
+            if sample >= self.value {
+                self.value = sample;
+                self.last_peak = self.end + i;
+            } else {
+                self.value = (self.value - sample).mul_add(release, sample);
+            }
+        }
+        self.end = end;
+        self.value as f32 as f64
+    }
+}
+
 fn detail(bands: &[[i16; 3]], size: usize, scale: [u16; 3]) -> Vec<[u8; 3]> {
     let gain = scale.map(|g| (g as f32 * 0.01) as f64);
-    let release = [0.99, 0.98, 0.97];
+    let mut envelopes = [Envelope::default(); 3];
     (0..size)
         .map(|i| {
             let (start, end) = span(i, bands.len(), size);
-            std::array::from_fn(|k| {
-                let first = start.saturating_sub(300 - 100 * k);
-                let mut env = 0f64;
-                for frame in &bands[first..end] {
-                    let x = frame[k] as f64;
-                    env = if x < env {
-                        (env - x).mul_add(release[k], x)
-                    } else {
-                        x
-                    };
-                }
-                let v = env as f32 as f64;
-                let level = if k == 2 {
-                    (1. - (v * (PI / 32768.)).cos()) * 64.
-                } else {
-                    v / 256.
-                };
-                (gain[k] * level) as i32 as u8
-            })
+            let [lo, mid, hi] = std::array::from_fn(|k| {
+                envelopes[k].at(
+                    bands,
+                    start.saturating_sub(300 - 100 * k),
+                    end,
+                    k,
+                    [0.99, 0.98, 0.97][k],
+                )
+            });
+            [
+                (lo * gain[0] / 256.) as i32 as u8,
+                (mid * gain[1] / 256.) as i32 as u8,
+                ((1. - (hi * (PI / 32768.)).cos()) * 64. * gain[2]) as i32 as u8,
+            ]
         })
         .collect()
 }

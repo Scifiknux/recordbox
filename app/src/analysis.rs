@@ -28,7 +28,7 @@ pub mod rbcheck;
 pub mod rb_reader;
 pub mod rb_hp;
 pub mod rb_beat1;
-mod rb_wave;
+pub(crate) mod rb_wave;
 
 impl Default for AnalysisSettings {
     fn default() -> Self {
@@ -106,7 +106,7 @@ fn analyze_pcm(orig: &Decoded, s: &AnalysisSettings, mp3: bool, supplied: Option
     let sr = dec.sr as f64;
     let mut wave = waveform(&mono, sr);
     let supplied = supplied.filter(|grid| !grid.is_empty());
-    wave.measured = rb_wave::measure(dec, mp3, s.do_grid && supplied.is_none()).map(std::sync::Arc::new);
+    wave.measured = rb_wave::measure(dec, mp3 && conv.is_none(), s.do_grid && supplied.is_none()).map(std::sync::Arc::new);
     let (bpm, grid) = if let Some(g) = supplied {
         (g.first_bpm(), Some(g.clone()))
     } else {

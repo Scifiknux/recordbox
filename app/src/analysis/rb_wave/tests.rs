@@ -216,3 +216,90 @@ fn wave_against_original() {
     assert!(cases > 0);
     eprintln!("{cases} cases, {values} filter values, {detail_frames} detail frames");
 }
+
+#[test]
+fn envelope_matches_full_history_through_decays_and_repeated_peaks() {
+    let mut state = 941u32;
+    let levels: Vec<[i16; 3]> = (0..9610)
+        .map(|i| {
+            std::array::from_fn(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                match i % 1733 {
+                    0..=355 => 0,
+                    356 | 710 | 984 => 32767,
+                    357..=709 => 5,
+                    711..=983 => 200,
+                    _ => (state >> 17) as i16,
+                }
+            })
+        })
+        .collect();
+    for (band, release) in [0.99, 0.98, 0.97].into_iter().enumerate() {
+        for size in [5, 1442, 11987] {
+            let mut state = Envelope::default();
+            for i in 0..size {
+                let (start, end) = span(i, levels.len(), size);
+                let first = start.saturating_sub(300 - 100 * band);
+                let expected = levels[first..end].iter().fold(0f64, |peak, frame| {
+                    let x = frame[band] as f64;
+                    if x < peak {
+                        (peak - x).mul_add(release, x)
+                    } else {
+                        x
+                    }
+                });
+                assert_eq!(
+                    state.at(&levels, first, end, band, release),
+                    expected as f32 as f64
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn silent_columns_keep_the_reader_clock_at_block_boundaries() {
+    for rate in [44100, 48000] {
+        let hop = rate / 150;
+        for n in [0, 1, 2, hop - 1, hop, hop + 1, 2 * hop + 1, rate + 1] {
+            let dec = decoded(vec![0.; 2 * n], rate as u32);
+            let wave = measure(&dec, false, false);
+            if n <= 1 {
+                assert!(wave.is_none());
+                continue;
+            }
+            let m = wave.unwrap();
+            assert_eq!(m.blue_detail, vec![7 << 5; (n - 1).div_ceil(hop)]);
+            assert_eq!(m.blue, [5 << 5 | 2; 400]);
+            assert_eq!(m.small, [1; 100]);
+            assert_eq!(m.rgb_detail.len(), n.div_ceil(hop));
+            assert_eq!(m.bands.0, vec![[0; 3]; n.div_ceil(hop)]);
+            assert_eq!(m.bands.1, vec![[0; 3]; 1200]);
+        }
+    }
+    assert!(measure(&decoded(vec![1.; 50], 22050), false, false).is_none());
+}
+
+#[test]
+fn mp3_wave_tail_is_silent_and_never_changes_playable_audio() {
+    let n = 44_928;
+    let cut = (n - 1152) * 2;
+    let samples: Vec<f32> = (0..2 * n)
+        .map(|i| {
+            if i >= cut {
+                0.95
+            } else {
+                (i as f32 * 0.01).sin() * 0.1
+            }
+        })
+        .collect();
+    let mut dec = decoded(samples.clone(), 44100);
+    let padded = measure(&dec, true, true).unwrap();
+    assert_eq!(dec.samples, samples);
+    assert_ne!(
+        padded.blue_detail,
+        measure(&dec, false, true).unwrap().blue_detail
+    );
+    dec.samples[cut..].fill(0.);
+    assert_eq!(measure(&dec, false, true).unwrap(), padded);
+}
