@@ -98,6 +98,50 @@ pub(crate) fn decode_for_analysis(path: &str) -> Result<(Decoded, bool)> {
     decode_pcm(path, true)
 }
 
+/// On a deck, the player keeps the complete playable signal. If both
+/// background tasks need the analysis reader, share a single pass and
+/// release it as soon as both finish. Never delay playback to do this.
+pub(crate) struct DeckAnalysis {
+    pub playback: Arc<Decoded>,
+    reader: std::sync::OnceLock<Option<Decoded>>,
+}
+
+impl DeckAnalysis {
+    pub fn new(playback: Arc<Decoded>) -> Arc<Self> {
+        Arc::new(Self { playback, reader: std::sync::OnceLock::new() })
+    }
+
+    pub fn samples(&self, path: &str) -> &Decoded {
+        self.reader.get_or_init(|| {
+            let ext = std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+            let different = match ext.as_str() {
+                "mp3" => crate::analysis::rb_reader::use_rb_mp3(),
+                "m4a" | "mp4" | "m4b" => crate::analysis::rb_reader::use_rb_aac(path),
+                _ => false,
+            };
+            let read = different.then(|| decode_for_analysis(path).ok()).flatten()
+                .map(|(d, _)| d)
+                .filter(|d| d.sr == self.playback.sr && d.frames() == self.playback.frames());
+            crate::analysis::rb_reader::for_analysis(read.as_ref().unwrap_or(&self.playback)).or(read)
+        }).as_ref().unwrap_or(&self.playback)
+    }
+}
+
+#[test]
+fn deck_readers_share_conversion_and_leave_playback_untouched() {
+    let make = |sr| Arc::new(Decoded { sr, samples:vec![0.25; 19200], raw_frames:9600, damaged:0, truncated:false });
+    let original = make(44100);
+    let deck = DeckAnalysis::new(original.clone());
+    assert!(std::ptr::eq(deck.samples("a.wav"), &*original));
+    let high = make(96000);
+    let deck = DeckAnalysis::new(high.clone());
+    let phrases = deck.samples("b.flac");
+    assert_eq!(phrases.sr, 48000);
+    assert!(std::ptr::eq(phrases, deck.clone().samples("b.flac")));
+    assert_eq!((high.sr, high.frames()), (96000, 9600));
+    assert!(high.samples.iter().all(|&x| x == 0.25));
+}
+
 fn finish_mp3(pcm: &mut [i16], rate: u32, analysis: bool) {
     // The native MPEG-1 feed decoder consumes the last packet but never
     // drains its pending output. Its 1,152 frames remain on the timeline.
@@ -120,6 +164,32 @@ fn mp3_tail_is_specific_to_analysis_and_complete_packets() {
     assert_eq!(pcm.len(), 2*n);
     assert!(pcm[..n].iter().all(|&x| x == 1));
     assert!(pcm[n..].iter().all(|&x| x == 0));
+}
+
+#[test]
+fn aiff_tag_after_audio_never_turns_into_samples() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // The file contents determine the format, even with a misleading extension.
+    let file = dir.path().join("tagged.flac");
+    let path = file.to_str().unwrap();
+    for (ch, bits) in [(1, 16), (2, 16), (1, 24), (2, 24)] {
+        let n = 1763usize;
+        let pcm = (0..n * ch).map(|i| i as i32 - 1000).collect::<Vec<_>>();
+        let mut data = crate::edit_render::aiff_bytes_n(&pcm, ch as u16, bits, 44100);
+        std::fs::write(&file, &data)?;
+        let before = decode_file(path)?;
+        assert_eq!(before.frames(), n);
+        data.extend_from_slice(b"ID3 \0\0\0\x0aID3\x04\0\0\0\0\0\0");
+        let size = (data.len() as u32 - 8).to_be_bytes();
+        data[4..8].copy_from_slice(&size);
+        std::fs::write(&file, &data)?;
+        for audio in [decode_file(path)?, decode_for_analysis(path)?.0] {
+            assert_eq!(audio.raw_frames, n);
+            assert_eq!(audio.samples, before.samples);
+            assert_ne!(audio.samples.last(), Some(&0.0));
+        }
+    }
+    Ok(())
 }
 
 fn decode_pcm(path: &str, analysis: bool) -> Result<(Decoded, bool)> {
@@ -158,8 +228,9 @@ fn decode_pcm(path: &str, analysis: bool) -> Result<(Decoded, bool)> {
     }
     // MP3: decoded as rekordbox decodes it, with the mpg123 library it ships, when that is
     // installed and decodes the whole file cleanly (analysis/rb_reader.rs).
+    let mut tagged_mp3 = None;
     if is_mp3 && crate::analysis::rb_reader::use_rb_mp3() {
-        if let Some((mut pcm, rate)) = crate::vocal_rb_mp3::decode_clean(path) {
+        if let Some((mut pcm, rate, check_packets)) = crate::vocal_rb_mp3::decode_for_reader(path, analysis) {
             finish_mp3(&mut pcm, rate, analysis);
             let frames = pcm.len() / 2;
             let declared_secs = declared_frames.map(|n| match time_base {
@@ -170,7 +241,9 @@ fn decode_pcm(path: &str, analysis: bool) -> Result<(Decoded, bool)> {
                 None => n as f64 / rate.max(1) as f64,
             });
             let truncated = declared_secs.map(|d| frames as f64 / rate.max(1) as f64 + 1.0 < d).unwrap_or(false);
-            if frames > 0 {
+            if check_packets {
+                tagged_mp3 = Some((pcm, rate));
+            } else if frames > 0 {
                 return Ok((Decoded { sr: rate, samples: pcm.iter().map(|v| *v as f32 / 32768.0).collect(), raw_frames: frames, damaged: 0, truncated }, is_mp3));
             }
         }
@@ -203,6 +276,10 @@ fn decode_pcm(path: &str, analysis: bool) -> Result<(Decoded, bool)> {
                 // Silence for the packet's length, so everything after stays where it belongs.
                 damaged += 1;
                 let n = (packet.dur as usize).min(1 << 20);
+                // A damaged interior packet must retain the regular recovery path.
+                if tagged_mp3.as_ref().is_some_and(|(pcm, _)| out.len() + 2 * (n + rb_lead) != pcm.len()) {
+                    tagged_mp3 = None;
+                }
                 out.extend(std::iter::repeat(0.0f32).take(n * 2));
                 continue;
             }
@@ -298,6 +375,12 @@ fn decode_pcm(path: &str, analysis: bool) -> Result<(Decoded, bool)> {
     if rb_lead > 0 && !out.is_empty() {
         out.splice(0..0, std::iter::repeat(0.0).take(rb_lead * 2));
         raw_frames += rb_lead;
+    }
+    // Retain the damage count and require both readers to agree on the timeline.
+    if let Some((pcm, _)) = tagged_mp3.filter(|(p, rate)| *rate == sr && p.len() == out.len() && !truncated) {
+        for (sample, value) in out.iter_mut().zip(pcm) {
+            *sample = value as f32 / 32768.0;
+        }
     }
     if out.is_empty() {
         return Err(anyhow!("no audio decoded"));

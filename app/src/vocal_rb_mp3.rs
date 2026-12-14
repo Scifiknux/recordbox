@@ -110,11 +110,22 @@ pub fn library_loads() -> bool {
 /// takes its length of silence, as in rekordbox). Other damaged files are left to the decoder
 /// that keeps going past bad frames. Independent of PREPDECK_VOCAL_MP3.
 pub fn decode_clean(path: &str) -> Option<(Vec<i16>, u32)> {
-    match decode_with(path)? {
-        (p, r, true) => Some((p, r)),
-        (p, r, false) if std::fs::read(path).ok().and_then(|d| truncated_last_frame(&d)).is_some() => Some((p, r)),
-        _ => None,
+    decode_for_reader(path, false).map(|(pcm, rate, _)| (pcm, rate))
+}
+
+/// The final flag asks the caller to keep its ordinary damaged-packet checks.
+/// mpg123 can return an error on a trailing APE tag after decoding every frame.
+/// The original analysis reader feeds only the MPEG frames, never the tag.
+pub(crate) fn decode_for_reader(path: &str, analysis: bool) -> Option<(Vec<i16>, u32, bool)> {
+    let (pcm, rate, clean) = decode_with(path)?;
+    if clean {
+        return Some((pcm, rate, false));
     }
+    let data = std::fs::read(path).ok()?;
+    if truncated_last_frame(&data).is_some() {
+        return Some((pcm, rate, false));
+    }
+    (analysis && complete_before_ape(&data, rate, pcm.len() / 2)).then_some((pcm, rate, true))
 }
 
 /// (16-bit interleaved stereo, sample rate, whether mpg123 reached the end without an error).
@@ -220,13 +231,53 @@ fn frame_len(h: &[u8]) -> Option<(usize, usize)> {
     Some(((spf / 8) * br * 1000 / sr + pad, spf))
 }
 
+fn after_id3(d: &[u8]) -> usize {
+    if d.len() >= 10 && &d[..3] == b"ID3" {
+        10 + ((d[6] as usize & 0x7f) << 21 | (d[7] as usize & 0x7f) << 14 | (d[8] as usize & 0x7f) << 7 | (d[9] as usize & 0x7f))
+    } else {
+        0
+    }
+}
+
+/// Only recover a continuous MPEG-1 Layer III stream at the decoded rate.
+/// APEv2 counts the footer, but excludes the header from its declared size.
+fn complete_before_ape(d: &[u8], rate: u32, frames: usize) -> bool {
+    let sample_rate_bits = match rate {
+        44100 => 0,
+        48000 => 4,
+        _ => return false,
+    };
+    if frames < 3 * 1152 || frames % 1152 != 0 {
+        return false;
+    }
+    let mut pos = after_id3(d);
+    for _ in 0..frames / 1152 {
+        let Some(h) = d.get(pos..pos + 4) else { return false };
+        let Some((size, 1152)) = frame_len(h) else { return false };
+        if h[2] & 0x0c != sample_rate_bits {
+            return false;
+        }
+        pos += size;
+    }
+    let Some(mut tag) = d.get(pos..) else { return false };
+    if tag.len() >= 128 && tag[tag.len() - 128..].starts_with(b"TAG") {
+        tag = &tag[..tag.len() - 128];
+    }
+    if tag.len() < 64 || !tag.starts_with(b"APETAGEX") {
+        return false;
+    }
+    let footer = &tag[tag.len() - 32..];
+    tag[..20] == footer[..20]
+        && tag[8..12] == 2000u32.to_le_bytes()
+        && u32::from_le_bytes(tag[12..16].try_into().unwrap()) as usize == tag.len() - 32
+        && tag[20..24] == 0xa0000000u32.to_le_bytes()
+        && footer[20..24] == 0x80000000u32.to_le_bytes()
+}
+
 /// When the chain of frames from the first one runs into the end of the file in the middle of
 /// a frame: that frame's samples. Tags at either end are skipped.
 fn truncated_last_frame(d: &[u8]) -> Option<usize> {
-    let mut p = 0usize;
-    if d.len() >= 10 && &d[..3] == b"ID3" {
-        p = 10 + ((d[6] as usize & 0x7f) << 21 | (d[7] as usize & 0x7f) << 14 | (d[8] as usize & 0x7f) << 7 | (d[9] as usize & 0x7f));
-    }
+    let mut p = after_id3(d);
     while p + 4 <= d.len() && frame_len(&d[p..p + 4]).is_none() {
         p += 1;
     }
@@ -261,6 +312,38 @@ mod tests {
         tagged.extend_from_slice(b"TAG");
         tagged.extend_from_slice(&[0u8; 125]);
         assert_eq!(super::truncated_last_frame(&tagged), None);
+    }
+
+    #[test]
+    fn ape_recovery_requires_a_complete_matching_stream_and_tag() {
+        use super::complete_before_ape;
+        let mut packet = vec![0u8; 1044];
+        packet[..4].copy_from_slice(&[0xff, 0xfb, 0xe0, 0x40]);
+        let mut data = b"ID3\x04\0\0\0\0\0\x02xx".to_vec();
+        data.extend(packet.repeat(4));
+        let end = data.len();
+        let mut header = [0u8; 32];
+        header[..8].copy_from_slice(b"APETAGEX");
+        header[8..12].copy_from_slice(&2000u32.to_le_bytes());
+        header[12..16].copy_from_slice(&32u32.to_le_bytes());
+        header[23] = 0xa0;
+        data.extend(header);
+        header[23] = 0x80;
+        data.extend(header);
+        let n = 4 * 1152;
+        assert!(complete_before_ape(&data, 44100, n));
+        data.extend(b"TAG");
+        data.extend([0; 125]);
+        assert!(complete_before_ape(&data, 44100, n));
+        assert!(!complete_before_ape(&data, 48000, n));
+        assert!(!complete_before_ape(&data, 44100, n - 1152));
+        assert!(!complete_before_ape(&data, 44100, n + 1152));
+        assert!(!complete_before_ape(&data[..end + 63], 44100, n));
+        data[end + 12] += 1;
+        assert!(!complete_before_ape(&data, 44100, n));
+        data[end + 12] -= 1;
+        data[12 + 1044] = 0;
+        assert!(!complete_before_ape(&data, 44100, n));
     }
 
     #[test]

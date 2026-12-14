@@ -1350,7 +1350,7 @@ pub fn run_export(mut req: ExportRequest, progress: &dyn Fn(Progress), cancel: &
         }
         let Some(et) = req.tracks.get(&id) else { continue };
         progress(Progress::Step { done: i, total: n_todo, text: format!("Analyzing phrases of {}", et.track.display_title()) });
-        if let Ok(d) = crate::audio::decode_file(&et.track.path) {
+        if let Ok((d, _)) = crate::audio::decode_for_analysis(&et.track.path) {
             let full = d.duration();
             let beats = et.grid.as_ref().map(|g| g.beats(full)).unwrap_or_default();
             if let Some(st) = crate::phrase::analyze_audio(&d, &beats, et.track.bpm, crate::phrase::key_input(&et.track)) {

@@ -91,15 +91,23 @@ pub struct Uba {
     pub high: Vec<i16>,
     pub low: Vec<i16>,
     pub all: Vec<i16>,
-    /// `high` as f64, for the folding loops.
-    pub high_f: Vec<f64>,
 }
 
 impl Uba {
     /// `create(sr, total)` + `putSample` over the whole track. `pcm16` = interleaved stereo as
     /// rekordbox's `setSample` truncates it (see [`to_i16`]); blocks of sr/75 frames as there.
     pub fn new(sr: i32, pcm16: &[i16]) -> Uba {
-        let total = (pcm16.len() / 2) as i32;
+        Self::from_stereo(sr, pcm16, |v| v)
+    }
+
+    /// Only one stereo frame in four reaches these filters. Convert those frames
+    /// as the reader does, without allocating a second copy of the whole track.
+    pub fn from_samples(sr: i32, samples: &[f32]) -> Uba {
+        Self::from_stereo(sr, samples, reader16)
+    }
+
+    fn from_stereo<T: Copy>(sr: i32, samples: &[T], read: impl Fn(T) -> i16) -> Uba {
+        let total = (samples.len() / 2) as i32;
         let sr4 = sr >> 2;
         let cap = (total / 4).min(900 * (sr / 4));
         let fs = sr4 as f64;
@@ -125,7 +133,7 @@ impl Uba {
             let mut i = 0;
             while i < v45 {
                 let f = start + i as usize;
-                let x = (pcm16[2 * f + 1] as f64 + pcm16[2 * f] as f64) * 0.5;
+                let x = (read(samples[2 * f + 1]) as f64 + read(samples[2 * f]) as f64) * 0.5;
                 let h = lp1.run(hp.run(x).abs());
                 let l = lp3.run(lp2.run(x).abs());
                 let a = lp4.run(x.abs());
@@ -137,8 +145,7 @@ impl Uba {
             }
             start += len;
         }
-        let high_f = high.iter().map(|&v| v as f64).collect();
-        Uba { total, sr4, cap, high, low, all, high_f }
+        Uba { total, sr4, cap, high, low, all }
     }
 
     fn integ(&self, buf: &[i16], beat_frac: f64, bpm: f32, pos: i32) -> f64 {
@@ -519,78 +526,31 @@ impl<'a> UbaRefine<'a> {
         Some(v)
     }
 
-    /// `manageWave(beats, idx, peak)` (0x10113ce60): fold the high envelope around the beats of
-    /// one candidate list; returns the largest folded value (None when rekordbox leaves it).
-    fn manage_wave(&mut self, beats: i32, v: &[i32]) -> Option<f64> {
-        if beats < 1 {
+    /// `manageWave` (0x10113ce60) for a candidate list, with per-worker scratch space.
+    /// Every envelope value is in 0..=32767. Candidates are at most 180 BPM and
+    /// only the first 900 seconds contribute, so each sum is below 89 million.
+    /// Widening the samples to i32 here is exact and avoids a second full envelope.
+    fn fold_peak(&self, beats: i32, v: &[i32], buf: &mut Vec<i32>) -> Option<f64> {
+        let half = self.half_window();
+        if beats < 1 || half < 1 {
             return None;
         }
-        let v7 = self.half_window();
-        let v11 = (v.len() as i32).min(beats);
-        let v12 = 2 * v7;
-        let buf = &mut self.fold[0];
-        if v7 >= 1 {
-            for b in buf.iter_mut().take(v12.max(1) as usize) {
-                *b = 0.0;
-            }
-        }
-        if v11 >= 3 {
-            let cap = self.env.cap;
-            for k in 1..(v11 - 1) as usize {
-                let c = v[k];
-                let lo = c - v7;
-                let hi = c + v7;
-                if lo >= 0 && hi > lo && cap >= hi && 2 * v7 >= 1 && 2 * v7 <= v12 && 2 * v7 <= cap {
-                    let a = (lo as usize).min(self.env.high_f.len());
-                    let b = (lo as usize + v12 as usize).min(self.env.high_f.len());
-                    for (x, e) in buf[..b - a].iter_mut().zip(&self.env.high_f[a..b]) {
-                        *x += e;
-                    }
-                }
-            }
-        }
-        if v7 >= 1 {
-            let mut mx = 0f64;
-            for &b in buf.iter().take(v12 as usize) {
-                mx = b.max(mx);
-            }
-            return Some(mx);
-        }
-        None
-    }
-
-    /// `manageWave` without the shared scratch buffer (same sums), for the parallel scan.
-    fn fold_peak(&self, beats: i32, v: &[i32], buf: &mut Vec<f64>) -> Option<f64> {
-        if beats < 1 {
-            return None;
-        }
-        let v7 = self.half_window();
-        let v11 = (v.len() as i32).min(beats);
-        let v12 = 2 * v7;
-        if v7 < 1 {
-            return None;
-        }
+        let width = (2 * half) as usize;
         buf.clear();
-        buf.resize(v12.max(1) as usize, 0.0);
-        if v11 >= 3 {
-            let cap = self.env.cap;
-            for &c in &v[1..(v11 - 1) as usize] {
-                let lo = c - v7;
-                let hi = c + v7;
-                if lo >= 0 && hi > lo && cap >= hi && 2 * v7 <= cap {
-                    let a = (lo as usize).min(self.env.high_f.len());
-                    let b = (lo as usize + v12 as usize).min(self.env.high_f.len());
-                    for (x, e) in buf[..b - a].iter_mut().zip(&self.env.high_f[a..b]) {
-                        *x += e;
+        buf.resize(width, 0);
+        let cap = self.env.cap.min(self.env.high.len() as i32);
+        let n = v.len().min(beats as usize);
+        if n >= 3 {
+            for &centre in &v[1..n - 1] {
+                if centre >= half && centre <= cap - half {
+                    let lo = (centre - half) as usize;
+                    for (sum, &sample) in buf.iter_mut().zip(&self.env.high[lo..lo + width]) {
+                        *sum += i32::from(sample);
                     }
                 }
             }
         }
-        let mut mx = 0f64;
-        for &b in buf.iter().take(v12 as usize) {
-            mx = b.max(mx);
-        }
-        Some(mx)
+        Some(f64::from(*buf.iter().max().unwrap_or(&0)))
     }
 
     /// `getPeakBpm(bpm, steps, start, beats, &bpm_out, &peak_out, &idx_out, &more)` (0x10113c028).
@@ -956,14 +916,14 @@ impl<'a> UbaRefine<'a> {
                     3 => 3,
                     _ => 4,
                 };
-                let a = (lo as usize).min(self.env.high_f.len());
-                let b = (lo as usize + v18 as usize).min(self.env.high_f.len());
-                let src = &self.env.high_f[a..b];
+                let a = (lo as usize).min(self.env.high.len());
+                let b = (lo as usize + v18 as usize).min(self.env.high.len());
+                let src = &self.env.high[a..b];
                 for (x, e) in self.fold[0].iter_mut().zip(src) {
-                    *x += e;
+                    *x += f64::from(*e);
                 }
                 for (x, e) in self.fold[slot].iter_mut().zip(src) {
-                    *x += e;
+                    *x += f64::from(*e);
                 }
             }
         }
@@ -1498,6 +1458,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_envelopes_match_the_reader_at_block_boundaries() {
+        let levels = [f32::NAN, 0.18, 1.25, -0.34, 0.92, -1.5, f32::INFINITY, -0.08, 0.37];
+        for sr in [44100, 48000] {
+            let block = (sr / 75) as usize;
+            for frames in [0, 1, 3, 4, block - 1, block, block + 1, 3 * block + 7] {
+                let samples: Vec<_> = levels.iter().copied().cycle().take(2 * frames).collect();
+                let via_reader = Uba::new(sr, &to_i16(&samples));
+                let direct = Uba::from_samples(sr, &samples);
+                assert_eq!(direct.total, via_reader.total);
+                assert_eq!(direct.cap, via_reader.cap);
+                assert_eq!(direct.high, via_reader.high);
+                assert_eq!(direct.low, via_reader.low);
+                assert_eq!(direct.all, via_reader.all);
+            }
+        }
+    }
+
+    #[test]
     fn offset_extends_at_the_single_precision_interval() {
         let env = Uba::new(44100, &vec![0; 2 * 25000]);
         let mut list = vec![BeatInfo::new(100, 60000.0 / 108.0, 4)];
@@ -1515,6 +1493,23 @@ mod tests {
         assert_eq!(bpm, 120.0);
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].pos, list[0].num), (100, 1));
+    }
+
+    #[test]
+    fn folded_peaks_keep_the_exact_sum_of_a_full_scale_envelope() {
+        // Exercise the 900 s / 180 BPM limit in a compact buffer. Use an odd
+        // count so the expected peak would be rounded by a float accumulator.
+        let mut env = Uba::new(44100, &[0; 2 * 4416]);
+        env.high.fill(i16::MAX);
+        let refine = UbaRefine::new(&env);
+        let mut buf = Vec::new();
+        let mut positions = [551; 2701];
+        let max = 32767.0;
+        assert_eq!(refine.fold_peak(2701, &positions, &mut buf), Some(max * 2699.0));
+        positions[1] = 550; // before the start
+        positions[2] = 554; // past the end
+        assert_eq!(refine.fold_peak(5, &positions, &mut buf), Some(max));
+        assert_eq!(refine.fold_peak(2, &positions, &mut buf), Some(0.0));
     }
 
     #[test]

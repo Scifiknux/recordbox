@@ -2356,7 +2356,7 @@ impl App {
 
     /// Phrases for the loaded track, worked out on a background thread: rekordbox's own while
     /// its grid is unchanged, else analysed from the decoded audio on the current grid.
-    fn start_deck_phrases(&mut self, a: Arc<Decoded>) {
+    fn start_deck_phrases(&mut self, a: Arc<crate::audio::DeckAnalysis>) {
         let Some(id) = self.deck.track else { return };
         // Phrases edited with PHRASE EDIT take the place of analysed ones.
         if let Some(st) = self.stored_phrases(id) {
@@ -2384,16 +2384,15 @@ impl App {
                 }
                 crate::export::anlz::read_sections(&b.with_extension("EXT")).get("PSSI").and_then(|s| crate::phrase::parse(s))
             });
-            let r = from_rb.or_else(|| if beats.is_empty() { None } else { crate::phrase::analyze_audio(&a, &beats, bpm, key) });
+            let r = from_rb.or_else(|| if beats.is_empty() { None } else { crate::phrase::analyze_audio(a.samples(&path), &beats, bpm, key) });
             let _ = tx.send((id, r));
             ctx.request_repaint();
         });
         self.deck.phrases_rx = Some(rx);
     }
 
-/// Vocal detection for the loaded track when neither rekordbox nor an earlier run has it:
-    /// the vocal stem of an already-downloaded separation model, in the background.
-    fn start_deck_vocal(&mut self, a: Arc<Decoded>) {
+    /// Vocal detection for the loaded track when neither rekordbox nor an earlier run has it.
+    fn start_deck_vocal(&mut self, a: Arc<crate::audio::DeckAnalysis>) {
         if !self.prefs.vocal_analysis || self.deck.vocal.is_some() || self.screenshot.is_some() {
             return;
         }
@@ -2413,7 +2412,13 @@ impl App {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let r = if rb { crate::vocal_rb::analyse_file(&path, Some(&a)) } else { crate::stems::separate_vocals(&a.samples, a.sr, &mut |_| true).ok().map(|v| crate::stems::vocal_levels(&v, &crate::stems::mono_44k(&a.samples, a.sr))) };
+            let r = if rb {
+                crate::vocal_rb::analyse(a.samples(&path))
+            } else {
+                let a = &a.playback;
+                crate::stems::separate_vocals(&a.samples, a.sr, &mut |_| true).ok()
+                    .map(|v| crate::stems::vocal_levels(&v, &crate::stems::mono_44k(&a.samples, a.sr)))
+            };
             let _ = tx.send((id, r));
             ctx.request_repaint();
         });
@@ -3597,8 +3602,9 @@ impl App {
                     let g = self.deck.grid.clone();
                     self.set_deck_grid(g, false);
                     self.deck.phrases = None;
-                    self.start_deck_phrases(a.clone());
-                    self.start_deck_vocal(a.clone());
+                    let analysis = crate::audio::DeckAnalysis::new(a.clone());
+                    self.start_deck_phrases(analysis.clone());
+                    self.start_deck_vocal(analysis);
                     self.instant_double();
                 }
                 Err(e) => {
@@ -3814,7 +3820,7 @@ impl App {
     pub fn reanalyse_deck_phrases(&mut self) {
         self.deck.phrases = None;
         if let Some(a) = self.deck.audio.clone() {
-            self.start_deck_phrases(a);
+            self.start_deck_phrases(crate::audio::DeckAnalysis::new(a));
         }
     }
 

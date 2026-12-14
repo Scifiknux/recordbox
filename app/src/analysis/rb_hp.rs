@@ -49,8 +49,8 @@ pub const MODE_NORMAL: u8 = 3;
 pub const MODE_DYNAMIC: u8 = 4;
 
 /// The legacy analysis rekordbox runs first (`BeatAnalyzer_2_0`): its BPM and beat positions
-/// (`legacy::analyze`; `legacy_from_grid` makes a stand-in from the standard grid when that
-/// gives nothing, or with PREPDECK_HP_LEGACY=standard). rekordbox uses the BPM for its octave
+/// (`legacy::analyze`; `legacy_from_grid` is only for the PREPDECK_HP_LEGACY=standard
+/// comparison). rekordbox uses the BPM for its octave
 /// and integer-snap rules and the beats to pick the 60 s window.
 #[derive(Clone, Debug)]
 pub struct Legacy {
@@ -346,9 +346,12 @@ pub fn is_tempo_fallback(why: &str) -> bool {
     why == focus2::UNPORTED_SHORT
 }
 
-/// rekordbox's high precision analysis of decoded audio. `legacy` is the standard analysis'
-/// tempo and first beat, used only when `legacy::analyze` gives nothing. The error says
-/// why there is no result.
+fn standard_legacy() -> bool {
+    std::env::var("PREPDECK_HP_LEGACY").as_deref() == Ok("standard")
+}
+
+/// rekordbox's high precision analysis of decoded audio. `legacy` is only used for
+/// the PREPDECK_HP_LEGACY=standard comparison.
 pub fn analyze(dec: &crate::audio::Decoded, mode: u8, legacy: (f64, f64, u8)) -> Result<HpOutcome, &'static str> {
     // other rates: the whole pipeline runs on what rekordbox's reader delivers at the analysis
     // rate (multiples of 8 kHz at 48 kHz, others at 44.1 kHz) through its converter; madmom's
@@ -372,12 +375,12 @@ pub fn analyze(dec: &crate::audio::Decoded, mode: u8, legacy: (f64, f64, u8)) ->
     let ana = super::analysed_frames(total);
     let times = std::env::var("PREPDECK_HP_TIMES").is_ok();
     let mut tt = vec![("start", thread_cpu())];
-    let pcm16 = uba::to_i16(&dec.samples[..2 * ana]);
-    let env = Uba::new(sr as i32, &pcm16);
+    let env = Uba::from_samples(sr as i32, &dec.samples[..2 * ana]);
     tt.push(("envelopes", thread_cpu()));
     // the legacy analysis (BeatAnalyzer_2_0, `legacy.rs`); PREPDECK_HP_LEGACY=standard uses
     // recordbox's standard grid in its place (as before)
-    let leg2 = if std::env::var("PREPDECK_HP_LEGACY").as_deref() == Ok("standard") { None } else { legacy::analyze(&dec.samples, sr, mode == MODE_DYNAMIC, Some(&env.low)) };
+    let use_standard = standard_legacy();
+    let leg2 = if use_standard { None } else { legacy::analyze(&dec.samples, sr, mode == MODE_DYNAMIC, Some(&env.low)) };
     // highPrecisionBeatAnalyze: Dynamic always takes the tempo-change path, Auto when 2_0's
     // BeatInfoAnalyzer judged the tempo varied (GetBpmHendou), Normal never
     let auto_hendou = leg2.as_ref().map(|l| l.hendou).unwrap_or(false);
@@ -385,7 +388,7 @@ pub fn analyze(dec: &crate::audio::Decoded, mode: u8, legacy: (f64, f64, u8)) ->
         Some(l) => (Legacy { bpm: l.bpm, beats: l.beats.iter().map(|b| b.pos).collect() }, l.bpm100()),
         // BeatAnalyzer_2_0 found no beats: analyzeFocus then gets a count of 0 and returns
         // nothing (BA_GetBeatNum_Focus 0), as for short loops in Dynamic
-        None if std::env::var("PREPDECK_HP_LEGACY").as_deref() != Ok("standard") => return Err(NO_LEGACY_BEATS),
+        None if !use_standard => return Err(NO_LEGACY_BEATS),
         None => {
             let l = legacy_from_grid(legacy.0, legacy.1, sr, total).ok_or(NO_GRID)?;
             let b = (l.bpm as f64 * 100.0).round() as i32;
@@ -595,25 +598,24 @@ pub fn take_notes() -> Vec<String> {
     out
 }
 
-/// Hook of `analysis::analyze_decoded`: with high precision on, the standard estimate becomes the
-/// legacy input of rekordbox's high precision analysis and its grid replaces the standard one.
-/// Falls back to the standard grid (and says so on stderr) when rekordbox's models are missing
-/// or a part of the pipeline that is not ported is needed.
-pub(super) fn dispatch(dec: &crate::audio::Decoded, s: &super::AnalysisSettings, base: super::rb_beat1::TempoAnalysis) -> super::rb_beat1::TempoAnalysis {
+/// High precision starts with BeatAnalyzer_2_0. Compute a standard grid only
+/// if requested, for the explicit comparison mode, or if high precision fails.
+pub(super) fn dispatch(
+    dec: &crate::audio::Decoded,
+    s: &super::AnalysisSettings,
+    standard: impl Fn() -> super::rb_beat1::TempoAnalysis,
+) -> super::rb_beat1::TempoAnalysis {
     use super::rb_beat1::{fold_tempo, tempo_for_analysis, TempoAnalysis};
     let mode = job_mode(s);
     if mode == 0 {
-        return base;
+        return standard();
     }
-    let Some((first, beat)) = base.grid.as_ref().and_then(|g| g.anchors.first()).map(|a| (a.time, a.beat)) else {
-        note(NO_GRID);
-        return base;
-    };
-    if !available() {
-        note(NO_MODELS);
-        return base;
-    }
-    match analyze(dec, mode, (base.bpm, first, beat)) {
+    let backup = standard_legacy().then(&standard);
+    let legacy = backup.as_ref().and_then(|b| {
+        let first = b.grid.as_ref()?.anchors.first()?;
+        Some((b.bpm, first.time, first.beat))
+    }).unwrap_or_default();
+    match analyze(dec, mode, legacy) {
         Ok(o) => {
             // Tempo-change analysis bypasses the selected BPM range.
             if o.hendou {
@@ -623,7 +625,16 @@ pub(super) fn dispatch(dec: &crate::audio::Decoded, s: &super::AnalysisSettings,
             let tempo = (o.bpm * 100.).round() as i32;
             fold_tempo(o.grid, tempo, duration, s.bpm_min, s.bpm_max)
         }
+        // No detected beats is a valid result. The reference leaves the
+        // list empty in both the initial and focus passes. Substituting
+        // a standard grid here would change the key vote.
+        Err(NO_LEGACY_BEATS | NO_NET_BEATS | focus::NO_INPUT) => TempoAnalysis::plain((0., None)),
         Err(why) => {
+            let base = backup.unwrap_or_else(standard);
+            if !base.grid.as_ref().is_some_and(|g| !g.is_empty()) {
+                note(NO_GRID);
+                return base;
+            }
             note(why);
             if is_tempo_fallback(why) {
                 // the tempo-change path hit a branch that is not built: the standard analysis in
@@ -1198,6 +1209,50 @@ mod legacy_tests {
 mod grid_tests {
     use super::{job_mode, request_mode, MODE_AUTO, MODE_DYNAMIC, MODE_NORMAL};
     use crate::analysis::AnalysisSettings;
+
+    #[test]
+    #[ignore = "requires the installed beat models"]
+    fn no_high_precision_beats_means_no_key_windows() {
+        // A quiet 135 BPM pulse. The two channels carry opposite chord
+        // signals, so those reach the key detector but cancel for beats.
+        // High precision found no beat list on this input in 7.2.19.
+        let sr = 44100;
+        let frames = 16 * sr;
+        let mut samples = Vec::with_capacity(2 * frames);
+        for i in 0..frames {
+            let t = (i % sr) as f64 / sr as f64;
+            let (chord, level) = if i / sr % 4 == 3 {
+                ([233., 294., 349.], 0.18)
+            } else {
+                ([220., 277., 330.], 0.045)
+            };
+            let note = chord.into_iter().map(|f| (std::f64::consts::TAU * f * t).sin()).sum::<f64>() / 3.0;
+            let tone = note as f32 as f64 * level;
+            let mut pulse = 0f32;
+            if i >= 882 {
+                let n = (i - 882) % 19600;
+                if n < sr / 5 {
+                    let dt = n as f64 / sr as f64;
+                    pulse = ((std::f64::consts::TAU * 60.0 * dt).sin() * (-20. * dt).exp() * 0.004) as f32;
+                }
+            }
+            samples.extend([(pulse as f64 + tone) as f32, (pulse as f64 - tone) as f32]);
+        }
+        let d = crate::audio::Decoded { sr: sr as u32, samples, raw_frames: frames, damaged: 0, truncated: false };
+        let mono = d.mono();
+        let job = |mode| {
+            let s = AnalysisSettings { hp_mode: mode, ..Default::default() };
+            let (bpm, g) = crate::analysis::tempo_and_grid_for(&d, &mono, &s);
+            let key = crate::key::detect_key_stereo(&d.samples, d.sr, bpm, g.as_ref());
+            (bpm, g.map_or(0, |g| g.listed.len()), key)
+        };
+        assert!(super::available());
+        assert!(!super::standard_legacy());
+        let standard = super::super::rb_beat1::tempo_for_analysis(&d.samples, d.sr, false, 70., 180.).unwrap();
+        assert_eq!((standard.bpm, standard.grid.as_ref().unwrap().listed.len()), (135., 36));
+        assert_eq!(crate::key::detect_key_stereo(&d.samples, d.sr, standard.bpm, standard.grid.as_ref()), 7); // 8A
+        assert_eq!(job(MODE_AUTO), (0., 0, 2)); // 3A
+    }
 
     #[test]
     fn queued_analysis_keeps_its_mode_across_later_requests() {

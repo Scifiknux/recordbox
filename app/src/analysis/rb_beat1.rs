@@ -113,7 +113,6 @@ fn pipeline(samples: &[f32], scale: f32, reader: bool, sr: u32, varied: bool, ke
     }
     let bia = info::Bia { sr: sr as i32 };
     let mut list = std::mem::take(&mut sensor.list);
-    FRONT.with(|f| *f.borrow_mut() = Some(Front { key: front_key(samples, sr), list: list.clone(), uem: uem.clone(), total }));
     if keep {
         st.sensor = list.clone();
         st.log = sensor.log.take();
@@ -136,23 +135,12 @@ fn pipeline(samples: &[f32], scale: f32, reader: bool, sr: u32, varied: bool, ke
     st
 }
 
-/// The stages `BeatAnalyzer_1_0` and `BeatAnalyzer_2_0` share (the same functions in both
-/// libraries, fed the same samples): the sensor's candidate list and the `UnitEnvelopeMaker`
-/// that has seen the samples. With high precision on, rekordbox runs both libraries on a track;
-/// recordbox runs these stages once (`front`, one entry kept per thread by `pipeline`).
+/// Sensor candidates and envelope for the high precision library. The standard
+/// library uses the same algorithms, but a different tempo analysis.
 pub(crate) struct Front {
-    key: (usize, usize, u32),
     pub(crate) list: Vec<BeatInfo>,
     uem: env::Uem,
     pub(crate) total: i32,
-}
-
-thread_local! {
-    static FRONT: std::cell::RefCell<Option<Front>> = const { std::cell::RefCell::new(None) };
-}
-
-fn front_key(samples: &[f32], sr: u32) -> (usize, usize, u32) {
-    (samples.as_ptr() as usize, samples.len(), sr)
 }
 
 impl Front {
@@ -162,18 +150,12 @@ impl Front {
     }
 }
 
-/// The shared stages for interleaved stereo at 44.1 / 48 kHz as `pipeline` feeds them (the reader's
-/// 16-bit values, blocks of sr / 75 frames): taken from the last `pipeline` run on this thread when
-/// that saw the same samples, computed otherwise. `samples` must already be the analysed frames.
+/// Run the same front end as `pipeline`, without computing a standard grid.
+/// `samples` must already be trimmed to the analysed frames.
 pub(crate) fn front(samples: &[f32], sr: u32) -> Option<Front> {
     let total = (samples.len() / 2) as i32;
     if !(sr == 44100 || sr == 48000) || total < 1 {
         return None;
-    }
-    let key = front_key(samples, sr);
-    // PREPDECK_HP_NOSHARE=1 recomputes (for timing the shared stages)
-    if let Some(f) = FRONT.with(|f| f.borrow_mut().take()).filter(|f| f.key == key && std::env::var("PREPDECK_HP_NOSHARE").is_err()) {
-        return Some(f);
     }
     let block = (sr / 75) as usize;
     let mut sensor = sensor::Sensor::new(sr as i32, total);
@@ -195,7 +177,7 @@ pub(crate) fn front(samples: &[f32], sr: u32) -> Option<Front> {
         uem.put(&pcm16[..2 * n]);
         done += n;
     }
-    Some(Front { key, list: std::mem::take(&mut sensor.list), uem, total })
+    Some(Front { list: std::mem::take(&mut sensor.list), uem, total })
 }
 
 /// `BeatInfoAnalyzer::analyze` of 1_0 with the candidate list `segAdjust` searches given apart
@@ -979,6 +961,14 @@ mod tests {
             k += 1;
         }
         v.iter().flat_map(|x| [*x, *x]).collect()
+    }
+
+    #[test]
+    fn reusing_the_sample_buffer_cannot_reuse_its_beats() {
+        let mut x = clicks(128.0, 8.0, 0.12);
+        assert!(!pipeline(&x, 32768.0, true, 44100, false, false).fin.is_empty());
+        x.fill(0.);
+        assert!(front(&x, 44100).unwrap().list.is_empty());
     }
 
     #[test]

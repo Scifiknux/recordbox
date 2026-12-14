@@ -64,7 +64,12 @@ pub fn grid_input(beats: &[Beat], track_bpm: f64) -> Option<(i32, i32, i32)> {
     let b = beats.first()?;
     let first_bpm100 = (b.bpm * 100.0).round() as i32;
     let bpm100 = if track_bpm > 0.0 { (track_bpm * 100.0).round() as i32 } else { first_bpm100 };
-    let mut ms = (b.time * 1000.0).round() as i32;
+    // The song structure job reads the millisecond field of a detailed
+    // beat. Its additional microseconds are stored separately.
+    if !b.time.is_finite() || b.time < 0.0 {
+        return None;
+    }
+    let mut ms = i32::try_from(crate::export::anlz::ms(b.time)).ok()?;
     let mut bar = first_bar_index(b.beat);
     if bpm100 >= 1 && bpm100 != first_bpm100 {
         let per = 6_000_000.0 / bpm100 as f64;
@@ -90,20 +95,24 @@ pub fn caller_accepts(bpm100: i32, first_ms: i32, frames: i64, sr: i64) -> bool 
     beats as i32 >= 8 && frames / sr <= 7200
 }
 
-/// Interleaved stereo floats (±1) to the analyser's 16-bit scale, rounded as a 16-bit decoder
-/// output would be.
+/// The reader discards fractional bits towards zero, including for 24-bit audio.
+fn reader_sample(x: f32) -> f32 {
+    (x * 32768.) as i16 as f32
+}
+
+/// Separate channels for diagnostic comparisons with intermediate stages.
 ///
 /// The last frame is left out: rekordbox's analysis thread gives the analyser the reader's
 /// length − 1 as the track length (`CBeatAnalyzeThread::analyze`, `v472 = len − 1`), which moves
 /// the end beat of tracks whose last beat falls on the final sample.
+#[cfg(test)]
 pub fn s16_channels(samples: &[f32]) -> (Vec<f32>, Vec<f32>) {
-    let q = |x: f32| (x * 32768.0).round().clamp(-32768.0, 32767.0);
-    let n = (samples.len() / 2).saturating_sub(1);
+    let n = crate::analysis::analysed_frames(samples.len() / 2);
     let mut l = Vec::with_capacity(n);
     let mut r = Vec::with_capacity(n);
     for c in samples.chunks_exact(2).take(n) {
-        l.push(q(c[0]));
-        r.push(q(c[1]));
+        l.push(reader_sample(c[0]));
+        r.push(reader_sample(c[1]));
     }
     (l, r)
 }
@@ -175,10 +184,22 @@ pub fn parse_pssi(section: &[u8]) -> Option<RbResult> {
 
 /// The analyser's left-weighted mono mix of 16-bit-scale samples: 0.99·L + 0.01·R, scaled to ±1
 /// (one fused multiply-add, as compiled).
-pub fn mono_mix(l: &[f32], r: &[f32]) -> Vec<f64> {
+fn mix_sample(l: f32, r: f32) -> f64 {
     let c1 = f64::from_bits(0x3EFFAE147AE147AE);
     let c2 = f64::from_bits(0x3E947AE147AE147B);
-    l.iter().zip(r).map(|(a, b)| (*b as f64).mul_add(c2, *a as f64 * c1)).collect()
+    (r as f64).mul_add(c2, l as f64 * c1)
+}
+
+#[cfg(test)]
+pub fn mono_mix(l: &[f32], r: &[f32]) -> Vec<f64> {
+    l.iter().zip(r).map(|(&a, &b)| mix_sample(a, b)).collect()
+}
+
+/// Convert while mixing to avoid keeping two extra full-length channels.
+fn reader_mix(samples: &[f32]) -> Vec<f64> {
+    let n = crate::analysis::analysed_frames(samples.len() / 2);
+    samples[..2 * n].chunks_exact(2)
+        .map(|s| mix_sample(reader_sample(s[0]), reader_sample(s[1]))).collect()
 }
 
 /// Block length of the analyser's input loop (sr · 1.7066666666666668, rounded).
@@ -231,10 +252,8 @@ pub fn analyze_traced(samples: &[f32], sr: u32, beats: &[Beat], track_bpm: f64, 
     if !caller_accepts(bpm100, first_ms, (samples.len() / 2) as i64 - 1, sr as i64) {
         return None;
     }
-    let (l, r) = s16_channels(samples);
-    let inp = Input { sr: sr as i32, total: l.len() as i32, bpm100, first_ms, first_bar, key };
-    let mono = mono_mix(&l, &r);
-    drop((l, r));
+    let mono = reader_mix(samples);
+    let inp = Input { sr: sr as i32, total: mono.len() as i32, bpm100, first_ms, first_bar, key };
     let dec = stage_a(&mono, inp.sr);
     let b = crate::phrase_rb_b::sub_main_b(&dec, inp.sr as f64 * 0.125, bpm100 as f64 * 0.01, first_ms, first_bar)?;
     drop(dec);
@@ -309,6 +328,17 @@ mod unit {
     }
 
     #[test]
+    fn fractional_reader_samples_truncate_before_mixing() {
+        let samples = [1.75, -1.75, -0.875, 0.875, 32768., -32769., 255., -255.].map(|x| x / 32768.);
+        let (l, r) = s16_channels(&samples);
+        assert_eq!(l, [1., 0., 32767.]);
+        assert_eq!(r, [-1., 0., -32768.]);
+        assert_eq!(reader_mix(&samples), mono_mix(&l, &r));
+        assert!(reader_mix(&[0., 0.]).is_empty());
+        assert!(reader_mix(&[]).is_empty());
+    }
+
+    #[test]
     fn pssi_bytes_roundtrip() {
         let r = RbResult { first_ms: 0, mood: 1, first_bar: 0, h4: 0, h5: 1, end_beat: 400, rows: vec![[1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], [65, 2, 0, 1, 1, 81, 89, 93, 0, 1, 127], [129, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0]] };
         let b = pssi_bytes(&r);
@@ -322,6 +352,9 @@ mod unit {
     #[test]
     fn grid_input_maps_the_first_beat() {
         assert_eq!(grid_input(&grid(8, 128.0, 0.1, 1), 0.0), Some((12800, 100, 1)));
+        assert_eq!(grid_input(&grid(8, 128.0, 0.100999, 1), 0.0), Some((12800, 100, 1)));
+        assert_eq!(grid_input(&grid(8, 128.0, 0.10099999, 1), 0.0), Some((12800, 101, 1)));
+        assert!(grid_input(&grid(8, 128.0, -0.0001, 1), 0.0).is_none());
         assert_eq!(grid_input(&grid(8, 128.0, 0.1, 2), 0.0).map(|g| g.2), Some(4));
         assert_eq!(grid_input(&grid(8, 128.0, 0.1, 4), 128.0).map(|g| g.2), Some(2));
         // A first beat later than one beat period is not a grid the analyser accepts.

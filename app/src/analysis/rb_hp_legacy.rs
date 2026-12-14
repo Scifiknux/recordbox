@@ -12,8 +12,8 @@
 //!
 //! The sensor, `UnitEnvelopeMaker`, gap correction and `findNearPos` of 2_0 are the 1_0
 //! functions (masked byte compare; `BeatSensor::create` and `Analyzer::create` differ only in
-//! the object layout), so those stages are recordbox's port of 1_0 (`rb_beat1`), run once for
-//! both analyses (`rb_beat1::front`). 2_0's own `BeatInfoAnalyzer::analyze` (0x101198e4c,
+//! the object layout), so 2_0 uses the same code for those stages (`rb_beat1::front`).
+//! 2_0's own `BeatInfoAnalyzer::analyze` (0x101198e4c,
 //! 52 KB) is `bia2`.
 
 pub use super::super::rb_beat1::BeatInfo;

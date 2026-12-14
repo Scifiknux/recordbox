@@ -104,7 +104,7 @@ fn prediction(item: &Item, settings: &AnalysisSettings, digest: bool) -> Result<
         result.key_nn = crate::key_nn::detect_with_pitch(&item.path, &d, settings.key_pitch);
     }
     let notes = rb_hp::take_notes();
-    Ok(json!({
+    let mut answer = json!({
         "id": item.id, "sr": d.sr, "frames": d.frames(), "duration": result.duration,
         "damaged": d.damaged, "truncated": d.truncated, "audio": digest.then(|| audio_id(&d)),
         "key": key_alnum(result.key), "enhanced": result.key_nn.map(|k| key_alnum(k.key)),
@@ -113,7 +113,17 @@ fn prediction(item: &Item, settings: &AnalysisSettings, digest: bool) -> Result<
         "confidence": result.key_nn.map(|k| k.conf), "bpm": result.bpm,
         "grid": beats(result.grid.as_ref(), result.duration), "notices": notes,
         "gain": result.gain_db, "peak": result.peak
-    }))
+    });
+    // A high-rate file has two independent checks. Compare the original samples
+    // and the signal sent to the analysers after the sample-rate conversion.
+    if digest {
+        if let Some(converted) = rb_reader::for_analysis(&d) {
+            answer["analysis_sr"] = json!(converted.sr);
+            answer["analysis_frames"] = json!(converted.frames());
+            answer["analysis_audio"] = json!(audio_id(&converted));
+        }
+    }
+    Ok(answer)
 }
 
 /// One process per worker. Flush each result so an interrupted comparison can

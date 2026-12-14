@@ -148,41 +148,65 @@ impl Dbn {
         let lam = OBSERVATION_LAMBDA as f32;
         let inv = 1.0f32 / (lam + -1.0);
         let dens: Vec<[f64; 3]> = act.iter().map(|a| [((1.0 - (a[0] + a[1])) * inv).ln() as f64, a[0].ln() as f64, a[1].ln() as f64]).collect();
-        let log_tp: Vec<f64> = self.tm_prob.iter().map(|p| p.ln()).collect();
-        // states with several predecessors, in order, and their slot in the per-frame record
-        let multi: Vec<usize> = (0..ns).filter(|&s| self.tm_ptr[s + 1] - self.tm_ptr[s] != 1 || self.tm_from[self.tm_ptr[s] as usize] as usize + 1 != s).collect();
+        // Adjacent states inside one tempo have a single predecessor (s - 1).
+        // Split only where the observation changes. Consecutive scores then
+        // advance together without a sparse-table lookup for each frame/state.
         let mut slot = vec![u32::MAX; ns];
-        for (k, &s) in multi.iter().enumerate() {
-            slot[s] = k as u32;
+        let mut runs = Vec::new();
+        let mut multi = Vec::new();
+        let mut parents = Vec::new();
+        let linear = |s: usize| {
+            let p = self.tm_ptr[s] as usize;
+            self.tm_ptr[s + 1] as usize == p + 1 && self.tm_from[p] as usize + 1 == s && self.tm_prob[p] == 1.0
+        };
+        let mut s = 0;
+        while s < ns {
+            let obs = self.om_pointers[s] as usize;
+            if linear(s) {
+                let start = s;
+                s += 1;
+                while s < ns && self.om_pointers[s] as usize == obs && linear(s) {
+                    s += 1;
+                }
+                runs.push((start, s, obs));
+            } else {
+                slot[s] = multi.len() as u32;
+                // Keep the stored predecessor order. An exact tie belongs to
+                // the first entry, as in the original strict comparison.
+                let start = parents.len();
+                for p in self.tm_ptr[s] as usize..self.tm_ptr[s + 1] as usize {
+                    parents.push((self.tm_from[p], self.tm_prob[p].ln()));
+                }
+                multi.push((s, obs, start..parents.len()));
+                s += 1;
+            }
         }
-        let om: Vec<usize> = self.om_pointers.iter().map(|&p| p as usize).collect();
         let mut prev = vec![(1.0 / ns as f64).ln(); ns];
         let mut cur = vec![f64::NEG_INFINITY; ns];
         let mut bt = vec![0u32; nf * multi.len()];
         for (fr, d) in dens.iter().enumerate() {
             let row = &mut bt[fr * multi.len()..(fr + 1) * multi.len()];
-            for s in 0..ns {
-                let density = d[om[s]];
-                let k = slot[s];
-                if k == u32::MAX {
-                    // single predecessor s - 1, log p = 0
-                    let p = self.tm_ptr[s] as usize;
-                    let v = prev[s - 1] + density + log_tp[p];
-                    cur[s] = if v > f64::NEG_INFINITY { v } else { f64::NEG_INFINITY };
-                    continue;
+            for &(lo, hi, obs) in &runs {
+                let density = d[obs];
+                // log(1) is zero. The max also keeps an invalid observation
+                // at negative infinity, as the sparse search does.
+                for (to, &from) in cur[lo..hi].iter_mut().zip(&prev[lo - 1..hi - 1]) {
+                    *to = (from + density).max(f64::NEG_INFINITY);
                 }
+            }
+            for (record, (state, obs, range)) in row.iter_mut().zip(&multi) {
+                let density = d[*obs];
                 let mut best = f64::NEG_INFINITY;
                 let mut arg = 0u32;
-                for p in self.tm_ptr[s] as usize..self.tm_ptr[s + 1] as usize {
-                    let from = self.tm_from[p];
-                    let v = prev[from as usize] + density + log_tp[p];
+                for &(from, log_prob) in &parents[range.clone()] {
+                    let v = prev[from as usize] + density + log_prob;
                     if v > best {
                         best = v;
                         arg = from;
                     }
                 }
-                cur[s] = best;
-                row[k as usize] = arg;
+                cur[*state] = best;
+                *record = arg;
             }
             std::mem::swap(&mut prev, &mut cur);
         }
@@ -371,6 +395,44 @@ mod tests {
         assert_eq!(d.intervals.len(), 54);
         assert_eq!(d.num_states, 12852);
         assert_eq!(d.tm_ptr.len(), 12853);
+    }
+
+    #[test]
+    fn grouped_scores_preserve_the_sparse_path() {
+        // Exercise a different meter, tied scores and changing observations.
+        // This small reference evaluates every sparse row in order.
+        let d = Dbn::new(3, 85., 165., 8, 100., 16, 100.);
+        let act: Vec<[f32; 2]> = (0..390).map(|i| match i % 47 {
+            1 => [0.04, 0.9],
+            2 => [0.94, 0.01],
+            _ => [0.06, 0.06],
+        }).collect();
+        let ns = d.num_states;
+        let mut prev = vec![(1.0 / ns as f64).ln(); ns];
+        let mut cur = vec![0.; ns];
+        let mut parent = vec![0u32; act.len() * ns];
+        let inv = 1.0f32 / (OBSERVATION_LAMBDA - 1) as f32;
+        for (i, &[beat, down]) in act.iter().enumerate() {
+            let obs = [((1.0 - (beat + down)) * inv).ln(), beat.ln(), down.ln()];
+            for (s, value) in cur.iter_mut().enumerate() {
+                *value = f64::NEG_INFINITY;
+                for p in d.tm_ptr[s] as usize..d.tm_ptr[s + 1] as usize {
+                    let from = d.tm_from[p];
+                    let v = prev[from as usize] + obs[d.om_pointers[s] as usize] as f64 + d.tm_prob[p].ln();
+                    if v > *value {
+                        *value = v;
+                        parent[i * ns + s] = from;
+                    }
+                }
+            }
+            std::mem::swap(&mut cur, &mut prev);
+        }
+        let mut s = (1..ns).fold(0, |best, i| if prev[i] > prev[best] { i } else { best });
+        let path = d.viterbi(&act);
+        for i in (0..act.len()).rev() {
+            assert_eq!(path[i] as usize, s);
+            s = parent[i * ns + s] as usize;
+        }
     }
 
     /// A clean 120 BPM pulse (every 50 frames, downbeat every 4th) comes back on the same frames.

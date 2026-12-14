@@ -878,7 +878,7 @@ pub fn backfill_poll(app: &mut crate::app::App) {
     let (tx, rx) = crossbeam_channel::bounded(1);
     let ctx = app.ctx.clone();
     std::thread::spawn(move || {
-        let r = analyse_file(&path, None);
+            let r = analyse_file(&path);
         let _ = tx.send((id, r));
         ctx.request_repaint();
     });
@@ -913,33 +913,13 @@ pub fn features_s16_timed(pcm: &[i16], sr: u32) -> Option<((usize, Vec<f64>), [f
     Some((r, [tm[0], tm[1], tm[2], tm[3], t1.elapsed().as_secs_f64()]))
 }
 
-/// rekordbox's vocal detection for an audio file. MP3s are decoded the way rekordbox decodes
-/// them when its library is available (`vocal_rb_mp3`); everything else uses `dec` (or decodes
-/// the file when not given).
-pub fn analyse_file(path: &str, dec: Option<&crate::audio::Decoded>) -> Option<Vec<u8>> {
+/// When filling in a missing vocal map, follow the same file reader as a new analysis.
+pub fn analyse_file(path: &str) -> Option<Vec<u8>> {
     if use_stems() {
         return None;
     }
-    let model = crate::vocal_rb_net::installed()?;
-    if path.to_ascii_lowercase().ends_with(".mp3") {
-        if let Some((pcm, sr)) = crate::vocal_rb_mp3::decode(path) {
-            let (_, feat) = features_s16(&pcm, sr)?;
-            return levels_of(model, &feat);
-        }
-    }
-    let own;
-    let dec = match dec {
-        Some(d) => d,
-        None => {
-            own = crate::audio::decode_file(path).ok()?;
-            &own
-        }
-    };
-    analyse(dec)
-}
-
-fn levels_of(model: &crate::vocal_rb_net::Model, feat: &[f64]) -> Option<Vec<u8>> {
-    Some(levels(&model.run(feat)?))
+    let (dec, _) = crate::audio::decode_for_analysis(path).ok()?;
+    analyse(&dec)
 }
 
 #[cfg(test)]

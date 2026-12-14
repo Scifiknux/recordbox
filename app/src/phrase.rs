@@ -51,6 +51,8 @@ pub fn analyze_audio(d: &crate::audio::Decoded, beats: &[Beat], bpm: f64, key: i
     if std::env::var("PREPDECK_PHRASE").map(|v| v == "own").unwrap_or(false) {
         return analyze(&d.mono(), d.sr as f64, beats);
     }
+    let converted = crate::analysis::rb_reader::for_analysis(d);
+    let d = converted.as_ref().unwrap_or(d);
     crate::phrase_rb::analyze(&d.samples, d.sr, beats, bpm, crate::phrase_rb::analyser_key(key)).map(|r| crate::phrase_rb::to_structure(&r))
 }
 

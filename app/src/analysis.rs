@@ -108,10 +108,9 @@ pub(crate) struct SavedGrid<'a> {
 
 pub(crate) fn analyze_track(path: &str, s: &AnalysisSettings, saved: Option<SavedGrid>) -> Result<AnalysisResult> {
     let (dec, mp3) = crate::audio::decode_for_analysis(path)?;
-    let mut r = analyze_pcm(&dec, &AnalysisSettings { vocal: false, ..s.clone() }, mp3, saved);
-    if s.vocal {
-        r.vocal = crate::vocal_rb::analyse_file(path, Some(&dec));
-    }
+    // The voice detector must hear the same packet boundaries as every
+    // other analyser. Decoding the file again can restore a pending MP3 tail.
+    let mut r = analyze_pcm(&dec, s, mp3, saved);
     if s.key_nn && s.do_key {
         r.key_nn = crate::key_nn::detect_with_pitch(path, &dec, s.key_pitch);
     }
@@ -158,6 +157,7 @@ fn analyze_pcm(orig: &Decoded, s: &AnalysisSettings, mp3: bool, saved: Option<Sa
     } else {
         fresh_tempo(dec, &mono, s)
     };
+    drop(mono);
     let key = if !s.do_key {
         -1
     } else if supplied.is_some() || grid.is_none() {
@@ -174,8 +174,7 @@ fn analyze_pcm(orig: &Decoded, s: &AnalysisSettings, mp3: bool, saved: Option<Sa
     AnalysisResult { duration: orig.duration(), raw_samples: orig.raw_frames as u64, sample_rate: orig.sr, bpm, grid, key, wave, gain_db, peak, vocal, key_nn: None }
 }
 
-/// Tempo and grid exactly as `analyze_decoded` makes them (standard analysis, then the high
-/// precision pass when it is on). `mono` = `dec.mono()`.
+/// Tempo and grid exactly as `analyze_decoded` makes them. `mono` = `dec.mono()`.
 pub fn tempo_and_grid_for(dec: &Decoded, mono: &[f32], s: &AnalysisSettings) -> (f64, Option<BeatGrid>) {
     fresh_tempo(dec, mono, s).playback()
 }
@@ -185,20 +184,19 @@ fn fresh_tempo(dec: &Decoded, mono: &[f32], s: &AnalysisSettings) -> rb_beat1::T
     if !s.do_grid {
         return TempoAnalysis::plain((0., None));
     }
-    let estimate = if own_beat_engine() {
-        None
-    } else {
-        rb_beat1::tempo_for_analysis(&dec.samples, dec.sr, s.dynamic, s.bpm_min, s.bpm_max)
-    };
-    let base = estimate.unwrap_or_else(|| {
+    rb_hp::dispatch(dec, s, || {
+        if !own_beat_engine() {
+            if let Some(tempo) = rb_beat1::tempo_for_analysis(&dec.samples, dec.sr, s.dynamic, s.bpm_min, s.bpm_max) {
+                return tempo;
+            }
+        }
         let sr = dec.sr as f64;
         TempoAnalysis::plain(if s.dynamic {
             dynamic::tempo_and_grid_dynamic(mono, sr, s.bpm_min, s.bpm_max)
         } else {
             tempo_and_grid(mono, sr, s.bpm_min, s.bpm_max)
         })
-    });
-    rb_hp::dispatch(dec, s, base)
+    })
 }
 
 // ------------------------------------------------------------------------------------------
@@ -900,27 +898,10 @@ pub fn loudness_and_peak(dec: &Decoded) -> (f64, f32) {
     if rate == 0 || frames == 0 {
         return (f64::NEG_INFINITY, 0.0);
     }
-    let e = frames - 1;
-    let d = e / rate;
-    // rekordbox's analysis reads one frame less than the reader's length (`analyze`: total =
-    // length - 1), so the last frame is never measured.
     let frames = analysed_frames(frames);
-    let f = (d / 30 + 1).min(16);
-    let block = 2 * rate;
-    let q = |x: f32| ((x * 32768.0).clamp(-32768.0, 32767.0).trunc()) / 32768.0;
-    let mut fed: Vec<f32> = Vec::with_capacity(2 * frames / f + 2 * block);
-    let mut start = 0;
-    let mut ordinal = 0usize;
-    while start < frames {
-        let n = block.min(frames - start);
-        if ordinal % f == 0 {
-            fed.extend(dec.samples[start * 2..(start + n) * 2].iter().map(|x| q(*x)));
-        }
-        start += n;
-        ordinal += 1;
-    }
-    let peak = fed.iter().fold(0f32, |m, v| m.max(v.abs()));
-    (r128_integrated(&fed, dec.sr as f64), peak)
+    let stride = (frames / rate / 30 + 1).min(16);
+    let selected = dec.samples[..frames * 2].chunks(4 * rate).step_by(stride);
+    r128_blocks::<true>(selected, dec.sr as f64)
 }
 
 /// libebur128's K-weighting filter at `sr`: (b, a) of the 4th-order filter, computed with the
@@ -957,6 +938,16 @@ pub fn ebur128_filter(sr: f64) -> ([f64; 5], [f64; 5]) {
 /// with the constants below, taken from the binary, and multiplied out; the high-pass numerator
 /// is 1, -2, 1 unnormalised, as in BS.1770), run in double precision in direct form II.
 pub fn r128_integrated(samples: &[f32], sr: f64) -> f64 {
+    r128_blocks::<false>(std::iter::once(samples), sr).0
+}
+
+/// Keep the filter running across the selected blocks. For the overlapping
+/// 400 ms windows only four earlier sums matter, one every 100 ms. Taking
+/// those snapshots leaves the addition order identical to the full prefix sum.
+fn r128_blocks<'a, const READER: bool>(input: impl Iterator<Item = &'a [f32]>, sr: f64) -> (f64, f32) {
+    if !sr.is_finite() || sr < 5.0 || sr > u32::MAX as f64 {
+        return (f64::NEG_INFINITY, 0.0);
+    }
     let (b, a) = ebur128_filter(sr);
     let mut st = [[0f64; 5]; 2];
     let mut run = |c: usize, x: f64| -> f64 {
@@ -969,35 +960,52 @@ pub fn r128_integrated(samples: &[f32], sr: f64) -> f64 {
         v[1] = v0;
         y
     };
-    let frames = samples.len() / 2;
-    let mut pre = vec![0f64; frames + 1];
-    for i in 0..frames {
-        let mut s = 0.0;
-        for c in 0..2 {
-            let y = run(c, samples[i * 2 + c] as f64);
-            s += y * y;
-        }
-        pre[i + 1] = pre[i] + s;
-    }
     let step = ((sr as usize) + 5) / 10;
     let window = 4 * step;
     let mut blocks = vec![];
-    let mut s = 0;
-    while s + window <= frames {
-        blocks.push((pre[s + window] - pre[s]) / window as f64);
-        s += step;
+    let mut previous = [0.0; 4];
+    let (mut energy, mut peak) = (0.0, 0.0f32);
+    let (mut remaining, mut ticks) = (step, 0usize);
+    for chunk in input {
+        let mut samples = &chunk[..chunk.len() & !1];
+        while !samples.is_empty() {
+            let frames = remaining.min(samples.len() / 2);
+            let (span, rest) = samples.split_at(2 * frames);
+            for pair in span.chunks_exact(2) {
+                let mut power = 0.0;
+                for c in 0..2 {
+                    let mut x = pair[c];
+                    if READER {
+                        x = (x * 32768.0).clamp(-32768.0, 32767.0).trunc() / 32768.0;
+                        peak = peak.max(x.abs());
+                    }
+                    let y = run(c, x as f64);
+                    power += y * y;
+                }
+                energy += power;
+            }
+            samples = rest;
+            remaining -= frames;
+            if remaining == 0 {
+                ticks += 1;
+                let index = ticks & 3;
+                if ticks >= 4 {
+                    blocks.push((energy - previous[index]) / window as f64);
+                }
+                previous[index] = energy;
+                remaining = step;
+            }
+        }
     }
     let lk = |z: f64| -0.691 + 10.0 * z.max(1e-300).log10();
-    let abs: Vec<f64> = blocks.into_iter().filter(|z| lk(*z) >= -70.0).collect();
-    if abs.is_empty() {
-        return f64::NEG_INFINITY;
+    blocks.retain(|z| lk(*z) >= -70.0);
+    if blocks.is_empty() {
+        return (f64::NEG_INFINITY, peak);
     }
-    let mean = abs.iter().sum::<f64>() / abs.len() as f64;
-    let gated: Vec<f64> = abs.into_iter().filter(|z| *z >= 0.1 * mean).collect();
-    if gated.is_empty() {
-        return lk(mean);
-    }
-    lk(gated.iter().sum::<f64>() / gated.len() as f64)
+    let mean = blocks.iter().sum::<f64>() / blocks.len() as f64;
+    blocks.retain(|z| *z >= 0.1 * mean);
+    let gated = if blocks.is_empty() { mean } else { blocks.iter().sum::<f64>() / blocks.len() as f64 };
+    (lk(gated), peak)
 }
 
 #[cfg(test)]
@@ -1030,6 +1038,35 @@ mod loudness_tests {
         assert!(loudness(&tone(0.2, 48000, 0.1)).is_infinite());
         // rekordbox's gain for it: -10 - L.
         assert!(((-10.0 - short) - (-10.0 - long)).abs() < 0.05);
+    }
+
+    #[test]
+    fn loudness_keeps_gate_history_across_uneven_input() {
+        for rate in [44100, 48000, 44117] {
+            let d = tone(3.4, rate, 0.125);
+            let sr = rate as f64;
+            let whole = r128_integrated(&d.samples, sr);
+            assert!(whole.is_finite());
+            for size in [2, 2050, 16384, 2 * rate as usize] {
+                assert_eq!(r128_blocks::<false>(d.samples.chunks(size), sr), (whole, 0.0));
+            }
+        }
+        for bad in [0., 4., f64::NAN, f64::INFINITY] {
+            assert_eq!(r128_integrated(&[0.1, 0.1], bad), f64::NEG_INFINITY);
+        }
+    }
+
+    #[test]
+    fn loudness_uses_complete_windows_and_both_channel_peaks() {
+        let mut d = tone(0.4, 48000, 0.1);
+        assert_eq!(loudness(&d), f64::NEG_INFINITY);
+        d.samples[1] = (12345.875 / 32768.) as f32;
+        d.samples.extend_from_slice(&[1., -1.]); // reader stops one frame early
+        let (level, peak) = loudness_and_peak(&d);
+        assert!(level.is_finite());
+        assert_eq!(peak, 12345. / 32768.);
+        d.samples[0] = -1.1;
+        assert_eq!(loudness_and_peak(&d).1, 1.);
     }
 
     #[test]
