@@ -186,7 +186,12 @@ fn fresh_tempo(dec: &Decoded, mono: &[f32], s: &AnalysisSettings) -> rb_beat1::T
     }
     rb_hp::dispatch(dec, s, || {
         if !own_beat_engine() {
-            if let Some(tempo) = rb_beat1::tempo_for_analysis(&dec.samples, dec.sr, s.dynamic, s.bpm_min, s.bpm_max) {
+            if let Some(mut tempo) = rb_beat1::tempo_for_analysis(&dec.samples, dec.sr, s.dynamic, s.bpm_min, s.bpm_max) {
+                // Normal's final phase check is local to a fresh beat job.
+                // Supplied grids, Dynamic and HP use their own timing.
+                if !s.dynamic && s.hp_mode == 0 {
+                    tempo.correct_phase(dec);
+                }
                 return tempo;
             }
         }

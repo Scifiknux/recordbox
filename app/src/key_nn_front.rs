@@ -21,6 +21,7 @@
 //! app.
 
 use rustfft::{num_complex::Complex, FftPlanner};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 pub const SR: u32 = 44100;
@@ -245,13 +246,13 @@ fn halving_spectrum(taps: &[f32]) -> Vec<Complex<f32>> {
 
 /// `halve` computed by FFT (overlap-save, two real blocks per complex transform): the same
 /// filter, about five times fewer operations; the results agree to single-precision rounding.
-fn halve_fft(x: &[f32], spec: &[Complex<f32>]) -> Vec<f32> {
+fn halve_fft(x: Cow<'_, [f32]>, spec: &[Complex<f32>]) -> Vec<f32> {
     let p = 2 * HALF_TAPS;
     let l = HALVE_FFT - p;
     let out_len = x.len().div_ceil(2);
     let full = 2 * out_len; // filtered samples needed (every second one is kept)
                             // Input shifted by the filter's half length, zero outside: xp[i] = x[i - HALF_TAPS].
-    let fill = |dst: &mut [f32], from: usize| {
+    let fill = |x: &[f32], dst: &mut [f32], from: usize| {
         dst.fill(0.0);
         let a = from.max(HALF_TAPS);
         let b = (from + dst.len()).min(HALF_TAPS + x.len());
@@ -265,15 +266,22 @@ fn halve_fft(x: &[f32], spec: &[Complex<f32>]) -> Vec<f32> {
     let mut buf = vec![Complex::new(0f32, 0f32); HALVE_FFT];
     let mut scratch = vec![Complex::new(0f32, 0f32); fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len())];
     let (mut r0, mut r1) = (vec![0f32; HALVE_FFT], vec![0f32; HALVE_FFT]);
-    let mut out = vec![0f32; out_len];
+    // Two input blocks are copied into scratch before writing a single
+    // result. Each pair advances the source by 2*l, and the destination
+    // by l. Since l > HALF_TAPS, no later block reads a replaced sample.
+    let (source, mut out) = match x {
+        Cow::Borrowed(samples) => (Some(samples), vec![0f32; out_len]),
+        Cow::Owned(samples) => (None, samples),
+    };
     let s2 = 0.5f64.sqrt();
     let blocks = full.div_ceil(l);
     let mut b = 0;
     while b < blocks {
         // Blocks b and b + 1 in the real and imaginary parts.
-        fill(&mut r0, b * l);
+        let input = source.unwrap_or(&out);
+        fill(input, &mut r0, b * l);
         if b + 1 < blocks {
-            fill(&mut r1, (b + 1) * l);
+            fill(input, &mut r1, (b + 1) * l);
         } else {
             r1.fill(0.0);
         }
@@ -300,6 +308,7 @@ fn halve_fft(x: &[f32], spec: &[Complex<f32>]) -> Vec<f32> {
         }
         b += 2;
     }
+    out.truncate(out_len);
     out
 }
 
@@ -531,38 +540,18 @@ fn filterbank(wide: bool) -> &'static Plan {
 
 /// log1p |CQT| of mono 44.1 kHz audio, bins × frames (row-major, `N_BINS` rows), with the last
 /// two frames dropped as the released code does. None when that leaves no frame.
-pub fn spectrogram(mono: &[f32]) -> Option<(Vec<f32>, usize)> {
-    spectrum(mono, plan())
+pub fn spectrogram<'a>(mono: impl Into<Cow<'a, [f32]>>) -> Option<(Vec<f32>, usize)> {
+    spectrum(mono.into(), plan())
 }
 
-pub fn pitch_spectrogram(mono: &[f32]) -> Option<(Vec<f32>, usize)> {
-    spectrum(mono, filterbank(true))
+pub fn pitch_spectrogram<'a>(mono: impl Into<Cow<'a, [f32]>>) -> Option<(Vec<f32>, usize)> {
+    spectrum(mono.into(), filterbank(true))
 }
 
-fn spectrum(mono: &[f32], p: &Plan) -> Option<(Vec<f32>, usize)> {
-    if mono.is_empty() {
-        return None;
-    }
-    let n_signals = p.octaves.iter().map(|o| o.signal).max().unwrap_or(0) + 1;
-    let mut signals: Vec<Vec<f32>> = Vec::with_capacity(n_signals);
-    for s in 0..n_signals {
-        if s == 0 {
-            signals.push(Vec::new());
-        } else {
-            let prev: &[f32] = if s == 1 { mono } else { &signals[s - 1] };
-            let h = halve_fft(prev, &p.halving_spec);
-            signals.push(h);
-        }
-    }
-    let sig = |s: usize| -> &[f32] {
-        if s == 0 {
-            mono
-        } else {
-            &signals[s]
-        }
-    };
-    // Frames per octave: 1 + len / hop (centred frames); the stack keeps the fewest.
-    let cols = p.octaves.iter().map(|o| 1 + sig(o.signal).len() / o.hop).min().unwrap_or(0);
+fn spectrum(mut mono: Cow<'_, [f32]>, p: &Plan) -> Option<(Vec<f32>, usize)> {
+    // Full rate always contributes one octave. Halving rounds signal
+    // length up and divides its hop exactly, so no octave can be shorter.
+    let cols = 1 + mono.len() / HOP;
     if cols < 3 {
         return None;
     }
@@ -571,7 +560,12 @@ fn spectrum(mono: &[f32], p: &Plan) -> Option<(Vec<f32>, usize)> {
     let mut planner = FftPlanner::<f32>::new();
     // Octaves on the same signal with the same frame size share one STFT.
     let mut done = vec![false; p.octaves.len()];
-    for (oi, o) in p.octaves.iter().enumerate() {
+    // Process all rows of the current rate before reducing the signal.
+    // The extra high filters are stored last, but use the original rate.
+    let mut order: Vec<_> = p.octaves.iter().enumerate().collect();
+    order.sort_by_key(|(_, o)| o.signal);
+    let mut signal = 0;
+    for (oi, o) in order {
         if done[oi] {
             continue;
         }
@@ -581,7 +575,11 @@ fn spectrum(mono: &[f32], p: &Plan) -> Option<(Vec<f32>, usize)> {
         for &j in &group {
             done[j] = true;
         }
-        let y = sig(o.signal);
+        while signal < o.signal {
+            mono = Cow::Owned(halve_fft(mono, &p.halving_spec));
+            signal += 1;
+        }
+        let y: &[f32] = &mono;
         let n_fft = o.n_fft;
         let m = n_fft / 2;
         // A real frame of n_fft samples as an n_fft/2-point complex FFT (even samples real, odd
@@ -666,6 +664,19 @@ mod tests {
     }
 
     #[test]
+    fn owned_audio_halves_in_place_and_keeps_every_filter() {
+        let p = plan();
+        for n in [0, 1, 2, 3707, 3708, 3709, 7415, 7416, 7417, 12345, 88201, 441017] {
+            let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.173).cos()).collect();
+            let borrowed = halve_fft(Cow::Borrowed(&x), &p.halving_spec);
+            let owned = halve_fft(Cow::Owned(x.clone()), &p.halving_spec);
+            assert_eq!(owned, borrowed);
+            assert!(spectrogram(x.clone()) == spectrogram(&x));
+            assert!(pitch_spectrogram(x.clone()) == pitch_spectrogram(&x));
+        }
+    }
+
+    #[test]
     fn sine_peaks_at_its_bin() {
         // 440 Hz: bin 24 * log2(440 / 65) = 66.2 -> 66.
         let x: Vec<f32> = (0..44100 * 5)
@@ -686,7 +697,7 @@ mod tests {
                 .map(|i| ((i * 7919 % 1013) as f32 / 1013.0 - 0.5) + (i as f32 * 0.01).sin())
                 .collect();
             let a = halve(&x, &p.halving);
-            let b = halve_fft(&x, &p.halving_spec);
+            let b = halve_fft(Cow::Borrowed(&x), &p.halving_spec);
             assert_eq!(a.len(), b.len());
             let d = a.iter().zip(&b).map(|(u, v)| (u - v).abs()).fold(0f32, f32::max);
             assert!(d < 2e-5, "{n} samples: differ by {d}");
@@ -736,9 +747,9 @@ mod bench {
             .collect();
         let p = plan();
         let t = std::time::Instant::now();
-        let h1 = halve_fft(&x, &p.halving_spec);
+        let h1 = halve_fft(Cow::Borrowed(&x), &p.halving_spec);
         let t1 = t.elapsed().as_secs_f64();
-        let h2 = halve_fft(&h1, &p.halving_spec);
+        let h2 = halve_fft(Cow::Borrowed(&h1), &p.halving_spec);
         let t2 = t.elapsed().as_secs_f64() - t1;
         let t = std::time::Instant::now();
         let (_, frames) = spectrogram(&x).unwrap();

@@ -270,8 +270,9 @@ pub struct Prefs {
     pub auto_gain_peak_cap: bool,
     /// Quantize resolution: 1 = whole beats, 2 = half, 4 = quarter, 8 = eighth beats.
     pub quantize_div: u8,
-    /// CUE Analysis: hot cue A ("1.1Bars") on the first downbeat when a track is first analysed.
+    /// Legacy first-downbeat option. Never enable Manual from a saved setting.
     pub auto_first_downbeat_cue: bool,
+    pub manual_cues: crate::browser_ext::ManualCues,
     /// Stem pads: 4 (vocal, inst, bass, drums) or 3 (vocal, inst with bass, drums).
     pub stem_parts: u8,
     /// Settings this version doesn't know (written by a newer Recordbox), kept as they are
@@ -810,7 +811,8 @@ impl Default for Prefs {
             column_browser: false,
             audio_device: None,
             stem_parts: 4,
-            auto_first_downbeat_cue: true,
+            auto_first_downbeat_cue: false,
+            manual_cues: Default::default(),
             quantize_div: 1,
             auto_gain_peak_cap: false,
             other: Default::default(),
@@ -3389,43 +3391,14 @@ impl App {
                         self.deck.vocal = Some(std::sync::Arc::new((crate::vocal_rb::hop_seconds(), v.clone())));
                     }
                 }
-                let new_grid = save_grid.clone();
                 if let Some(g) = save_grid {
-                    let _ = self.db.save_grid(id, &g);
-                }
-                // CUE Analysis Playlist: cues of the personal CUE tendency (browser_ext.rs).
-                if first_analysis {
-                    if let Some(g) = &new_grid {
-                        self.apply_cue_tendency(id, g);
-                    }
-                }
-                // rekordbox sets hot cue A, named "1.1Bars", on the first downbeat when it first
-                // analyses a track (seen on every analysed track of the user's library, created
-                // during analysis). Only on a fresh grid and for a track with no cues yet.
-                if self.prefs.auto_first_downbeat_cue && first_analysis {
-                    if let Some(g) = &new_grid {
-                        let dur = self.track(id).map(|t| t.duration).unwrap_or(0.0).max(1.0);
-                        if let Some(b) = g.beats(dur).into_iter().find(|b| b.beat == 1) {
-                            if self.db.cues(id).map(|c| c.is_empty()).unwrap_or(false) {
-                                let c = Cue { id: 0, track_id: id, kind: CueKind::Hot, slot: 0, start: b.time, end: None, color: 0, comment: "1.1Bars".into(), active_loop: false };
-                                let _ = self.db.save_cue(&c);
-                                if let Some(e) = self.cue_counts.get_mut(&id) {
-                                    e.0 += 1;
-                                } else {
-                                    self.cue_counts.insert(id, (1, 0));
-                                }
-                                self.hot_positions.entry(id).or_default().push((b.time, 0, 0));
-                                if self.deck.track == Some(id) {
-                                    self.deck.cues = self.db.cues(id).unwrap_or_default();
-                                }
-                            }
+                    // Place only on a newly saved grid, never on a stale job, an
+                    // imported grid, a locked track or an ordinary reanalysis.
+                    if self.db.save_grid(id, &g).is_ok() && first_analysis && existing_grid.is_none() {
+                        self.apply_analysis_cues(id, &g);
+                        if !self.prefs.manual_cues.enabled && self.prefs.memory_cue_first_beat {
+                            crate::prefs_ext::memory_cue_at_first_beat(self, id, &g);
                         }
-                    }
-                }
-                // Preferences > Analysis > CUE Analysis: memory cue at the first beat.
-                if self.prefs.memory_cue_first_beat && first_analysis {
-                    if let Some(g) = &new_grid {
-                        crate::prefs_ext::memory_cue_at_first_beat(self, id, g);
                     }
                 }
                 // A worker can finish after the user changes active decks.

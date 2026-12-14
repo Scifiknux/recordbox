@@ -196,6 +196,7 @@ pub fn mono_mix(l: &[f32], r: &[f32]) -> Vec<f64> {
 }
 
 /// Convert while mixing to avoid keeping two extra full-length channels.
+#[cfg(test)]
 fn reader_mix(samples: &[f32]) -> Vec<f64> {
     let n = crate::analysis::analysed_frames(samples.len() / 2);
     samples[..2 * n].chunks_exact(2)
@@ -208,6 +209,7 @@ pub fn block_len(sr: i32) -> usize {
 }
 
 /// Stage A: the first 210 s (or the whole track) low-passed and decimated by 8.
+#[cfg(test)]
 pub fn stage_a(mono: &[f64], sr: i32) -> Vec<f64> {
     let sr2 = sr as f64 * 0.125;
     let limit = ((sr2 * 210.0) as i32).min(mono.len() as i32 / 8).max(0) as usize;
@@ -223,6 +225,26 @@ pub fn stage_a(mono: &[f64], sr: i32) -> Vec<f64> {
         }
     }
     out.resize(limit, 0.0);
+    out
+}
+
+/// The Normal beat job needs only stage A. Convert one input block at a
+/// time so it never allocates a second mono copy of the whole recording.
+pub(crate) fn reader_stage_a(samples: &[f32], sr: i32) -> Vec<f64> {
+    let frames = crate::analysis::analysed_frames(samples.len() / 2);
+    let n = frames.min(210 * sr.max(0) as usize);
+    let mut d = crate::phrase_rb_dsp::Decimator::default();
+    if !d.init_lowpass(sr as f64 * 0.125 * 0.4, sr as f64, 8) {
+        return Vec::new();
+    }
+    let block = block_len(sr).max(1);
+    let mut out = Vec::with_capacity(n / 8);
+    let mut mono = Vec::with_capacity(n.min(block));
+    for stereo in samples[..2 * n].chunks(2 * block) {
+        mono.clear();
+        mono.extend(stereo.chunks_exact(2).map(|s| mix_sample(reader_sample(s[0]), reader_sample(s[1]))));
+        d.append(&mono, &mut out);
+    }
     out
 }
 
@@ -252,13 +274,14 @@ pub fn analyze_traced(samples: &[f32], sr: u32, beats: &[Beat], track_bpm: f64, 
     if !caller_accepts(bpm100, first_ms, (samples.len() / 2) as i64 - 1, sr as i64) {
         return None;
     }
-    let mono = reader_mix(samples);
-    let inp = Input { sr: sr as i32, total: mono.len() as i32, bpm100, first_ms, first_bar, key };
-    let dec = stage_a(&mono, inp.sr);
+    let frames = crate::analysis::analysed_frames(samples.len() / 2);
+    let inp = Input { sr: sr as i32, total: i32::try_from(frames).ok()?, bpm100, first_ms, first_bar, key };
+    let dec = reader_stage_a(samples, inp.sr);
     let b = crate::phrase_rb_b::sub_main_b(&dec, inp.sr as f64 * 0.125, bpm100 as f64 * 0.01, first_ms, first_bar)?;
     drop(dec);
-    let c = stage_c(&mono, &inp, &b)?;
-    drop(mono);
+    let mono = samples[..2 * frames].chunks_exact(2)
+        .map(|s| mix_sample(reader_sample(s[0]), reader_sample(s[1])));
+    let c = stream_stage_c(mono, &inp, &b)?;
     let din = crate::phrase_rb_d::DIn { c: &c, b: &b, bpm: bpm100 as f64 * 0.01, sr: inp.sr as f64, sr8: inp.sr as f64 * 0.125, total: inp.total, ms_in: first_ms, key };
     let d = crate::phrase_rb_d::sub_main_d(&din, tr)?;
     if d.n <= 0 {
@@ -267,20 +290,27 @@ pub fn analyze_traced(samples: &[f32], sr: u32, beats: &[Beat], track_bpm: f64, 
     Some(RbResult { first_ms: d.first_ms, mood: d.mood, first_bar: d.bar, h4: d.h4, h5: d.h5, end_beat: d.end, rows: d.rows })
 }
 
-/// Stage C over the whole track in the analyser's blocks; stops after the block that ends it.
+#[cfg(test)]
 pub fn stage_c(mono: &[f64], inp: &Input, b: &crate::phrase_rb_b::StageB) -> Option<crate::phrase_rb_c::StageC> {
+    stream_stage_c(mono.iter().copied(), inp, b)
+}
+
+/// Stage C reads the original signal a block at a time. Retain only one
+/// block of mono samples, even for a recording that lasts several hours.
+fn stream_stage_c(mut mono: impl Iterator<Item = f64>, inp: &Input, b: &crate::phrase_rb_b::StageB) -> Option<crate::phrase_rb_c::StageC> {
     let mut c = crate::phrase_rb_c::StageC::init(inp.sr, inp.total, inp.bpm100 as f64 * 0.01, b.first_ms, b.first_bar)?;
     if !c.go() {
         return None;
     }
-    for blk in mono.chunks(block_len(inp.sr).max(1)) {
-        c.block(blk)?;
-        if c.state == 2 {
-            return Some(c);
+    let size = block_len(inp.sr).max(1);
+    let mut block = Vec::with_capacity(size);
+    while c.state != 2 {
+        block.clear();
+        block.extend(mono.by_ref().take(size));
+        c.block(&block)?;
+        if block.is_empty() {
+            break;
         }
-    }
-    if c.state != 2 {
-        c.block(&[])?;
     }
     (c.state == 2).then_some(c)
 }
@@ -347,6 +377,15 @@ mod unit {
         assert_eq!(parse_pssi(&b), Some(r.clone()));
         // The structure writer gives the same bytes.
         assert_eq!(crate::phrase::pssi(&to_structure(&r)), b);
+    }
+
+    #[test]
+    fn normal_phase_streams_the_same_samples_as_phrase_analysis() {
+        for sr in [44100, 48000] {
+            let n = 2 * block_len(sr) + 31;
+            let x: Vec<_> = (0..2 * n).map(|i| (i as f32 * 0.07).cos()).collect();
+            assert_eq!(reader_stage_a(&x, sr), stage_a(&reader_mix(&x), sr));
+        }
     }
 
     #[test]

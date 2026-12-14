@@ -76,7 +76,7 @@ impl Drop for KeyNnState {
 
 const MODES: [&str; 3] = ["rekordbox-compatible", "Enhanced (beta)", "Enhanced · 12 pitches (beta)"];
 
-pub const TIP: &str = "Enhanced listens for the key across the whole track. The 12-pitch option also checks the song in every key and combines the answers. It takes longer and leaves your audio untouched.\n\nOn 599 labelled tracks, the compatible setting matched 60%, Enhanced 67% and the 12-pitch check 68%.\n\nBoth Enhanced options use the same MusicalKeyCNN model. The first use downloads 1.9 MB from GitHub and verifies it. Your music stays on this Mac.\n\nSwitching uses existing results and keeps manual, imported and locked keys. Select tracks and use Track > Analyze Key to run a new check. This replaces unlocked keys on the selected tracks.";
+pub const TIP: &str = "Enhanced listens across the whole track. The 12-pitch option checks it in every key and combines the answers. It takes longer and leaves your music untouched.\n\nOn 599 labelled tracks, the compatible setting in Normal mode matched 60%, Enhanced 67% and the 12-pitch check 68%.\n\nBoth Enhanced options use MusicalKeyCNN. The first use downloads and verifies the model. Your music stays on this Mac.\n\nSwitching uses existing results and keeps manual, imported and locked keys. Track > Analyze Key runs a fresh check and replaces unlocked keys on the selected tracks.";
 
 const CAUTION: Tc = tc(0xE04848, 0xC03030);
 

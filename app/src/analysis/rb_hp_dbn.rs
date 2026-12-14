@@ -320,14 +320,41 @@ pub struct ListBeat {
 /// `madmom::get_beat_list(beats, n_samples, sr, 4)`.
 pub fn get_beat_list(beats: &[(f32, i32)], n_samples: i64, sr: i32, beats_per_bar: i32) -> Vec<ListBeat> {
     let mut v: Vec<(f32, i32)> = beats.to_vec();
+    // Two adjacent windows can report the same onset. Use the first
+    // detection at each timestamp, including at the very start or end
+    // where the normal seam repair lacks neighbours. A zero or reversed
+    // interval would extend the grid indefinitely.
+    let mut last_ms = -1;
+    v.retain(|&(time, _)| {
+        let ms = (time * 1000.0).round() as i64;
+        if !time.is_finite() || ms <= last_ms {
+            return false;
+        }
+        last_ms = ms;
+        true
+    });
     if v.len() >= 2 {
         let d = v[0].0 - v[1].0;
         let mut t = v[0].0 + d;
         let mut num = v[0].1;
+        let mut previous_ms = (v[0].0 * 1000.0).round() as i64;
+        let mut prefix = Vec::new();
         while t >= 0.0 {
+            let ms = (t * 1000.0).round() as i64;
+            // Distinct detections straddling a rounding boundary can
+            // extrapolate to the same whole millisecond.
+            if ms >= previous_ms {
+                break;
+            }
             num = if num >= 2 { num - 1 } else { beats_per_bar };
-            v.insert(0, (t, num));
+            // An extended quiet opening can precede thousands of beats.
+            // Avoid shifting the entire track for each earlier beat.
+            prefix.push((t, num));
+            previous_ms = ms;
             t += d;
+        }
+        if !prefix.is_empty() {
+            v.splice(..0, prefix.into_iter().rev());
         }
     }
     let n = v.len();
@@ -353,7 +380,7 @@ pub fn get_beat_list(beats: &[(f32, i32)], n_samples: i64, sr: i32, beats_per_ba
         let mut p = lastb.pos + step;
         let mut index = lastb.index + 1;
         let mut num = lastb.num_bar;
-        while p < n_samples {
+        while step > 0 && p < n_samples {
             out.push(ListBeat {
                 index,
                 bpm: lastb.bpm,
@@ -470,5 +497,28 @@ mod tests {
         let last = l.last().unwrap();
         assert!(last.pos < 44100 * 3 && last.pos + 22050 >= 44100 * 3);
         assert_eq!(get_bpm(&l), 12000.0);
+    }
+
+    #[test]
+    fn overlapping_windows_keep_the_first_hit_and_other_beat_numbers() {
+        // Repeated and reversed hits at both edges used to make the
+        // backwards or forwards extension loop indefinitely.
+        let clean = [(1.0, 4), (1.5, 1), (2.0, 2)];
+        let joined = [
+            (1.0, 4), (1.0, 3), (0.9999, 1),
+            (1.5, 1), (1.5002, 2), (2.0, 2), (1.99, 4),
+        ];
+        for sr in [44100, 48000] {
+            let list = |b: &[(f32, i32)]| get_beat_list(b, 3 * sr as i64, sr, 4);
+            assert_eq!(list(&joined), list(&clean));
+            assert_eq!(list(&[(1.0, 3), (1.0, 3)]), list(&[(1.0, 3)]));
+            assert_eq!(list(&[(1.0, 3), (0.99, 4)]), list(&[(1.0, 3)]));
+            assert_eq!(list(&[(f32::NAN, 1), (1.0, 3), (f32::INFINITY, 2)]), list(&[(1.0, 3)]));
+            let near = get_beat_list(&[(0.01049, 3), (0.01051, 4)], sr as i64 / 90, sr, 4);
+            assert_eq!(near.len(), 2);
+            assert!(near[0].pos < near[1].pos && near[0].bpm > 0 && near[0].bpm < i32::MAX);
+            assert_eq!(list(&[(1.0, 4), (1.5, 1), (2.0, 2), (2.0001, 3)]), list(&clean));
+            assert_eq!(list(&clean).iter().map(|b| b.num_bar).collect::<Vec<_>>(), [2, 3, 4, 1, 2, 3]);
+        }
     }
 }

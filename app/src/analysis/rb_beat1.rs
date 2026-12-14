@@ -17,6 +17,8 @@ use crate::model::BeatGrid;
 mod adjust;
 mod env;
 mod info;
+mod normal;
+mod phase;
 mod sensor;
 pub(super) mod preview;
 

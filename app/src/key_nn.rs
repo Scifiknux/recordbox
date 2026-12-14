@@ -286,50 +286,103 @@ fn elu(v: f32) -> f32 {
 fn conv_elu(c: &Conv, x: &[f32], h: usize, w: usize, pool: bool) -> Vec<f32> {
     let (k, p) = (c.k, c.k / 2);
     let kk = c.cin * k * k;
-    let mut out = vec![0f32; c.cout * h * w];
+    let (oh, ow) = if pool { (h / 2, w / 2) } else { (h, w) };
+    let mut out = vec![0f32; c.cout * oh * ow];
     // Time columns per tile: im2col of at most about 4 MB.
     let wt = ((1usize << 20) / (kk * h).max(1)).clamp(1, w.max(1));
     let mut cols = vec![0f32; kk * h * wt];
     let mut res = vec![0f32; c.cout * h * wt];
+    // An odd tile width can split a 2x2 pool. Keep the first column of
+    // each split pair so GEMM sees precisely the original tile dimensions.
+    let mut edge = if pool && wt % 2 == 1 && wt < w {
+        vec![[0f32; 2]; c.cout * oh]
+    } else {
+        Vec::new()
+    };
     let mut w0 = 0;
     while w0 < w {
         let n = wt.min(w - w0);
         let ncol = h * n;
+        // For a fixed horizontal offset the vertical kernel rows are only
+        // shifted copies of the same tile. Pack the centre row once, then
+        // use contiguous copies for its neighbours, padding the edges.
         for ci in 0..c.cin {
-            for ky in 0..k {
-                for kx in 0..k {
-                    let row = (ci * k + ky) * k + kx;
-                    let dst = &mut cols[row * ncol..(row + 1) * ncol];
-                    // Every row in a tile has the same horizontal padding.
-                    // The interior is a contiguous copy, including in the
-                    // common case where both margins are empty.
-                    let pad = p.saturating_sub(w0 + kx).min(n);
-                    let start = (w0 + kx).saturating_sub(p).min(w);
-                    let copied = (n - pad).min(w - start);
-                    for y in 0..h {
-                        let sy = y as isize + ky as isize - p as isize;
-                        let d = &mut dst[y * n..(y + 1) * n];
-                        if sy < 0 || sy >= h as isize {
-                            d.fill(0.0);
-                            continue;
-                        }
-                        let src = &x[(ci * h + sy as usize) * w..(ci * h + sy as usize + 1) * w];
-                        d[..pad].fill(0.);
-                        d[pad..pad+copied].copy_from_slice(&src[start..start+copied]);
-                        d[pad+copied..].fill(0.);
+            let plane = &x[ci * h * w..(ci + 1) * h * w];
+            for kx in 0..k {
+                let pad = p.saturating_sub(w0 + kx).min(n);
+                let start = (w0 + kx).saturating_sub(p).min(w);
+                let copied = (n - pad).min(w - start);
+                let center = ((ci * k + p) * k + kx) * ncol;
+                let dst = &mut cols[center..center + ncol];
+                let rows = dst.chunks_exact_mut(n).zip(plane.chunks_exact(w));
+                if copied == n {
+                    for (d, src) in rows {
+                        d.copy_from_slice(&src[start..start + n]);
                     }
+                } else {
+                    for (d, src) in rows {
+                        d[..pad].fill(0.);
+                        d[pad..pad + copied].copy_from_slice(&src[start..start + copied]);
+                        d[pad + copied..].fill(0.);
+                    }
+                }
+                for dy in 1..=p {
+                    let skip = dy.min(h) * n;
+                    let top = center - dy * k * ncol;
+                    let bot = center + dy * k * ncol;
+                    cols[top..top + skip].fill(0.);
+                    cols.copy_within(center..center + ncol - skip, top + skip);
+                    cols.copy_within(center + skip..center + ncol, bot);
+                    cols[bot + ncol - skip..bot + ncol].fill(0.);
                 }
             }
         }
-        crate::vocal_rb_net::sgemm(c.cout, ncol, kk, &c.w, &cols[..kk * ncol], &mut res[..c.cout * ncol], 0.0);
-        for o in 0..c.cout {
-            let b = c.b[o];
-            for y in 0..h {
-                let src = &res[(o * h + y) * n..(o * h + y) * n + n];
-                let dst = &mut out[(o * h + y) * w + w0..(o * h + y) * w + w0 + n];
-                if pool {
-                    dst.copy_from_slice(src);
-                } else {
+        crate::vocal_rb_net::sgemm(
+            c.cout,
+            ncol,
+            kk,
+            &c.w,
+            &cols[..kk * ncol],
+            &mut res[..c.cout * ncol],
+            0.0,
+        );
+        if pool {
+            // Bias and ELU are monotone. Keep only each raw maximum,
+            // then apply both once, in the same order as before.
+            let skip = w0 % 2;
+            let end = (w0 + n) / 2;
+            let carry = (w0 + n) % 2 != 0 && w0 + n < w;
+            for o in 0..c.cout {
+                let b = c.b[o];
+                for y in 0..oh {
+                    let row = o * oh + y;
+                    let i = (o * h + 2 * y) * n;
+                    let (top, bottom) = res[i..i + 2 * n].split_at(n);
+                    let dest = &mut out[row * ow..(row + 1) * ow];
+                    if skip != 0 {
+                        let [upper, lower] = edge[row];
+                        dest[w0 / 2] = elu(upper.max(top[0]).max(lower).max(bottom[0]) + b);
+                    }
+                    let dest = &mut dest[w0 / 2 + skip..end];
+                    for ((v, upper), lower) in dest
+                        .iter_mut()
+                        .zip(top[skip..].chunks_exact(2))
+                        .zip(bottom[skip..].chunks_exact(2))
+                    {
+                        let m = upper[0].max(upper[1]).max(lower[0]).max(lower[1]);
+                        *v = elu(m + b);
+                    }
+                    if carry {
+                        edge[row] = [top[n - 1], bottom[n - 1]];
+                    }
+                }
+            }
+        } else {
+            for o in 0..c.cout {
+                let b = c.b[o];
+                for y in 0..h {
+                    let src = &res[(o * h + y) * n..(o * h + y) * n + n];
+                    let dst = &mut out[(o * h + y) * w + w0..(o * h + y) * w + w0 + n];
                     for (d, s) in dst.iter_mut().zip(src) {
                         *d = elu(*s + b);
                     }
@@ -338,30 +391,7 @@ fn conv_elu(c: &Conv, x: &[f32], h: usize, w: usize, pool: bool) -> Vec<f32> {
         }
         w0 += n;
     }
-    if pool {
-        pool_and_activate(&mut out, &c.b, h, w);
-    }
     out
-}
-
-/// Bias addition and ELU are monotone, so only the maximum in each 2x2
-/// window needs the activation. Write behind the input cursor to avoid
-/// allocating a second map. Truncate odd dimensions as in the original.
-fn pool_and_activate(x: &mut Vec<f32>, bias: &[f32], h: usize, w: usize) {
-    let (ph, pw) = (h / 2, w / 2);
-    let mut next = 0;
-    for (c, &b) in bias.iter().enumerate() {
-        for y in 0..ph {
-            let row = (c * h + 2 * y) * w;
-            for t in 0..pw {
-                let i = row + 2 * t;
-                let v = x[i].max(x[i+1]).max(x[i+w]).max(x[i+w+1]);
-                x[next] = elu(v + b);
-                next += 1;
-            }
-        }
-    }
-    x.truncate(next);
 }
 
 /// Several networks whose probabilities are averaged (an ensemble; one member for the released
@@ -671,8 +701,7 @@ pub fn detect_with_pitch(path: &str, dec: &crate::audio::Decoded, check: bool) -
     if check {
         return pitch::detect(n, mono);
     }
-    let (spec, frames) = front::spectrogram(&mono)?;
-    drop(mono);
+    let (spec, frames) = front::spectrogram(mono)?;
     n.probabilities(&spec, frames).map(|p| pick(&p))
 }
 

@@ -318,6 +318,65 @@ pub fn columns_for(nodes: &[PlaylistNode], shown: Option<i64>) -> Vec<(i64, Opti
 
 // ------------------------------------------------------------------------------ CUE analysis
 
+mod cue_plan;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ManualCues {
+    pub enabled: bool,
+    pub memory: bool,
+    pub max_hot: u8,
+    pub max_memory: u8,
+    pub first: bool,
+    pub repeat: bool,
+    pub bars: u8,
+    pub comments: bool,
+}
+
+impl Default for ManualCues {
+    fn default() -> Self {
+        Self { enabled: false, memory: false, max_hot: 4, max_memory: 4, first: true, repeat: false, bars: 8, comments: true }
+    }
+}
+
+impl ManualCues {
+    fn manual(&self, track: i64, grid: &BeatGrid, duration: f64) -> Vec<Cue> {
+        let beats = grid.beats(duration);
+        let Some(opening) = beats.first() else { return vec![] };
+        let origin = cue_plan::origin(opening.beat, grid.bar_origin);
+        let times: Vec<_> = beats.iter().map(|b| crate::export::anlz::ms(b.time)).collect();
+        let rules = cue_plan::Rules {
+            memory: self.memory,
+            limit: if self.memory { self.max_memory.clamp(4, 10) } else { self.max_hot.clamp(4, 16) },
+            first: self.first,
+            comments: self.comments,
+        };
+        let interval = match self.bars { 4 | 8 | 16 => self.bars, _ => 8 };
+        let selection = cue_plan::Selection::Manual(if self.repeat { interval } else { 0 });
+        let kind = if self.memory { CueKind::Memory } else { CueKind::Hot };
+        rules.place(&times, origin, selection, 0, &[]).into_iter().map(|p| Cue {
+            id: 0, track_id: track, kind, slot: p.slot, start: f64::from(p.ms) / 1000.0,
+            end: None, color: 0, comment: p.comment, active_loop: false,
+        }).collect()
+    }
+}
+
+/// Save the set together. A cue added by the DJ during analysis always wins.
+fn store_fresh_cues(db: &crate::db::Db, track: i64, cues: &[Cue]) -> anyhow::Result<bool> {
+    if cues.is_empty() {
+        return Ok(false);
+    }
+    let tx = db.conn.unchecked_transaction()?;
+    if !db.cues(track)?.is_empty() {
+        return Ok(false);
+    }
+    for cue in cues {
+        db.save_cue(cue)?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
 /// Personal CUE tendency: where the user's cues sit, in whole bars from the first downbeat.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -336,29 +395,21 @@ impl CueTendency {
     }
 }
 
-/// First downbeat and bar length (seconds) of a grid.
-fn bar_frame(grid: &BeatGrid, duration: f64) -> Option<(f64, f64)> {
-    let beats = grid.beats(duration.max(1.0));
-    let first = beats.iter().find(|b| b.beat == 1)?;
-    if first.bpm <= 0.0 {
-        return None;
-    }
-    Some((first.time, 240.0 / first.bpm))
+/// Follow the actual downbeats, including tempo changes and an edited 1.1.
+fn bar_lines(grid: &BeatGrid, duration: f64) -> Vec<crate::model::Beat> {
+    let beats = grid.beats(duration);
+    let Some(opening) = beats.first() else { return vec![] };
+    let first = cue_plan::origin(opening.beat, grid.bar_origin);
+    beats.into_iter().skip(first).step_by(4).collect()
 }
 
-/// A cue's bar counted from the first downbeat, if it sits on a bar line (within an eighth
-/// of a bar).
-pub fn cue_bar(time: f64, first_downbeat: f64, bar_len: f64) -> Option<i32> {
-    if bar_len <= 0.0 {
+/// Keep the playlist's existing one-eighth-bar tolerance, using the local tempo.
+fn cue_bar(time: f64, lines: &[crate::model::Beat]) -> Option<i32> {
+    let b = crate::model::nearest_beat(lines, time)?;
+    if b.bpm <= 0.0 || (time - b.time).abs() > 30.0 / b.bpm {
         return None;
     }
-    let bars = (time - first_downbeat) / bar_len;
-    let r = bars.round();
-    if (bars - r).abs() <= 0.125 && r >= 0.0 {
-        Some(r as i32)
-    } else {
-        None
-    }
+    i32::try_from((b.index - lines[0].index) / 4).ok()
 }
 
 /// Learns the tendency from tracks given as (grid, duration, cues): a hot cue slot's usual bar
@@ -369,11 +420,11 @@ pub fn learn_tendency(tracks: &[(BeatGrid, f64, Vec<Cue>)]) -> CueTendency {
     let mut mem: HashMap<i32, usize> = HashMap::new();
     let mut used = 0;
     for (grid, dur, cues) in tracks {
-        let Some((first, bar)) = bar_frame(grid, *dur) else { continue };
+        let lines = bar_lines(grid, *dur);
         let mut any = false;
         let mut seen_mem = HashSet::new();
         for c in cues {
-            let Some(b) = cue_bar(c.start, first, bar) else { continue };
+            let Some(b) = cue_bar(c.start, &lines) else { continue };
             any = true;
             match c.kind {
                 CueKind::Hot => hot.entry(c.slot).or_default().push(b),
@@ -410,17 +461,17 @@ pub fn learn_tendency(tracks: &[(BeatGrid, f64, Vec<Cue>)]) -> CueTendency {
 
 /// Cues the tendency gives a track: each on its bar line, as long as it lies inside the track.
 pub fn tendency_cues(t: &CueTendency, track: i64, grid: &BeatGrid, duration: f64) -> Vec<Cue> {
-    let Some((first, bar)) = bar_frame(grid, duration) else { return vec![] };
+    let lines = bar_lines(grid, duration);
     let mut out = vec![];
     for (slot, b) in &t.hot {
-        let time = first + *b as f64 * bar;
-        if time < duration - 1.0 && (0..8).contains(slot) {
+        if let Some(line) = lines.get(*b as usize).filter(|_| (0..crate::cue_tools::SLOTS).contains(slot)) {
+            let time = line.time;
             out.push(Cue { id: 0, track_id: track, kind: CueKind::Hot, slot: *slot, start: time, end: None, color: 0, comment: format!("{}.1Bars", b + 1), active_loop: false });
         }
     }
     for b in &t.memory {
-        let time = first + *b as f64 * bar;
-        if time < duration - 1.0 {
+        if let Some(line) = lines.get(*b as usize) {
+            let time = line.time;
             out.push(Cue { id: 0, track_id: track, kind: CueKind::Memory, slot: -1, start: time, end: None, color: 0, comment: String::new(), active_loop: false });
         }
     }
@@ -491,32 +542,26 @@ impl App {
         self.cue_analysis_finish(&ids);
     }
 
-    /// A freshly analysed track without cues gets the cues of the personal tendency.
-    pub fn apply_cue_tendency(&mut self, id: i64, grid: &BeatGrid) {
-        if self.prefs.bx.cue_tendency.is_empty() || self.db.cues(id).map(|c| !c.is_empty()).unwrap_or(true) {
-            return;
+    /// Manual placement is opt-in. Otherwise retain the user's playlist
+    /// pattern and first-downbeat preference as independent legacy options.
+    pub fn apply_analysis_cues(&mut self, id: i64, grid: &BeatGrid) {
+        let Some(duration) = self.track(id).map(|t| t.duration) else { return };
+        let rules = &self.prefs.manual_cues;
+        let tendency = &self.prefs.bx.cue_tendency;
+        let mut cues = if rules.enabled {
+            rules.manual(id, grid, duration)
+        } else if !tendency.is_empty() {
+            tendency_cues(tendency, id, grid, duration)
+        } else {
+            vec![]
+        };
+        if cues.is_empty() && !rules.enabled && self.prefs.auto_first_downbeat_cue {
+            cues = ManualCues::default().manual(id, grid, duration);
         }
-        let dur = self.track(id).map(|t| t.duration).unwrap_or(0.0);
-        let cues = tendency_cues(&self.prefs.bx.cue_tendency, id, grid, dur);
-        if cues.is_empty() {
-            return;
-        }
-        let (mut h, mut m) = (0, 0);
-        for c in &cues {
-            if self.db.save_cue(c).is_ok() {
-                if c.kind == CueKind::Hot {
-                    h += 1;
-                    self.hot_positions.entry(id).or_default().push((c.start, c.slot, 0));
-                } else {
-                    m += 1;
-                }
-            }
-        }
-        let e = self.cue_counts.entry(id).or_insert((0, 0));
-        e.0 += h;
-        e.1 += m;
-        if self.deck.track == Some(id) {
-            self.deck.cues = self.db.cues(id).unwrap_or_default();
+        match store_fresh_cues(&self.db, id, &cues) {
+            Ok(true) => self.refresh_stored_cues(id),
+            Ok(false) => {}
+            Err(_) => self.toast("Couldn't save the new cues."),
         }
     }
 }
@@ -621,6 +666,45 @@ mod tests {
     }
 
     #[test]
+    fn manual_and_playlist_cues_follow_an_edited_variable_grid() {
+        let mut grid = BeatGrid::from_timed_beats((0..132).map(|i: usize| {
+            let time = 0.131875 + 0.5 * i as f64 + 0.1 * i.saturating_sub(35) as f64;
+            (time, if i < 35 { 120.0 } else { 100.0 }, (i % 4 + 1) as u8)
+        }).collect());
+        grid.bar_origin = Some(3);
+        let rules = ManualCues { repeat: true, ..Default::default() };
+        let mut cues = rules.manual(1, &grid, 80.0);
+        assert_eq!(cues.iter().map(|c| c.start).collect::<Vec<_>>(), [1.631, 17.631, 36.831, 56.031]);
+        cues[2].slot = 15;
+        let t = learn_tendency(&[(grid.clone(), 80.0, cues)]);
+        assert_eq!(t.hot, [(0, 0), (1, 8), (3, 24), (15, 16)]);
+        let p = tendency_cues(&t, 2, &grid, 36.9);
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[2].slot, 15);
+        assert!((p[2].start - 36.831875).abs() < 1e-8);
+    }
+
+    #[test]
+    fn fresh_cue_set_is_atomic_and_protects_existing_cues() {
+        let db = crate::db::Db::open(std::path::Path::new(":memory:")).unwrap();
+        let id = db.insert_track(&Track { path: "generated.wav".into(), ..Default::default() }).unwrap();
+        let grid = BeatGrid::constant(0.0, 120.0, 1);
+        let rules = ManualCues { repeat: true, ..Default::default() };
+        let cues = rules.manual(id, &grid, 80.0);
+        db.conn.execute_batch("CREATE TEMP TRIGGER reject_b BEFORE INSERT ON cues WHEN NEW.slot=1 BEGIN SELECT RAISE(ABORT,'forced'); END;").unwrap();
+        assert!(store_fresh_cues(&db, id, &cues).is_err());
+        assert!(db.cues(id).unwrap().is_empty());
+        db.conn.execute_batch("DROP TRIGGER reject_b;").unwrap();
+        let mut manual = cues[0].clone();
+        manual.comment = "My edit".into();
+        db.save_cue(&manual).unwrap();
+        assert!(!store_fresh_cues(&db, id, &cues).unwrap());
+        let saved = db.cues(id).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].comment, "My edit");
+    }
+
+    #[test]
     fn cue_tendency() {
         let grid = |first: f64, bpm: f64| BeatGrid { anchors: vec![GridAnchor { time: first, bpm, beat: 1 }], ..Default::default() };
         let cue = |kind: CueKind, slot: i32, start: f64| Cue { id: 0, track_id: 0, kind, slot, start, end: None, color: 0, comment: String::new(), active_loop: false };
@@ -629,8 +713,8 @@ mod tests {
         let t2 = (grid(1.0, 120.0), 300.0, vec![cue(CueKind::Hot, 0, 1.0), cue(CueKind::Hot, 1, 33.0), cue(CueKind::Memory, -1, 65.0), cue(CueKind::Memory, -1, 9.0)]);
         // Off the bar line: ignored. A different bar for B: outvoted.
         let t3 = (grid(0.0, 120.0), 300.0, vec![cue(CueKind::Hot, 0, 0.0), cue(CueKind::Hot, 1, 16.0), cue(CueKind::Hot, 2, 7.1)]);
-        assert_eq!(cue_bar(32.5, 0.5, 2.0), Some(16));
-        assert_eq!(cue_bar(7.1, 0.0, 2.0), None);
+        assert_eq!(cue_bar(32.5, &bar_lines(&t1.0, t1.1)), Some(16));
+        assert_eq!(cue_bar(7.1, &bar_lines(&t3.0, t3.1)), None);
         let t = learn_tendency(&[t1, t2, t3]);
         assert_eq!(t.tracks, 3);
         assert_eq!(t.hot, vec![(0, 0), (1, 16)]);

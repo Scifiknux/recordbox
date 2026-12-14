@@ -493,16 +493,13 @@ pub fn sync_mytag_comments(app: &mut App, ids: &[i64]) {
 pub fn memory_cue_at_first_beat(app: &mut App, id: i64, grid: &BeatGrid) {
     let dur = app.track(id).map(|t| t.duration).unwrap_or(0.0).max(1.0);
     let Some(first) = grid.beats(dur).first().map(|b| b.time) else { return };
-    let cues = app.db.cues(id).unwrap_or_default();
+    let Ok(cues) = app.db.cues(id) else { return };
     if cues.iter().any(|c| c.kind == CueKind::Memory) {
         return;
     }
     let c = Cue { id: 0, track_id: id, kind: CueKind::Memory, slot: -1, start: first.max(0.0), end: None, color: 0, comment: String::new(), active_loop: false };
     if app.db.save_cue(&c).is_ok() {
-        app.cue_counts.entry(id).or_insert((0, 0)).1 += 1;
-        if app.deck.track == Some(id) {
-            app.deck.cues = app.db.cues(id).unwrap_or_default();
-        }
+        app.refresh_stored_cues(id);
     }
 }
 

@@ -16,8 +16,7 @@ fn accumulate(total: &mut [f64; N_KEYS], observed: &[f64; N_KEYS], shift: i32) {
 }
 
 pub(super) fn detect(net: &Ensemble, mono: Vec<f32>) -> Option<NnKey> {
-    let (spectrum, frames) = front::pitch_spectrogram(&mono)?;
-    drop(mono);
+    let (spectrum, frames) = front::pitch_spectrogram(mono)?;
     if frames < 8 {
         return None;
     }
@@ -78,15 +77,20 @@ mod tests {
     fn pooling_before_activation_preserves_the_output() {
         use super::super::{conv_elu, Conv};
         let signal = |n: usize| (0..n).map(|i| (i as f32 * 0.177).sin()).collect::<Vec<_>>();
-        for (h, w, k) in [(5, 11, 1), (7, 4, 3), (6, 3, 5), (105, 651, 3), (52, 1, 5)] {
+        // The first real pooling layer has 55 columns per tile. Exercise a
+        // split pair and its adjacent lengths, including single-column tails.
+        for (h, w, k, cin) in [
+            (5, 11, 1, 2), (7, 4, 3, 2), (6, 3, 5, 2), (105, 651, 3, 2), (52, 1, 5, 2),
+            (105, 55, 3, 20), (105, 56, 3, 20), (105, 111, 3, 20), (105, 166, 3, 20),
+        ] {
             let conv = Conv {
-                cin: 2,
+                cin,
                 cout: 3,
                 k,
-                w: signal(6 * k * k),
+                w: signal(3 * cin * k * k),
                 b: vec![0.1, -0.2, -0.03],
             };
-            let x = signal(2 * h * w);
+            let x = signal(cin * h * w);
             let full = conv_elu(&conv, &x, h, w, false);
             let pooled = conv_elu(&conv, &x, h, w, true);
             let mut want = Vec::new();

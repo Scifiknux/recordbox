@@ -191,6 +191,10 @@ const SETTINGS: &[(u8, &str, &str)] = &[
     (5, "Input/Output", "Headphones Output"),
     (5, "Input/Output", "Booth Output"),
     (1, "CUE Analysis", "Intelligent Cue Creation"),
+    (1, "CUE Analysis", "Enable Cue Detect"),
+    (1, "CUE Analysis", "Set to 1.1Bars"),
+    (1, "CUE Analysis", "Measure Setting"),
+    (1, "CUE Analysis", "Add comments to CUE"),
     (2, "General", "Image On-Jog Display"),
     (2, "General", "Key display format"),
     (2, "Others", "LINK MONITOR"),
@@ -968,15 +972,83 @@ fn preview_volume_old(app: &mut App, ui: &mut Ui) {
 
 // ------------------------------------------------------------------ Analysis
 
+fn manual_cue_page(opt: &mut crate::browser_ext::ManualCues, ui: &mut Ui) {
+    crate::ui_prefs_item::item(ui, "AnalysisAutoCue", 484.0, |it| {
+        it.title("Intelligent Cue Creation");
+        it.hint("Place cues on a track's first analysis if it has no saved cues.");
+        it.pill(52.0, 56.0, &mut opt.enabled, "Enable Cue Detect");
+        let on = opt.enabled;
+        it.en = false;
+        it.hint("Auto prediction is not available yet. Use Manual for cues aligned to the beat grid.");
+        it.radio(80.0, 82.0, false, "Auto");
+        it.en = on;
+        it.hint("Use the first bar and a fixed number of bars between cues. Tempo changes follow the beat grid.");
+        it.radio(80.0, 108.0, true, "Manual");
+        it.no_hint();
+
+        it.sep(140.0);
+        it.sub(52.0, 156.0, "CUE Type");
+        for (memory, name, y, max, limit) in [
+            (false, "HOT CUE", 190.0, &mut opt.max_hot, 16),
+            (true, "MEMORY CUE", 222.0, &mut opt.max_memory, 10),
+        ] {
+            it.en = on;
+            if it.radio(84.0, y + 3.0, opt.memory == memory, name) {
+                opt.memory = memory;
+            }
+            it.en = on && opt.memory == memory;
+            it.text(292.0, y, 100.0, 22.0, "upper limit", 16.0, kit::Just::Right);
+            if !memory {
+                it.hint("USB exports include Hot Cues A to H. Cues I to P stay in recordbox.");
+            }
+            it.combo(408.0, y, 200.0, &max.to_string(), |ui| {
+                for n in 4..=limit {
+                    ui.selectable_value(max, n, n.to_string());
+                }
+            });
+            it.no_hint();
+        }
+
+        it.sep(260.0);
+        it.sub(52.0, 276.0, "CUE Setting");
+        it.en = on;
+        it.hint("Use the 1.1 marker, or the first downbeat if there is no marker.");
+        it.check(112.0, 310.0, &mut opt.first, "Set to 1.1Bars");
+        it.hint("If Set to 1.1Bars is off, the first cue starts one interval later.");
+        it.check(112.0, 336.0, &mut opt.repeat, "Repeat every set number of bars from 1.1Bars");
+        it.no_hint();
+        it.en = on && opt.repeat;
+        it.text(152.0, 384.0, 240.0, 22.0, "Measure Setting", 16.0, kit::Just::Right);
+        it.combo(408.0, 384.0, 200.0, &opt.bars.to_string(), |ui| {
+            for n in [4, 8, 16] {
+                ui.selectable_value(&mut opt.bars, n, n.to_string());
+            }
+        });
+        it.en = false;
+        it.hint("Tracks with existing cues always keep them.");
+        let mut protected = true;
+        it.pill(112.0, 422.0, &mut protected, "Disallow overwriting of CUE");
+        it.en = on;
+        it.hint("Label cues by bar position, for example 1.1Bars+8.");
+        it.pill(112.0, 448.0, &mut opt.comments, "Add comments to CUE");
+    });
+}
+
 fn page_analysis(app: &mut App, ui: &mut Ui, tab: usize) {
     if tab == 1 {
-        card(ui, "Intelligent Cue Creation", |ui| {
-            toggle(ui, &mut app.prefs.memory_cue_first_beat, "Set Memory Cue at the first beat of track when analyzing");
-            note(ui, "For tracks that have no memory cue yet.");
-            separator(ui);
-            toggle(ui, &mut app.prefs.auto_first_downbeat_cue, "Set Hot Cue A on the first downbeat (\"1.1Bars\") when analyzing");
-            note(ui, "As rekordbox does on first analysis. Only for tracks that have no cues yet; tracks from your rekordbox library keep their own cues.");
-        });
+        manual_cue_page(&mut app.prefs.manual_cues, ui);
+        if !app.prefs.manual_cues.enabled {
+            card(ui, "Other cue settings", |ui| {
+                if !app.prefs.bx.cue_tendency.is_empty() {
+                    note(ui, "Your saved CUE Analysis Playlist pattern applies while Manual is off.");
+                }
+                toggle(ui, &mut app.prefs.auto_first_downbeat_cue, "Set Hot Cue A on the first downbeat");
+                note(ui, "Only when a track has no cues after playlist analysis.");
+                separator(ui);
+                toggle(ui, &mut app.prefs.memory_cue_first_beat, "Set a Memory Cue at the first beat of the track");
+                note(ui, "Only for tracks without a memory cue. The first beat may come before 1.1.");
+            });
+        }
         return;
     }
     let no_cloud = "recordbox has no cloud service: nothing is collected or uploaded.";
@@ -1597,6 +1669,48 @@ mod tests {
         for &(page, tab, name) in SETTINGS {
             assert!([Mode::Export, Mode::Performance].iter().any(|m| rb::categories(*m).contains(&page) && tabs_of(page, *m).contains(&tab)), "{name}: {page} > {tab}");
         }
+    }
+
+    #[test]
+    fn manual_cue_controls_require_opt_in_and_follow_pointer_clicks() {
+        use egui::{Event, PointerButton};
+        let old: Prefs = serde_json::from_str(r#"{"auto_first_downbeat_cue":true}"#).unwrap();
+        assert!(old.auto_first_downbeat_cue && !old.manual_cues.enabled);
+        let mut p = Prefs::default();
+        assert!(!p.auto_first_downbeat_cue && !p.manual_cues.enabled);
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let frame = |p: &mut Prefs, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(628.0, 484.0))),
+                events, ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    manual_cue_page(&mut p.manual_cues, ui);
+                });
+            });
+        };
+        let click = |p: &mut Prefs, x, y| {
+            let pos = pos2(x, y);
+            frame(p, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(p, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+        };
+        frame(&mut p, vec![]);
+        click(&mut p, 92.0, 234.0);
+        assert!(!p.manual_cues.memory);
+        click(&mut p, 60.0, 65.0);
+        assert!(p.manual_cues.enabled);
+        click(&mut p, 92.0, 234.0);
+        click(&mut p, 120.0, 345.0);
+        click(&mut p, 120.0, 319.0);
+        click(&mut p, 120.0, 457.0);
+        assert!(p.manual_cues.memory && p.manual_cues.repeat);
+        assert!(!p.manual_cues.first && !p.manual_cues.comments);
+        let saved = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Prefs>(&saved).unwrap().manual_cues, p.manual_cues);
     }
 
     #[test]
