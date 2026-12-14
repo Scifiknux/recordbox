@@ -118,11 +118,14 @@ pub struct Engine {
     /// still move the record under `Jog::Speed`; it stops there whatever the speed says, so
     /// the record travels exactly the distance turned. NaN: no limit (the on-screen platter).
     pub jog_left: f64,
+    /// Signed source frames left in a waveform drag. Kept separate so
+    /// jog_left stays NaN while the pointer owns the platter.
+    pub wave_left: f64,
 }
 
 impl Default for Engine {
     fn default() -> Self {
-        Engine { reverse: false, slip_reverse: false, slip_return: false, jog: Jog::None, start_ms: 1.0, stop_ms: 1.0, bend_slope: 0.0, bend_acc: 0.0, warp: None, scan_grain: 0.0, sync_rate: 1.0, route: 255, xf: [1.0; 2], vel: 0.0, arm_loop: None, eqsw: EqSwitch::default(), nxs: NxsSteps::default(), jog_left: f64::NAN }
+        Engine { reverse: false, slip_reverse: false, slip_return: false, jog: Jog::None, start_ms: 1.0, stop_ms: 1.0, bend_slope: 0.0, bend_acc: 0.0, warp: None, scan_grain: 0.0, sync_rate: 1.0, route: 255, xf: [1.0; 2], vel: 0.0, arm_loop: None, eqsw: EqSwitch::default(), nxs: NxsSteps::default(), jog_left: f64::NAN, wave_left: f64::NAN }
     }
 }
 
@@ -852,6 +855,7 @@ impl App {
         {
             let mut s = self.player.state.lock();
             s.dk.jog = self.deck.x.dk.jog;
+            s.dk.wave_left = f64::NAN;
             // (A hold with the pointer has no counted distance: a controller's is cleared.)
             if on {
                 s.dk.jog_left = f64::NAN;
@@ -883,8 +887,17 @@ impl App {
         }
         self.sync_lost();
         self.deck.x.dk.jog = Jog::Speed(speed);
-        self.player.state.lock().dk.jog = Jog::Speed(speed);
+        let mut s = self.player.state.lock();
+        s.dk.wave_left = f64::NAN;
+        s.dk.jog = Jog::Speed(speed);
         true
+    }
+
+    pub(crate) fn jog_wave(&mut self, before: f64, t: f64, dt: f64) {
+        self.sync_lost();
+        let mut s = self.player.state.lock();
+        crate::wave_drag::move_record(&mut s, before, t, dt);
+        self.deck.x.dk.jog = s.dk.jog;
     }
 
     /// The jog ring (or the platter with vinyl mode off): a bend of `ratio` on top of the
@@ -1921,6 +1934,37 @@ mod tests {
         s.playing = false;
         let out = run(&mut s, 100);
         assert!(out[20] > 0.0 && out[43] == 0.0 && max_step(&out) < 0.02);
+    }
+
+    #[test]
+    fn waveform_scratch_cannot_run_away_during_a_late_frame() {
+        // The hand moves for one 120 Hz update. The next redraw is
+        // delayed for ten audio buffers while the device keeps playing.
+        for rate in [44100, 48000, 96000] {
+            for direction in [-1., 1.] {
+                let mut s = dc_deck(SR as usize * 3);
+                s.pos = SR as f64;
+                let target = 1.0 + direction * 0.0159;
+                crate::wave_drag::move_record(&mut s, 1.0, target, 1.0 / 120.0);
+                let mut block = vec![0.; 2 * 512];
+                for _ in 0..10 {
+                    render_deck(&mut s, &mut block, 2, rate);
+                }
+                let delta = (s.pos / SR as f64 - target) * direction;
+                assert!((0.0..=0.0121).contains(&delta), "extrapolated by {delta:.4} seconds");
+                assert!(s.dk.jog_left.is_nan(), "wave motion yielded ownership to MIDI");
+                // A stationary pointer settles, and a reversal can move immediately.
+                for _ in 0..12 {
+                    crate::wave_drag::move_record(&mut s, target, target, 1.0 / 120.0);
+                    render_deck(&mut s, &mut block, 2, rate);
+                }
+                assert!((s.pos / SR as f64 - target).abs() < 0.0031);
+                let position = s.pos;
+                crate::wave_drag::move_record(&mut s, target, 1.0, 1.0 / 120.0);
+                render_deck(&mut s, &mut block, 2, rate);
+                assert!((s.pos - position) * direction < 0.0);
+            }
+        }
     }
 
     #[test]

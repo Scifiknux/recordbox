@@ -167,10 +167,20 @@ struct Gui {
     app: App,
 }
 
+fn scripted_pointer() -> bool {
+    std::env::var_os("PREPDECK_SHOT_CLICK").is_some() || std::env::var_os("PREPDECK_SHOT_WAVEDRAG").is_some()
+}
+
 impl eframe::App for Gui {
     /// PREPDECK_SHOT_DRAG (with --screenshot): drag hot cue A 100 px to the right with real
     /// pointer events, to check marker dragging end to end; the result goes to stderr.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // A background screenshot window can receive a real mouse move
+        // between the script's press and release. Only replay the script
+        // in this window. Input to the normal app is unaffected.
+        if self.app.screenshot.is_some() && scripted_pointer() {
+            raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::PointerGone | egui::Event::MouseWheel { .. }));
+        }
         // Edit menu commands (and their shortcuts, which the menu bar takes before the view sees
         // the keys) become the input events egui's text fields and the track list act on.
         for c in std::mem::take(&mut self.app.edit_cmds) {
@@ -444,6 +454,11 @@ impl eframe::App for Gui {
         step!(ui_midi::window(app, ctx));
         step!(ui_rec::windows(app, ctx));
         ui_feel::end_frame(app, ctx);
+        // raw_input_hook runs once for all layout passes in a frame.
+        // Advancing on an extra pass can skip a scripted press or release.
+        if app.screenshot.is_some() && ctx.will_discard() && scripted_pointer() {
+            return;
+        }
 
         if app.analysis_total > 0 || app.importing.is_some() || app.export_job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));

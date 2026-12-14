@@ -737,6 +737,22 @@ mod tests {
     }
 
     #[test]
+    fn browser_type_matches_the_first_linked_sample() {
+        let c = conn();
+        sample_for(&c, "unlinked", "Kit", MODE_LOOP, 0, 1.0, 0).unwrap();
+        sample_for(&c, "first", "One", MODE_LOOP, 0, 1.0, 41).unwrap();
+        sample_for(&c, "second", "Two", MODE_ONESHOT, 0, 1.0, 41).unwrap();
+        sample_for(&c, "third", "Three", MODE_ONESHOT, 0, 1.0, 42).unwrap();
+        let types = track_types(&c);
+        assert_eq!(types.len(), 2);
+        assert_eq!(types[&41], 2);
+        assert_eq!(types[&42], 1);
+        set_track_mode(&c, &[41], MODE_NORMAL);
+        assert_eq!(track_types(&c)[&41], 0);
+        assert_eq!(track_mode(&c, 41), Some(MODE_NORMAL));
+    }
+
+    #[test]
     fn sampler_lists_round_trip() {
         let c = conn();
         ensure(&c).unwrap();

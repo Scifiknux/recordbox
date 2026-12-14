@@ -3740,8 +3740,7 @@ pub fn apply(app: &mut App, hub: &Arc<Hub>, device: &str, f: &Func, deck: u8, va
         }
         Act::Zoom => {
             if rel != 0 {
-                let z = (app.prefs.zoom as i32 - rel.signum()).clamp(0, ZOOMS.len() as i32 - 1);
-                app.prefs.zoom = z as usize;
+                crate::ui_perf_layouts::zoom_step(app, -(rel.signum() as i32));
             }
         }
         Act::Shift => {

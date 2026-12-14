@@ -48,17 +48,17 @@ Sources used:
 | File | Sections (in order) |
 |---|---|
 | .DAT | PPTH, PVBR (400 zero entries then the decoded sample count, as in the person's own rekordbox files), PQTZ, PWAV (400), PWV2 (100), PCOB hot, PCOB memory |
-| .EXT | PPTH, PWV3 (150/s), PCOB ×2 empty, PCO2 hot, PCO2 memory, PWV5 (150/s), PWV4 (1200×6) |
-| .2EX | PPTH, PWV7 (150/s ×3), PWV6 (1200×3), PWVC |
+| .EXT | PPTH, PWV3 (150/s), PCOB ×2 empty, PCO2 hot, PCO2 memory, PQT2, PWV5 (150/s), PWV4 (1200×6), optional PSSI |
+| .2EX | PPTH, PWV7 (150/s ×3), PWV6 (1200×3), PWVC, optional PVDI |
 
 - PMAI header 28 bytes `…00000001 00010000 00010000 00000000`. (fixtures)
 - PQTZ: header `0, 0x00080000, count`; beat = `u16 beat-in-bar, u16 BPM×100, u32 ms`. (fixtures)
 - PCPT (56 bytes): hot cue number (A=1), status 4 for active loop, `0x00100000`, prev/next order, type 1 point / 2 loop, `0x03e8`, start ms, end ms or `0xffffffff`. (rekordcrate)
 - PCP2 (88 bytes + comment): hot cue no., type, `0x03e8`, times, memory colour id, loop size 0/0, UTF-16BE comment, hot cue colour index + RGB. (public populated record)
 - Waveform value ranges matched to real files: PWAV height ≤31, PWV2 ≤15, PWV3/PWV5 height ≤31, PWV6 bands ≤43, PWV7 ≤127. (fixture statistics)
-- Waveform values come from linear models of peak and RMS per band, fitted against rekordbox's own analysis files for ~100 of the person's tracks (read-only); frame counts match exactly (ceil(samples ÷ (rate/150)) for detail, fixed 400/100/1200 for previews). Shapes correlate well with the original for the full/low bands; PWV7 mid/high correlate only about 0.6. (measured)
-- Not written: PQT2 (extended grid), PSSI (phrases), PVDI, the .3EX file and MYSETTING files. (absent from export)
-- PWVC values `0x005b 0x008a 0x018c` copied from a real file (meaning unknown).
+- New analyses use separate stereo filters for Blue, RGB and 3Band. Detail has ceil(samples × 150 / rate) frames. The 400/100 Blue previews use the beat sensor when that sensor runs. The 1,200-column 3Band overview determines the three PWVC gains in hundredths. The enlarged view works from millisecond peaks while a track is loaded.
+- The v3 cache retains measured waveforms alongside the linear peak and RMS data. Export prefers existing source sections, then the measurements. The fitted approximation is retained for old caches. On 108 matched recordings all eight waveform sections including their headers matched byte for byte after analysis and cache round trip.
+- PQT2 holds timing information below a millisecond and the bar origin. PSSI holds phrases and PVDI holds vocal levels. Device export can carry forward a source .3EX and write player settings files.
 
 ### USB evidence notes, 2026-11-17 device pass (tests: `export::usb_fix_test`, `export::device_feature_test`)
 
@@ -120,4 +120,4 @@ Fixtures: rekordcrate `demo_tracks` (2022) and `num_rows` (2024, 3,886 tracks), 
 - Beat jump sizes 1/4 … 64 beats, default 4. Auto beat loop 1/64 … 512 beats, default 4. (strings)
 - Grid shift step 5 ms (Shift: 1 ms) — estimated. Wide/Narrow ±0.01 BPM — estimated.
 - Tap tempo: average of the last taps (≥4), reset after 2 s pause — estimated.
-- Detail waveform zoom spans 4, 8, 16 (default), 32, 64, 128 s — estimated from the screenshot.
+- Export zoom spans 1 through 20 seconds in one-second steps. Reset is 8 seconds. Performance keeps a separate seven-step setting for each layout family.

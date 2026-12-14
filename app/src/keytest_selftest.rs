@@ -167,7 +167,7 @@ fn state(a: &App) -> String {
     v.push(format!("tree focus={} sel={} open={}", a.dialogs.ext.focus_tree, tv, topen));
     v.push(format!("smp1 loaded={} playing={} | msg text={:?}", a.sampler_loaded(a.prefs.sampler.bank as usize * 16), smp_play, a.toasts.last().map(|t| t.text.replace(' ', "_")).unwrap_or_default()));
     v.push(format!("mix fader2={:.3} xf={:.3} cue1={} | fx fx1assign1={} fx1on1={} fx2slot1={:?} cfx={} | smp bank={} | rec level={:.2} | mpl silent={} | view zoom={} vol={:.2} column={} perf4={} vert={} | edit zoom={} browser={} sel={:?}",
-        m[1].fader, a.px.crossfader, m[0].cue, a.px.fx[0].params.assign[0], a.px.fx[0].params.slots[0].on, a.px.fx[1].params.slots[0].kind, a.px.cfx_kind, a.prefs.sampler.bank, a.prefs.rec.level, a.mixx.mpl.silent_on.iter().map(|x| *x as u8).map(|x| x.to_string()).collect::<String>(), a.prefs.zoom, a.player.state.lock().volume, a.prefs.bx.column_view, a.prefs.perf_four, a.prefs.perf_lay.vertical, a.edit.zoom, a.prefs.edit.show_browser, a.edit.project.as_ref().and_then(|p| p.session.selection.range()).map(|r| format!("{:.1}-{:.1}", r.0, r.1)).unwrap_or_default()));
+        m[1].fader, a.px.crossfader, m[0].cue, a.px.fx[0].params.assign[0], a.px.fx[0].params.slots[0].on, a.px.fx[1].params.slots[0].kind, a.px.cfx_kind, a.prefs.sampler.bank, a.prefs.rec.level, a.mixx.mpl.silent_on.iter().map(|x| *x as u8).map(|x| x.to_string()).collect::<String>(), crate::ui_perf_layouts::span(a).unwrap_or_else(|| f64::from(a.prefs.export_zoom())), a.player.state.lock().volume, a.prefs.bx.column_view, a.prefs.perf_four, a.prefs.perf_lay.vertical, a.edit.zoom, a.prefs.edit.show_browser, a.edit.project.as_ref().and_then(|p| p.session.selection.range()).map(|r| format!("{:.1}-{:.1}", r.0, r.1)).unwrap_or_default()));
     v.join(" | ")
 }
 
@@ -549,7 +549,8 @@ impl App {
         self.prefs.rb.auto_play = false;
         self.prefs.rb.library_protection = false;
         self.prefs.sampler.bank = 0;
-        self.prefs.zoom = 2;
+        self.prefs.export_zoom_step(0);
+        self.prefs.perf_lay.zoom = [crate::ui_perf_layouts::ZOOM_RESET; 3];
         self.prefs.bx.column_view = false;
         self.prefs.rec.level = 0.0;
         self.px.cfx_kind = 0;

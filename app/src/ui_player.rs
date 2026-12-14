@@ -192,14 +192,14 @@ pub fn player_panel(app: &mut App, ui: &mut Ui) {
     // black strip so the waveform never shows through the buttons.
     ui.painter().rect_filled(Rect::from_min_max(pos2(main.min.x, my + 100.0), pos2(main.min.x + 26.0, my + 176.0)), 0.0, ZOOM_BG.c());
     let zc = |y: f32| Rect::from_center_size(pos2(main.min.x + 14.0, my + y), vec2(22.0, 20.0));
-    if tip(icon_button(ui, zc(113.0), "zin", None, |p, r, c| crate::icons_player::zoom(p, r.center(), 7.0 / 6.0, c, true)), app, "Zoom In").clicked() && app.prefs.zoom > 0 {
-        app.prefs.zoom -= 1;
+    if tip(icon_button(ui, zc(113.0), "zin", None, |p, r, c| crate::icons_player::zoom(p, r.center(), 7.0 / 6.0, c, true)), app, "Zoom In").clicked() {
+        crate::ui_perf_layouts::zoom_step(app, -1);
     }
     if tip(button(ui, zc(137.4), "zrst", "RST", Color32::TRANSPARENT, WHITE.c(), 8.2), app, "Reset Zoom").clicked() {
-        app.prefs.zoom = 2;
+        crate::ui_perf_layouts::zoom_step(app, 0);
     }
-    if tip(icon_button(ui, zc(163.0), "zout", None, |p, r, c| crate::icons_player::zoom(p, r.center(), 7.0 / 6.0, c, false)), app, "Zoom Out").clicked() && app.prefs.zoom + 1 < ZOOMS.len() {
-        app.prefs.zoom += 1;
+    if tip(icon_button(ui, zc(163.0), "zout", None, |p, r, c| crate::icons_player::zoom(p, r.center(), 7.0 / 6.0, c, false)), app, "Zoom Out").clicked() {
+        crate::ui_perf_layouts::zoom_step(app, 1);
     }
 
     // ---------------- header row (title, artist, times, key, BPM)
@@ -497,7 +497,7 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
         DetailMode::HalfDown => Rect::from_min_max(r.min - vec2(0.0, 0.5), r.max + vec2(0.0, 27.0)),
         _ => Rect::from_min_max(r.min - vec2(0.0, 20.0), r.max + vec2(0.0, 6.0)),
     });
-    let span = crate::ui_perf_layouts::span(app).unwrap_or(ZOOMS[app.prefs.zoom.min(ZOOMS.len() - 1)]);
+    let span = crate::ui_perf_layouts::span(app).unwrap_or_else(|| f64::from(app.prefs.export_zoom()));
     let span = crate::ui_feel::zoom_span(ui, r, span);
     // (The deck's tempo scales it: `wave_drag::tempo_scale`.)
     let px_per_s = r.width() as f64 / (span * crate::wave_drag::tempo_scale(app));
@@ -829,11 +829,7 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
         if resp.hovered() {
             let (scroll, zoom_mod) = ui.input(|i| (i.raw_scroll_delta, i.modifiers.command || i.modifiers.ctrl));
             if zoom_mod && scroll.y.abs() > 0.5 {
-                if scroll.y > 0.0 && app.prefs.zoom > 0 {
-                    app.prefs.zoom -= 1;
-                } else if scroll.y < 0.0 && app.prefs.zoom + 1 < ZOOMS.len() {
-                    app.prefs.zoom += 1;
-                }
+                crate::ui_perf_layouts::zoom_step(app, if scroll.y > 0.0 { -1 } else { 1 });
             } else if scroll.x.abs() > 0.5 || scroll.y.abs() > 0.5 {
                 let d = if scroll.x.abs() > scroll.y.abs() { scroll.x } else { scroll.y };
                 let t = pos - d as f64 / px_per_s;

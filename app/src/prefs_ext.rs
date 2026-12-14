@@ -353,12 +353,7 @@ pub fn run_action(app: &mut App, act: Act) {
             s.volume = (s.volume + d).clamp(0.0, 1.0);
         }
         Act::Zoom(d) => {
-            app.prefs.zoom = match d {
-                0 => 2,
-                d if d < 0 => app.prefs.zoom.saturating_sub(1),
-                _ => (app.prefs.zoom + 1).min(ZOOMS.len() - 1),
-            };
-            app.save_prefs();
+            crate::ui_perf_layouts::zoom_step(app, d);
         }
         Act::TimeMode => {
             app.prefs.time_remain = !app.prefs.time_remain;

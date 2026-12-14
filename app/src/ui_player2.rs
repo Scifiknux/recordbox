@@ -1112,14 +1112,14 @@ fn shared_controls(app: &mut App, ui: &mut Ui, g: &TwoGeom) {
     let zx = g.mx0 + 11.0;
     p.rect_filled(Rect::from_min_max(pos2(g.mx0, t + 148.0), pos2(g.mx0 + 24.0, t + 224.0)), 0.0, ZOOM_BG.c());
     let zc = |y: f32| Rect::from_center_size(pos2(zx, t + y), vec2(22.0, 20.0));
-    if tip(icon_button(ui, zc(161.0), "zin", None, |p, r, c| crate::icons_player::zoom(p, r.center(), 7.0 / 6.0, c, true)), app, "Zoom In").clicked() && app.prefs.zoom > 0 {
-        app.prefs.zoom -= 1;
+    if tip(icon_button(ui, zc(161.0), "zin", None, |p, r, c| crate::icons_player::zoom(p, r.center(), 7.0 / 6.0, c, true)), app, "Zoom In").clicked() {
+        crate::ui_perf_layouts::zoom_step(app, -1);
     }
     if tip(button(ui, zc(185.4), "zrst", "RST", Color32::TRANSPARENT, WHITE.c(), 8.2), app, "Reset Zoom").clicked() {
-        app.prefs.zoom = 2;
+        crate::ui_perf_layouts::zoom_step(app, 0);
     }
-    if tip(icon_button(ui, zc(211.0), "zout", None, |p, r, c| crate::icons_player::zoom(p, r.center(), 7.0 / 6.0, c, false)), app, "Zoom Out").clicked() && app.prefs.zoom + 1 < ZOOMS.len() {
-        app.prefs.zoom += 1;
+    if tip(icon_button(ui, zc(211.0), "zout", None, |p, r, c| crate::icons_player::zoom(p, r.center(), 7.0 / 6.0, c, false)), app, "Zoom Out").clicked() {
+        crate::ui_perf_layouts::zoom_step(app, 1);
     }
 
     // Waveform link: a 30 pt tile at the right end of the waveform area.

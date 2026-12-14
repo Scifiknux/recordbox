@@ -262,6 +262,11 @@ pub(crate) fn span(app: &App) -> Option<f64> {
 
 /// Zoom in (-1), out (+1) or reset (0) for the layout showing. Returns whether it changed.
 pub(crate) fn zoom_step(app: &mut App, dir: i32) -> bool {
+    if !app.performance() {
+        let changed = app.prefs.export_zoom_step(dir);
+        if changed { app.save_prefs(); }
+        return changed;
+    }
     let f = zoom_family(layout(app));
     let z = &mut app.prefs.perf_lay.zoom[f];
     let new = match dir {
@@ -1595,15 +1600,8 @@ pub(crate) fn h_lane(app: &mut App, ui: &mut Ui, lane: Rect, n: u8) {
     child.set_clip_rect(lane.intersect(ui.clip_rect()));
     app.with_deck(n, |app| {
         let pos = crate::ui_feel::shown_pos(app);
-        // (Cmd / Ctrl + wheel changes `prefs.zoom` in there: taken as a Performance zoom step.)
-        let z = app.prefs.zoom;
         crate::ui_player::draw_detail_at(app, &mut child, r, pos, 0.0, crate::ui_player::DetailMode::Full);
         capture_pick(app, &mut child, r, n, false);
-        if app.prefs.zoom != z {
-            let dir = if app.prefs.zoom < z { -1 } else { 1 };
-            app.prefs.zoom = z;
-            zoom_step(app, dir);
-        }
         // Hot cue letters: the waveform draws them in a row above its beats, which a lane does
         // not have (it is clipped to the lane), so they are drawn again inside the lane's top
         // edge, centred on the cue line.

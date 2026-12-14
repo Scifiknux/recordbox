@@ -236,7 +236,7 @@ fn report_stats(app: &App) {
         };
         let (ms, ss, zs) = stat(&|p| p.0);
         let (mr, sr, zr) = stat(&|p| p.1);
-        eprintln!("bench: play steps per frame (ms of track): drawn mean {ms:.2} sd {ss:.2} frames without a move {zs}; audio position mean {mr:.2} sd {sr:.2} frames without a move {zr} ({} frames, zoom {})", st.steps.len(), app.prefs.zoom);
+        eprintln!("bench: play steps per frame (ms of track): drawn mean {ms:.2} sd {ss:.2} frames without a move {zs}; audio position mean {mr:.2} sd {sr:.2} frames without a move {zr} ({} frames, zoom {})", st.steps.len(), crate::ui_perf_layouts::span(app).unwrap_or_else(|| f64::from(app.prefs.export_zoom())));
     }
 }
 
@@ -359,7 +359,7 @@ fn scenario_state(app: &mut App, s: &str, frame: u32) {
     if frame == T0 - 10 {
         match s {
             "play" => {
-                app.prefs.zoom = 0;
+                app.prefs.export_zoom_seconds = Some(5);
             }
             _ => {}
         }

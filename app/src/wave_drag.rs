@@ -29,18 +29,28 @@ pub fn to(app: &mut App, t: f64, dt: f64) -> f64 {
     let before = crate::ui_feel::held_pos(app).unwrap_or_else(|| app.pos());
     crate::ui_feel::hold_pos(app, t);
     if app.deck.x.dk.wave_held {
-        // The scratch speed: the pointer's own speed over this frame, plus a quarter of what
-        // the audio is still behind by (it applies a speed one buffer late; correcting all of
-        // it at once makes the speed swing back and forth). A pointer at rest with the audio
-        // within 3 ms of it holds the record still.
-        let dt = dt.clamp(1.0 / 500.0, 1.0 / 20.0);
-        let behind = before - app.pos();
-        let v = if t == before && behind.abs() < 0.003 { 0.0 } else { ((t - before) / dt + (0.25 * behind / dt).clamp(-2.0, 2.0)).clamp(-48.0, 48.0) };
-        app.jog_speed(v, true);
+        app.jog_wave(before, t, dt);
     } else {
         app.seek(t);
     }
     t - before
+}
+
+/// Update speed and distance from a single audio position, under the deck lock.
+pub(crate) fn move_record(s: &mut crate::audio::PlayState, before: f64, t: f64, dt: f64) {
+    let Some(audio) = &s.audio else { return };
+    let sr = f64::from(audio.sr);
+    // The audio applies a speed one buffer late. Correcting the entire
+    // error at once would swing the speed back and forth.
+    let dt = dt.clamp(1.0 / 500.0, 1.0 / 20.0);
+    let behind = before - s.pos / sr;
+    let v = if t == before && behind.abs() < 0.003 { 0.0 } else { ((t - before) / dt + (0.25 * behind / dt).clamp(-2.0, 2.0)).clamp(-48.0, 48.0) };
+    s.dk.jog = crate::deck::Jog::Speed(v);
+    // A callback can straddle two display updates. Allow half a step of
+    // travel past the hand (at most 12 ms), then hold there even if the
+    // UI stalls. A still pointer has no such allowance.
+    let lead = ((t - before) * 0.5).clamp(-0.012, 0.012);
+    s.dk.wave_left = (t + lead) * sr - s.pos;
 }
 
 /// The button was let go.

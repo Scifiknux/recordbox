@@ -1505,9 +1505,11 @@ pub fn render_deck_cue(s: &mut PlayState, out: &mut [f32], cue: &mut [f32], chan
     let cue_gain = if cue.len() * channels.max(1) >= out.len() * 2 { s.cue_gain * s.gain } else { 0.0 };
     // Groove Circuit: this deck's DRUM SWAP slots (and its drums under DRUM RELEASE FX).
     let gc = crate::groove::deck_block(s, &audio, speed, &mut stem_target, out.len() / channels.max(1), rate);
+    let left = if s.dk.jog_left.is_finite() { &mut s.dk.jog_left } else { &mut s.dk.wave_left };
+    let limited = matches!(jog, Jog::Speed(_)) && left.is_finite();
     for (fi, f) in out.chunks_mut(channels).enumerate() {
-        // (A controller's platter has turned no further: the record stands.)
-        let target = if matches!(jog, Jog::Speed(_)) && s.dk.jog_left.is_finite() && s.dk.jog_left * target <= 0.0 { 0.0 } else { target };
+        // Hold once the platter or the waveform has travelled its distance.
+        let target = if limited && *left * target <= 0.0 { 0.0 } else { target };
         let d = &mut s.dsp;
         // ---- speed
         match d.ramp {
@@ -1761,16 +1763,15 @@ pub fn render_deck_cue(s: &mut PlayState, out: &mut [f32], cue: &mut [f32], chan
         }
         // ---- move on
         let mut adv = step * d.vel;
-        if matches!(jog, Jog::Speed(_)) && s.dk.jog_left.is_finite() {
-            let left = s.dk.jog_left;
-            if left * adv <= 0.0 {
+        if limited {
+            if *left * adv <= 0.0 {
                 adv = 0.0;
             } else if adv.abs() > left.abs() {
-                adv = left;
+                adv = *left;
             }
-            s.dk.jog_left = left - adv;
+            *left -= adv;
             // (Gone the whole way: the platter is standing still.)
-            if s.dk.jog_left.abs() < 1e-9 {
+            if left.abs() < 1e-9 {
                 s.dk.jog = Jog::Speed(0.0);
             }
         }

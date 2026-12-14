@@ -186,7 +186,11 @@ pub struct Prefs {
     pub beat_jump: f64,
     pub loop_beats: f64,
     pub loop_auto: bool,
-    pub zoom: usize,
+    /// Earlier libraries used an index into a list of doubling spans.
+    #[serde(rename = "zoom", skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_zoom: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export_zoom_seconds: Option<u8>,
     pub columns: Vec<Col>,
     pub sort_col: Col,
     pub sort_asc: bool,
@@ -513,6 +517,32 @@ impl Default for RelatedRules {
 #[cfg(test)]
 mod prefs_tests {
     #[test]
+    fn export_zoom_restores_old_spans_and_saves_the_new_scale() {
+        let mut fresh = super::Prefs::default();
+        assert_eq!(fresh.export_zoom(), 8);
+        for step in (1..8).rev() {
+            assert!(fresh.export_zoom_step(-1));
+            assert_eq!(fresh.export_zoom(), step);
+        }
+        assert!(!fresh.export_zoom_step(-1));
+        for step in 2..=20 {
+            assert!(fresh.export_zoom_step(1));
+            assert_eq!(fresh.export_zoom(), step);
+        }
+        assert!(!fresh.export_zoom_step(1));
+        for (index, expected) in [5,10,20,20,20,20].into_iter().enumerate() {
+            let mut saved: super::Prefs = serde_json::from_value(serde_json::json!({"zoom":index})).unwrap();
+            assert_eq!(saved.export_zoom(),expected);
+            assert!(saved.export_zoom_step(0));
+            assert_eq!(saved.export_zoom(),8);
+            saved.export_zoom_step(1);
+            let json = serde_json::to_value(&saved).unwrap();
+            assert!(json.get("zoom").is_none());
+            assert_eq!(serde_json::from_value::<super::Prefs>(json).unwrap().export_zoom(),9);
+        }
+    }
+
+    #[test]
     fn unknown_settings_survive_a_save() {
         let json = r#"{"tooltips": false, "future_setting": {"a": 1}, "another": [1, 2]}"#;
         let p: super::Prefs = serde_json::from_str(json).unwrap();
@@ -741,7 +771,8 @@ impl Default for Prefs {
             beat_jump: 4.0,
             loop_beats: 4.0,
             loop_auto: true,
-            zoom: 2,
+            legacy_zoom: None,
+            export_zoom_seconds: None,
             columns: vec![Col::Status, Col::Preview, Col::Artwork, Col::Title, Col::Artist, Col::Album, Col::Genre, Col::Bpm, Col::Rating, Col::Time, Col::Key, Col::DateAdded],
             sort_col: Col::DateAdded,
             sort_asc: false,
@@ -905,7 +936,34 @@ impl StemState {
     }
 }
 
-pub const ZOOMS: [f64; 6] = [5.0, 10.0, 20.0, 40.0, 80.0, 160.0];
+// UiPlayer::handleSwitchEvent, switches 53, 54, 55. Export's ratio is
+// the number of seconds across the player. Performance has separate
+// per-layout step tables in ui_perf_layouts.
+impl Prefs {
+    const RESET_SECONDS: u8 = 8;
+
+    pub fn export_zoom(&self) -> u8 {
+        self.export_zoom_seconds.unwrap_or_else(|| match self.legacy_zoom {
+            None => Self::RESET_SECONDS,
+            Some(0) => 5,
+            Some(1) => 10,
+            Some(_) => 20,
+        }).clamp(1, 20)
+    }
+
+    pub fn export_zoom_step(&mut self, dir: i32) -> bool {
+        let old = self.export_zoom();
+        let next = match dir {
+            0 => Self::RESET_SECONDS,
+            d if d < 0 => (old - 1).max(1),
+            _ => (old + 1).min(20),
+        };
+        if next == old { return false; }
+        self.export_zoom_seconds = Some(next);
+        self.legacy_zoom = None;
+        true
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum View {
