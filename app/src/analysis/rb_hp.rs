@@ -413,6 +413,9 @@ pub fn analyze(dec: &crate::audio::Decoded, mode: u8, legacy: (f64, f64, u8)) ->
     };
     tt.push(("network+dbn", thread_cpu()));
     let ml: Vec<(i32, i32, i32)> = list.iter().map(|b| (b.pos as i32, b.num_bar, b.bpm)).collect();
+    // A non-empty network list turns Urahaku off before CalcBeatPos_Focus
+    // (7.2.19, highPrecisionBeatAnalyze at 0x1023281d8). Do not shift the
+    // resulting grid again during phrase analysis.
     let input = focus::FocusInput { sr: sr as i32, total: ana as i32, offset, hendou, legacy_bpm100: bpm100, legacy_count: legacy.beats.len() as i32, madmom: &ml, madmom_bpm: mbpm as i32 };
     // a reading past the end of a list in a branch not yet seen must not take the analysis down
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| focus::analyze_focus(&env, &input))).unwrap_or(Err(focus::OUT_OF_RANGE))?;
@@ -498,21 +501,20 @@ pub fn grid_from_list(beats: &[(i32, i32, i32)], sr: u32) -> BeatGrid {
             force = bad;
         }
     }
-    // the beats the export would write from the anchors against the list (beat number, tempo
-    // x 100, whole ms); where they differ (a tempo per beat, beats laid before the first listed
-    // one, uneven gaps) the list is kept beside the grid and `beats` gives it as it is
-    let entries: Vec<(u8, i32, i64)> = beats.iter().map(|&(pos, num, bpm100)| (num.clamp(1, 4) as u8, bpm100, beat_us(pos, sr) / 1000)).collect();
-    let mut g = BeatGrid { anchors, ..Default::default() };
-    if let Some(&(last, _, _)) = beats.last() {
-        let dur = beat_us(last, sr) as f64 / 1e6 + 1e-6;
-        let laid: Vec<(u8, i32, i64)> = g.beats(dur).iter().map(|b| (b.beat, (b.bpm * 100.0).round() as i32, ((b.time.max(0.0) * 1e6).round() as i64) / 1000)).collect();
-        if laid != entries {
-            let fallback = g.anchors.first().map(|a| a.bpm).unwrap_or(120.0);
-            let listed = beats.iter().map(|&(pos, num, bpm100)| (beat_us(pos, sr) as f64 / 1e6, if bpm100 > 0 { bpm100 as f64 / 100.0 } else { fallback }, num.clamp(1, 4) as u8)).collect();
-            g = BeatGrid::with_listed(g.anchors, listed);
-        }
-    }
-    g
+    // PQT2 also stores the fraction of each millisecond. Even a steady
+    // section rounded to samples drifts from an ideal tempo below 1 ms, and
+    // extrapolating to the audio duration can add beats past the final one.
+    // Keep the analysed list until the user changes its anchors.
+    let fallback = anchors.first().map(|a| a.bpm).unwrap_or(120.0);
+    let listed = beats
+        .iter()
+        .map(|&(pos, num, bpm100)| {
+            let time = beat_us(pos, sr) as f64 / 1e6;
+            let bpm = if bpm100 > 0 { bpm100 as f64 / 100.0 } else { fallback };
+            (time, bpm, num.clamp(1, 4) as u8)
+        })
+        .collect();
+    BeatGrid::with_listed(anchors, listed)
 }
 
 /// The analysis mode the next analyses use: 0 = high precision off, 2 / 3 / 4 = Auto / Normal /
@@ -692,9 +694,11 @@ mod oracle_tests {
                 worst = (d, i);
             }
         }
+        let differ = feats.iter().zip(&want_f).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         eprintln!(
-            "features: {} frames, max |diff| {:.3e} at frame {} col {}, mean {:.3e}",
+            "features: {} frames, {differ} of {} values differ, max |diff| {:.3e} at frame {} col {}, mean {:.3e}",
             feats.len() / NUM_FEATURES,
+            feats.len(),
             worst.0,
             worst.1 / NUM_FEATURES,
             worst.1 % NUM_FEATURES,
@@ -712,6 +716,10 @@ mod oracle_tests {
             }
         }
         eprintln!("activations: worst at frame {} col {}, {over} values differ by more than 1e-4", worst_at / 2, worst_at % 2);
+        if let Ok(p) = std::env::var("PREPDECK_HP_FEATOUT") {
+            let b: Vec<u8> = feats.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(p, b).unwrap();
+        }
         if let Ok(p) = std::env::var("PREPDECK_HP_ACTOUT") {
             let b: Vec<u8> = act.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
             std::fs::write(p, b).unwrap();
@@ -749,7 +757,7 @@ mod pcm_dump {
 }
 
 #[cfg(test)]
-mod stage_tests {
+pub(crate) mod stage_tests {
     use super::{dbn, net};
 
     /// One oracle dump (`checks/beat-oracle-harness/rbhp` output, RB_ALL=1).

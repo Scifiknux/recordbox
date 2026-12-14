@@ -297,9 +297,9 @@ impl Cue {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BeatGrid {
     pub anchors: Vec<GridAnchor>,
-    /// rekordbox's own beat list (time, tempo, beat number) when the grid came from the high
-    /// precision analysis and the anchors cannot lay it exactly (a tempo per beat, uneven
-    /// gaps): `beats` then gives this list as it is, so the export writes rekordbox's beats.
+    /// High precision's complete beat list (time, tempo, beat number). The
+    /// exact last beat and microsecond fractions cannot be inferred from
+    /// anchors alone. Both travel with the grid through save and export.
     /// It holds only while the anchors are the ones it was made with (`listed_for`, their
     /// fingerprint): an edit of the grid makes `beats` go back to the anchors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -356,11 +356,15 @@ impl BeatGrid {
     pub fn first_bpm(&self) -> f64 {
         self.anchors.first().map(|a| a.bpm).unwrap_or(0.0)
     }
+    /// An edit invalidates the list. Never reuse it for an edited grid.
+    pub fn current_list(&self) -> Option<&[(f64, f64, u8)]> {
+        (!self.listed.is_empty() && self.listed_for == self.anchors_key()).then_some(&self.listed)
+    }
     /// Every beat from the start of the track to `duration`.
     pub fn beats(&self, duration: f64) -> Vec<Beat> {
         let mut out = vec![];
-        if !self.listed.is_empty() && self.listed_for == self.anchors_key() {
-            return self.listed.iter().take_while(|l| l.0 <= duration).enumerate().map(|(index, &(time, bpm, beat))| Beat { time, bpm, beat, index }).collect();
+        if let Some(list) = self.current_list() {
+            return list.iter().take_while(|l| l.0 <= duration).enumerate().map(|(index, &(time, bpm, beat))| Beat { time, bpm, beat, index }).collect();
         }
         if self.anchors.is_empty() {
             return out;

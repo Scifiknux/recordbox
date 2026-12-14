@@ -202,13 +202,28 @@ mod oracle {
             let pcm16 = super::super::uba::to_i16(&dec.samples);
             let env_ = super::super::uba::Uba::new(dec.sr as i32, &pcm16);
             let name = p.rsplit('/').next().unwrap_or("");
+            // PREPDECK_HP_INJECT_DIR: every list file there (beat positions, one per line) replaces
+            // the varied list just before 2_0's final check, in rekordbox's routine (RB_INJECT)
+            // and in the port alike
+            let injects: Vec<Option<std::path::PathBuf>> = match std::env::var("PREPDECK_HP_INJECT_DIR") {
+                Ok(d) => {
+                    let mut f: Vec<std::path::PathBuf> = std::fs::read_dir(d).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "txt")).collect();
+                    f.sort();
+                    f.into_iter().map(Some).collect()
+                }
+                Err(_) => vec![None],
+            };
             for &varied in &modes {
+              for inj in &injects {
                 let m = varied as usize;
                 let log = tmp.0.join("bia.log");
                 let lst = tmp.0.join("bia.list");
                 let run = |extra: &[(&str, &std::path::Path)], skip_uem: bool| {
                     let mut c = std::process::Command::new(format!("{dir}/rbbeat"));
                     c.current_dir(&dir).env("RB_TRUNC", "1").env("RB_ALL", "1");
+                    if let Some(f) = inj {
+                        c.env("RB_INJECT", f);
+                    }
                     if skip_uem {
                         c.env("RB_SKIP_UEM", "1");
                     }
@@ -232,9 +247,12 @@ mod oracle {
                 }).collect();
                 // the port
                 let mut fr = front(&dec.samples, dec.sr).unwrap();
+                let inj_list: Option<Vec<i32>> = inj.as_ref().map(|f| std::fs::read_to_string(f).unwrap().split_whitespace().filter_map(|x| x.parse().ok()).collect());
+                bia2::INJECT.with(|i| *i.borrow_mut() = inj_list);
                 super::super::super::rb_beat1::trace_on();
                 let r = bia2::analyze(dec.sr as i32, &fr.list, fr.total, if varied { None } else { Some(&env_.low) });
                 let trace = super::super::super::rb_beat1::trace_take();
+                bia2::INJECT.with(|i| *i.borrow_mut() = None);
                 n[m] += 1;
                 // stages
                 let mut first_bad: Option<String> = None;
@@ -292,7 +310,11 @@ mod oracle {
                         want_api.len(),
                         r.hendou
                     );
+                    if let Some(f) = inj {
+                        eprintln!("    (injected list {})", f.display());
+                    }
                 }
+              }
             }
         }
         for m in 0..2 {

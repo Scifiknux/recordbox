@@ -23,7 +23,8 @@ rfd = "0.15"
 quick-xml = "0.41"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Preserve the exact anchor fingerprint of a shifted grid on reload.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
 anyhow = "1"
@@ -57,6 +58,9 @@ objc2-metal = "0.3"
 # For compiling the kernels without Candle's wrapper, which panics on a compile error.
 objc2 = "0.6"
 objc2-foundation = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.dev]
 opt-level = 2

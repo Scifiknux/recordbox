@@ -9,7 +9,8 @@
 //!   with the signal padded by half a frame of zeros at both ends, a periodic Hann window and
 //!   `1 + len / 441` frames; magnitudes of the bins below Nyquist;
 //! - a logarithmic filterbank per STFT (21, 45 and 91 bands; the matrices are constants in the
-//!   graph and are read from the installed file), `log10(1 + x)` computed as `ln(x + 1) / ln 10`;
+//!   graph and are read from the installed file), `log10(1 + x)` computed as `ln(x + 1) * (1 / ln 10)`
+//!   (the optimised graph multiplies by the reciprocal);
 //! - the positive difference to the frame 1, 1 and 2 frames earlier, stacked: 314 values per frame;
 //! - three bidirectional Keras `PeepholeLSTMCell` layers of 25 units (gates i, f, c, o; the input
 //!   and forget gates look at the old cell state, the output gate at the new one), concatenated,
@@ -19,7 +20,6 @@
 //! `.data`, a TensorFlow tensor bundle); nothing of the model is part of this program.
 
 use anyhow::{anyhow, bail, Context, Result};
-use rustfft::{num_complex::Complex, FftPlanner};
 use std::path::{Path, PathBuf};
 
 pub const HOP: usize = 441;
@@ -241,6 +241,374 @@ struct Band {
     w: Vec<f32>,
 }
 
+// ------------------------------------------------------------------------------------------
+// The filterbank product as rekordbox's TensorFlow computes it
+// ------------------------------------------------------------------------------------------
+//
+// The graph's `Tensordot` is a `MatMul` of the magnitudes (frames x bins) by the filterbank
+// (bins x bands). TensorFlow 2.16.1 runs it as an Eigen tensor contraction on its intra-op thread
+// pool, which rekordbox sizes to `std::thread::hardware_concurrency()` (`TFWrapper::
+// defaultSessionOptions`). The sum per output therefore depends on how Eigen blocks the work for
+// that many threads: the depth is cut into slices whose partial sums are added in order, and
+// inside a slice the GEBP micro-kernel (`gebp_kernel<float, float, long, ..., 12, 8>`, the one
+// the shipped build calls) accumulates in one of four ways depending on the output's band (row
+// panel) and frame (column panel). Eigen's scheduling heuristics are ported below with the
+// constants of rekordbox's build (cache sizes l1 16 KiB, l2 = l3 512 KiB as read from the running
+// library; the blocking-size heuristic behaves as mr 12 / nr 4, the rest of the evaluator as
+// nr 8), and the accumulation is replayed over each band's non-zero range (a zero weight adds
+// nothing to a sum of non-negative products). Checked against TensorFlow's own MatMul on 108
+// frame counts from 20 to 6001 at 15 threads and 42 more at 8 and 4 threads: identical.
+
+const EIGEN_L1: i64 = 16384;
+const EIGEN_L2: i64 = 524288;
+const EIGEN_L3: i64 = 524288;
+const EIGEN_MR: i64 = 12;
+/// nr as `computeProductBlockingSizes` sees it.
+const EIGEN_NR_BLOCKING: i64 = 4;
+/// nr of the contraction evaluator's heuristics and of the kernel.
+const EIGEN_NR: i64 = 8;
+
+/// The intra-op thread count rekordbox gives TensorFlow (PREPDECK_HP_TF_THREADS overrides it,
+/// for comparing with oracle runs made with another count).
+pub fn tf_threads() -> i64 {
+    if let Some(t) = std::env::var("PREPDECK_HP_TF_THREADS").ok().and_then(|v| v.parse::<i64>().ok()) {
+        return t.max(1);
+    }
+    std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1).max(1)
+}
+
+fn eigen_div_ceil(a: i64, b: i64) -> i64 {
+    (a + b - 1) / b
+}
+
+/// `computeProductBlockingSizes<float, float, 1>(k, m, n, threads)`.
+fn eigen_blocking_sizes(mut k: i64, mut m: i64, mut n: i64, threads: i64) -> (i64, i64, i64) {
+    let (mr, nr) = (EIGEN_MR, EIGEN_NR_BLOCKING);
+    if threads > 1 {
+        let (kdiv, ksub, kr) = (mr * 4 + nr * 4, mr * nr * 4, 8);
+        let k_cache = kr.max(((EIGEN_L1 - ksub) / kdiv).min(320));
+        if k_cache < k {
+            k = k_cache - k_cache % kr;
+        }
+        let n_cache = (EIGEN_L2 - EIGEN_L1) / (nr * 4 * k);
+        let npt = eigen_div_ceil(n, threads);
+        if n_cache <= npt {
+            n = n_cache - n_cache % nr;
+        } else {
+            n = n.min((npt + nr - 1) - ((npt + nr - 1) % nr));
+        }
+        if EIGEN_L3 > EIGEN_L2 {
+            let m_cache = (EIGEN_L3 - EIGEN_L2) / (4 * k * threads);
+            let mpt = eigen_div_ceil(m, threads);
+            if m_cache < mpt && m_cache >= mr {
+                m = m_cache - m_cache % mr;
+            } else {
+                m = m.min((mpt + mr - 1) - ((mpt + mr - 1) % mr));
+            }
+        }
+        return (k, m, n);
+    }
+    if k.max(m.max(n)) < 48 {
+        return (k, m, n);
+    }
+    let (k_peeling, k_div, k_sub) = (8, mr * 4 + nr * 4, mr * nr * 4);
+    let max_kc = (((EIGEN_L1 - k_sub) / k_div) & !(k_peeling - 1)).max(1);
+    let old_k = k;
+    if k > max_kc {
+        k = if k % max_kc == 0 { max_kc } else { max_kc - k_peeling * ((max_kc - 1 - (k % max_kc)) / (k_peeling * (k / max_kc + 1))) };
+    }
+    let actual_l2 = 1_572_864;
+    let remaining_l1 = EIGEN_L1 - k_sub - m * k * 4;
+    let max_nc = if remaining_l1 >= nr * 4 * k { remaining_l1 / (k * 4) } else { (3 * actual_l2) / (2 * 2 * max_kc * 4) };
+    let nc = (actual_l2 / (2 * k * 4)).min(max_nc) & !(nr - 1);
+    if n > nc {
+        n = if n % nc == 0 { nc } else { nc - nr * ((nc - (n % nc)) / (nr * (n / nc + 1))) };
+    } else if old_k == k {
+        let problem_size = k * n * 4;
+        let (mut actual_lm, mut max_mc) = (actual_l2, m);
+        if problem_size <= 1024 {
+            actual_lm = EIGEN_L1;
+        } else if EIGEN_L3 != 0 && problem_size <= 32768 {
+            actual_lm = EIGEN_L2;
+            max_mc = max_mc.min(576);
+        }
+        let mut mc = (actual_lm / (3 * k * 4)).min(max_mc);
+        if mc > mr {
+            mc -= mc % mr;
+        } else if mc == 0 {
+            return (k, m, n);
+        }
+        m = if m % mc == 0 { mc } else { mc - mr * ((mc - (m % mc)) / (mr * (m / mc + 1))) };
+    }
+    (k, m, n)
+}
+
+/// `TensorContractionBlocking` sharded by column: (kc, mc, nc).
+fn eigen_blocking(k: i64, m: i64, n: i64, threads: i64) -> (i64, i64, i64) {
+    eigen_blocking_sizes(k, m, n, threads)
+}
+
+fn eigen_shard_by_col(m: i64, n: i64, t: i64) -> bool {
+    let nr = EIGEN_NR;
+    if m / t >= nr && (n / t < nr || (n / t < 4 * nr && n % (t * nr) != 0 && (m % (t * nr) == 0 || m / n >= 6))) {
+        return false;
+    }
+    !(n / t < 16 * nr && m > n * 32)
+}
+
+/// `TensorOpCost`: bytes loaded, bytes stored, compute cycles.
+#[derive(Clone, Copy)]
+struct OpCost(f64, f64, f64);
+
+impl OpCost {
+    fn vec(ld: f64, st: f64, cc: f64) -> OpCost {
+        // vectorized, packet size 4
+        OpCost(ld, st, cc / 4.0)
+    }
+    fn plus(self, o: OpCost) -> OpCost {
+        OpCost(self.0 + o.0, self.1 + o.1, self.2 + o.2)
+    }
+    fn times(self, s: f64) -> OpCost {
+        OpCost(self.0 * s, self.1 * s, self.2 * s)
+    }
+    /// `TensorCostModel::totalCost` for `n` coefficients.
+    fn total(self, n: f64) -> f64 {
+        let l = 1.0 / 64.0 * 11.0;
+        n * (l * self.0 + l * self.1 + self.2)
+    }
+}
+
+fn eigen_bandwidth(by_col: bool, bm: i64, bn: i64, bk: i64) -> f64 {
+    let b = if bk == 1 {
+        4.0
+    } else if (if by_col { bn } else { bm }) < EIGEN_NR || (if by_col { bm } else { bn }) < EIGEN_MR {
+        2.0
+    } else {
+        0.5
+    };
+    // no EIGEN_VECTORIZE_FMA on arm64
+    if b == 0.5 {
+        1.0
+    } else {
+        b
+    }
+}
+
+/// How Eigen evaluates an m x n output over depth k: `Ok((bk, bn))` for the blocked kernels
+/// (one thread or many), `Err(threads)` for the path sharded by the inner dimension.
+fn eigen_schedule(m: i64, n: i64, k: i64, max_threads: i64) -> Result<(i64, i64), i64> {
+    // first approximation with two threads; the operands are plain maps (4 bytes per coefficient)
+    let (bk, bm, bn) = eigen_blocking(k, m, n, 2);
+    let _ = eigen_shard_by_col(m, n, 2);
+    let kd = bk as f64;
+    let cost = OpCost::vec(0.0, 0.0, kd * eigen_bandwidth(false, bm, bn, bk))
+        .plus(OpCost::vec(0.0, 4.0, 0.0))
+        .plus(OpCost::vec(4.0, 0.0, 0.0).times(kd / m as f64));
+    let t = ((cost.total((n * m) as f64) - 100000.0) / 100000.0 + 0.9).min(i32::MAX as f64);
+    let mut threads = max_threads.min(1.max(t as i32 as i64));
+    // numThreadsInnerDim / shardByInnerDim
+    let ci = OpCost::vec(0.0, 0.0, eigen_bandwidth(true, m, n, k) * m as f64 * n as f64).plus(OpCost::vec(0.0, 4.0, 0.0)).plus(OpCost::vec(4.0, 0.0, 0.0).times(n as f64));
+    let parallel = ci.total(k as f64);
+    let reduction = OpCost::vec(2.0, 1.0, 1.0).total((m * n) as f64);
+    let (mut tk, mut best) = (1, parallel);
+    let mut nt = 2;
+    while nt <= max_threads {
+        let c = parallel / nt as f64 + 100000.0 + nt as f64 * (reduction + 3000.0);
+        if c < best {
+            tk = nt;
+            best = c;
+        }
+        nt += 2;
+    }
+    let nr = EIGEN_NR;
+    let by_inner = !(n == 1 || tk < 2 || tk < threads || m * n * 4 > EIGEN_L3 / tk || k / tk < 2 * nr) && (m.max(n) / threads < nr || (k / tk > 8 * nr && (m.min(n) < 2 * nr || tk > threads)));
+    if by_inner {
+        return Err(tk);
+    }
+    if n == 1 {
+        threads = 1;
+    }
+    let (bk, _, bn) = eigen_blocking(k, m, n, threads);
+    Ok((bk, bn.min(n)))
+}
+
+/// The GEBP accumulation of one slice of the depth.
+#[derive(Clone, Copy, PartialEq)]
+enum Acc {
+    /// fused multiply-adds in depth order
+    Fused,
+    /// even and odd depths in two accumulators, added, then the slice's last depth % 8 fused
+    EvenOdd,
+    /// separate multiply and add in depth order (the last row's scalar loops)
+    Unfused,
+    /// depths by their position mod 4 in four lanes, (l0 + l1) + (l2 + l3), then the rest fused
+    Lanes,
+}
+
+/// `out` (frames x bands) += the product over the bins [ks, ke), in slices of `kc`, with column
+/// panels of `nc` frames.
+fn gebp_range(mag: &[f32], bins: usize, bank: &[Band], ks: usize, ke: usize, kc: usize, nc: usize, out: &mut [f32]) {
+    let bands = bank.len();
+    let frames = mag.len() / bins;
+    // row panels: 3 x 4, 2 x 4, 4, 2 rows, then single rows
+    let p3 = (bands / 12) * 12;
+    let p2 = p3 + ((bands - p3) / 8) * 8;
+    let p1 = p2 + ((bands - p2) / 4) * 4;
+    let ph = p1 + ((bands - p1) / 2) * 2;
+    for f in 0..frames {
+        let panel = f / nc;
+        let width = nc.min(frames - panel * nc);
+        let j = f - panel * nc;
+        // column panels of 8, then 4, then single columns
+        let cols4 = j >= (width / 8) * 8 && j < (width / 4) * 4;
+        let row = &mag[f * bins..(f + 1) * bins];
+        for (b, band) in bank.iter().enumerate() {
+            let single_row = b >= ph;
+            let acc = match (cols4, single_row, b >= p2) {
+                (true, true, _) => Acc::Lanes,
+                (true, false, true) => Acc::EvenOdd,
+                (false, true, _) => Acc::Unfused,
+                _ => Acc::Fused,
+            };
+            let (first, last) = (band.first, band.first + band.w.len());
+            let mut r = out[f * bands + b];
+            let mut k0 = ks;
+            while k0 < ke {
+                let d = kc.min(ke - k0);
+                let (lo, hi) = (first.max(k0), last.min(k0 + d));
+                if lo < hi {
+                    let term = |k: usize| (row[k], band.w[k - first]);
+                    let s = match acc {
+                        Acc::Fused => (lo..hi).fold(0f32, |c, k| {
+                            let (m, w) = term(k);
+                            m.mul_add(w, c)
+                        }),
+                        Acc::Unfused => (lo..hi).fold(0f32, |c, k| {
+                            let (m, w) = term(k);
+                            w * m + c
+                        }),
+                        Acc::EvenOdd => {
+                            let peeled = k0 + (d & !7);
+                            let (mut c, mut e) = (0f32, 0f32);
+                            for k in lo..hi.min(peeled) {
+                                let (m, w) = term(k);
+                                if (k - k0) % 2 == 0 {
+                                    c = m.mul_add(w, c);
+                                } else {
+                                    e = m.mul_add(w, e);
+                                }
+                            }
+                            c += e;
+                            for k in lo.max(peeled)..hi {
+                                let (m, w) = term(k);
+                                c = m.mul_add(w, c);
+                            }
+                            c
+                        }
+                        Acc::Lanes => {
+                            let end4 = k0 + (d / 4) * 4;
+                            let mut l = [0f32; 4];
+                            for k in lo..hi.min(end4) {
+                                let (m, w) = term(k);
+                                l[(k - k0) % 4] = w.mul_add(m, l[(k - k0) % 4]);
+                            }
+                            let mut c = (l[0] + l[1]) + (l[2] + l[3]);
+                            for k in lo.max(end4)..hi {
+                                let (m, w) = term(k);
+                                c = w.mul_add(m, c);
+                            }
+                            c
+                        }
+                    };
+                    r += s;
+                }
+                k0 += d;
+            }
+            out[f * bands + b] = r;
+        }
+    }
+}
+
+/// The filterbank `MatMul` (frames x bins times bins x bands) of `mag` into `out` (frames x
+/// bands), summed as rekordbox's TensorFlow sums it with `threads` intra-op threads.
+fn filterbank_product(mag: &[f32], bins: usize, bank: &[Band], out: &mut [f32], threads: i64) {
+    let bands = bank.len();
+    let frames = mag.len() / bins;
+    out.iter_mut().for_each(|v| *v = 0.0);
+    if frames == 0 {
+        return;
+    }
+    let (m, n, k) = (bands as i64, frames as i64, bins as i64);
+    match eigen_schedule(m, n, k, threads) {
+        Ok((bk, bn)) => gebp_range(mag, bins, bank, 0, bins, bk as usize, bn as usize, out),
+        Err(tk) => {
+            // EvalShardedByInnerDimContext: blocks of the depth, each its own product, then
+            // added up four blocks at a time (the last m * n % 4 outputs in scalar order)
+            let bs = k.min(48.max(eigen_div_ceil(eigen_div_ceil(k, tk), 8) * 8)) as usize;
+            let nblocks = bins.div_ceil(bs);
+            let mut bufs: Vec<Vec<f32>> = (0..nblocks)
+                .map(|i| {
+                    let (ks, ke) = (i * bs, ((i + 1) * bs).min(bins));
+                    let (kc, _, nc) = eigen_blocking((ke - ks) as i64, m, n, nblocks as i64);
+                    let mut o = vec![0f32; frames * bands];
+                    gebp_range(mag, bins, bank, ks, ke, kc as usize, (nc.min(n)) as usize, &mut o);
+                    o
+                })
+                .collect();
+            let total = frames * bands;
+            let tail = (total / 4) * 4;
+            let add3 = |bufs: &mut Vec<Vec<f32>>, d: usize, s: [usize; 3]| {
+                for e in 0..total {
+                    let (a, b, c) = (bufs[s[0]][e], bufs[s[1]][e], bufs[s[2]][e]);
+                    let v = bufs[d][e];
+                    bufs[d][e] = if e < tail { (v + a) + (b + c) } else { v + ((a + b) + c) };
+                }
+            };
+            let add1 = |bufs: &mut Vec<Vec<f32>>, d: usize, s: usize| {
+                for e in 0..total {
+                    let a = bufs[s][e];
+                    bufs[d][e] += a;
+                }
+            };
+            let ranges = nblocks.div_ceil(4);
+            for r in 0..ranges {
+                let size = if r + 1 < ranges { 4 } else { nblocks + 4 - 4 * ranges };
+                let d = 4 * r;
+                if size == 4 {
+                    add3(&mut bufs, d, [d + 1, d + 2, d + 3]);
+                } else {
+                    for i in 1..size {
+                        add1(&mut bufs, d, d + i);
+                    }
+                }
+            }
+            let mut l = 1;
+            while l + 2 < ranges {
+                add3(&mut bufs, 0, [4 * l, 4 * (l + 1), 4 * (l + 2)]);
+                l += 3;
+            }
+            while l < ranges {
+                add1(&mut bufs, 0, 4 * l);
+                l += 1;
+            }
+            out.copy_from_slice(&bufs[0]);
+        }
+    }
+}
+
+/// The bands of a bins x bands filterbank matrix (row-major).
+fn bank_from_matrix(m: &[f32], bins: usize) -> Vec<Band> {
+    let bands = m.len() / bins;
+    (0..bands)
+        .map(|b| {
+            let col: Vec<f32> = (0..bins).map(|k| m[k * bands + b]).collect();
+            let first = col.iter().position(|&x| x != 0.0).unwrap_or(0);
+            let last = col.iter().rposition(|&x| x != 0.0).map(|x| x + 1).unwrap_or(first);
+            Band { first, w: col[first..last].to_vec() }
+        })
+        .collect()
+}
+
 struct Lstm {
     input: usize,
     /// input x 100, row-major (columns: i, f, c, o gates of 25 units each).
@@ -266,16 +634,7 @@ impl Net {
     pub fn load(dir: &Path) -> Result<Net> {
         let pb = std::fs::read(dir.join("saved_model.pb")).with_context(|| format!("{}", dir.display()))?;
         let fbs = read_filterbanks(&pb)?;
-        let banks = fbs.map(|(bins, bands, m)| {
-            (0..bands)
-                .map(|b| {
-                    let col: Vec<f32> = (0..bins).map(|k| m[k * bands + b]).collect();
-                    let first = col.iter().position(|&x| x != 0.0).unwrap_or(0);
-                    let last = col.iter().rposition(|&x| x != 0.0).map(|x| x + 1).unwrap_or(first);
-                    Band { first, w: col[first..last].to_vec() }
-                })
-                .collect::<Vec<_>>()
-        });
+        let banks = fbs.map(|(bins, _, m)| bank_from_matrix(&m, bins));
         let mut vars: Vec<(usize, Vec<usize>, Vec<f32>)> = read_bundle(&dir.join("variables").join("variables"))?
             .into_iter()
             .filter_map(|(k, s, v)| {
@@ -329,38 +688,45 @@ impl Net {
     pub fn features(&self, mono: &[f32]) -> Vec<f32> {
         let n = Net::frames(mono.len());
         let mut out = vec![0f32; n * NUM_FEATURES];
-        let mut planner = FftPlanner::<f32>::new();
         let mut col = 0;
+        let threads = tf_threads();
         for (k, &size) in FRAME_SIZES.iter().enumerate() {
             let bank = &self.banks[k];
             let bands = bank.len();
             let win = hann_periodic(size);
-            let fft = planner.plan_fft_forward(size);
-            let mut buf = vec![Complex::new(0f32, 0f32); size];
-            let mut scratch = vec![Complex::new(0f32, 0f32); fft.get_inplace_scratch_len()];
-            let mut mag = vec![0f32; size / 2];
-            let mut spec = vec![0f32; n * bands];
+            let fft = TfRealFft::new(size);
+            let mut buf = vec![[0f32; 4]; size];
+            let mut tmp = vec![[0f32; 4]; size];
             let half = size / 2;
-            for f in 0..n {
-                let start = (f * HOP) as isize - half as isize;
+            // |X| of bins 0 .. size/2 - 1 (the graph drops the Nyquist bin), frames x bins
+            let mut mag = vec![0f32; n * half];
+            for f0 in (0..n).step_by(4) {
                 for (i, c) in buf.iter_mut().enumerate() {
-                    let p = start + i as isize;
-                    let x = if p >= 0 && (p as usize) < mono.len() { mono[p as usize] } else { 0.0 };
-                    *c = Complex::new(x * win[i], 0.0);
-                }
-                fft.process_with_scratch(&mut buf, &mut scratch);
-                for (m, c) in mag.iter_mut().zip(&buf[..size / 2]) {
-                    *m = c.re.hypot(c.im);
-                }
-                let row = &mut spec[f * bands..(f + 1) * bands];
-                for (b, (r, band)) in row.iter_mut().zip(bank).enumerate() {
-                    let mut s = 0f32;
-                    for (w, m) in band.w.iter().zip(&mag[band.first..]) {
-                        s += m * w;
+                    for (l, v) in c.iter_mut().enumerate() {
+                        let p = ((f0 + l) * HOP + i) as isize - half as isize;
+                        let x = if f0 + l < n && p >= 0 && (p as usize) < mono.len() { mono[p as usize] } else { 0.0 };
+                        *v = x * win[i];
                     }
-                    // the graph's Log runs over the whole frames x bands tensor at once
-                    *r = tf_elementwise(f * bands + b, n * bands, s * 1.0 + 1.0, tf_log_packet, f32::ln) / std::f32::consts::LN_10;
                 }
+                fft.run4(&mut buf, &mut tmp);
+                for l in 0..4.min(n - f0) {
+                    let row = &mut mag[(f0 + l) * half..(f0 + l + 1) * half];
+                    // TensorFlow's ComplexAbs is hypotf; bin 0 has no imaginary part
+                    row[0] = buf[0][l].abs();
+                    for b in 1..half {
+                        row[b] = buf[2 * b - 1][l].hypot(buf[2 * b][l]);
+                    }
+                }
+            }
+            let mut spec = vec![0f32; n * bands];
+            filterbank_product(&mag, half, bank, &mut spec, threads);
+            // log10(1 + x) as the optimised graph computes it: `Log(x * 1 + 1)` over the whole
+            // frames x bands tensor, then the division by ln 10 turned into a product with its
+            // float reciprocal (TensorFlow's constant folding, ReduceDivToReciprocalMul)
+            let total = spec.len();
+            let inv_ln10 = 1.0f32 / std::f32::consts::LN_10;
+            for (i, r) in spec.iter_mut().enumerate() {
+                *r = tf_elementwise(i, total, *r * 1.0 + 1.0, tf_log_packet, f32::ln) * inv_ln10;
             }
             let d = DIFF_FRAMES[k];
             for f in 0..n {
@@ -407,6 +773,279 @@ impl Net {
 
     pub fn run(&self, mono: &[f32]) -> Vec<[f32; 2]> {
         self.activations(&self.features(mono))
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// The real FFT as rekordbox's TensorFlow computes it
+// ------------------------------------------------------------------------------------------
+//
+// TensorFlow 2.16.1's CPU `RFFT` kernel calls DUCC0 (the commit TensorFlow pins, 3d28aadf):
+// `r2c` -> `general_r2c` -> `pocketfft_r<float>(n)` (no vectorize flag), so for 1024, 2048 and
+// 4096 `rfftpass::make_pass` picks `rfft_multipass` (no factor above 5, so not the complexify
+// path) with the factors 4 4 4 4 4 / 2 4 4 4 4 4 / 4 4 4 4 4 4, each pass `rfftp4` / `rfftp2`
+// (FFTPACK's radf4 / radf2), run last factor first. The twiddles come from `UnityRoots<float>`:
+// two tables of cos / sin in double, multiplied and rounded to float. rekordbox's build fuses the
+// products into the adds next to them (read from its disassembly: `rfftp4<float>::exec_<true,
+// vtp<float,4>>` 0x6903d78, `rfftp2<float>::exec_` 0x6902590, `UnityRoots::operator[]`
+// 0x68e7690), in the SIMD and the scalar kernels alike, so every frame rounds the same way
+// whatever thread or lane runs it. The transforms run four frames at a time here (one per lane).
+
+type Lanes = [f32; 4];
+
+#[inline(always)]
+fn ladd(a: Lanes, b: Lanes) -> Lanes {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+}
+#[inline(always)]
+fn lsub(a: Lanes, b: Lanes) -> Lanes {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
+}
+#[inline(always)]
+fn lneg(a: Lanes) -> Lanes {
+    [-a[0], -a[1], -a[2], -a[3]]
+}
+/// a * s + c with one rounding.
+#[inline(always)]
+fn lfma(a: Lanes, s: f32, c: Lanes) -> Lanes {
+    [a[0].mul_add(s, c[0]), a[1].mul_add(s, c[1]), a[2].mul_add(s, c[2]), a[3].mul_add(s, c[3])]
+}
+#[inline(always)]
+fn lmul(a: Lanes, s: f32) -> Lanes {
+    [a[0] * s, a[1] * s, a[2] * s, a[3] * s]
+}
+/// DUCC0's MULPM as built: (c*e + d*f, c*f - d*e) with c*e and c*f fused.
+#[inline(always)]
+fn mulpm(c: f32, d: f32, e: Lanes, f: Lanes) -> (Lanes, Lanes) {
+    (lfma(e, c, lmul(f, d)), lfma(f, c, lneg(lmul(e, d))))
+}
+
+/// `UnityRoots<float, Cmplx<float>>` of DUCC0 for length `n`.
+struct UnityRoots {
+    n: usize,
+    mask: usize,
+    shift: usize,
+    v1: Vec<(f64, f64)>,
+    v2: Vec<(f64, f64)>,
+}
+
+impl UnityRoots {
+    fn calc(x: usize, n: usize, ang: f64) -> (f64, f64) {
+        let mut x = x << 3;
+        let cs =|v: usize| ((v as f64 * ang).cos(), (v as f64 * ang).sin());
+        if x < 4 * n {
+            if x < 2 * n {
+                if x < n {
+                    return cs(x);
+                }
+                let (c, s) = cs(2 * n - x);
+                return (s, c);
+            }
+            x -= 2 * n;
+            if x < n {
+                let (c, s) = cs(x);
+                return (-s, c);
+            }
+            let (c, s) = cs(2 * n - x);
+            return (-c, s);
+        }
+        x = 8 * n - x;
+        if x < 2 * n {
+            if x < n {
+                let (c, s) = cs(x);
+                return (c, -s);
+            }
+            let (c, s) = cs(2 * n - x);
+            return (s, -c);
+        }
+        x -= 2 * n;
+        if x < n {
+            let (c, s) = cs(x);
+            return (-s, -c);
+        }
+        let (c, s) = cs(2 * n - x);
+        (-c, -s)
+    }
+
+    fn new(n: usize) -> UnityRoots {
+        let ang = 0.25 * std::f64::consts::PI / n as f64;
+        let nval = (n + 2) / 2;
+        let mut shift = 1;
+        while (1usize << shift) * (1usize << shift) < nval {
+            shift += 1;
+        }
+        let mask = (1usize << shift) - 1;
+        let mut v1 = vec![(1.0, 0.0); mask + 1];
+        for (i, v) in v1.iter_mut().enumerate().skip(1) {
+            *v = UnityRoots::calc(i, n, ang);
+        }
+        let mut v2 = vec![(1.0, 0.0); (nval + mask) / (mask + 1)];
+        for (i, v) in v2.iter_mut().enumerate().skip(1) {
+            *v = UnityRoots::calc(i * (mask + 1), n, ang);
+        }
+        UnityRoots { n, mask, shift, v1, v2 }
+    }
+
+    fn get(&self, idx: usize) -> (f32, f32) {
+        let (i, conj) = if 2 * idx <= self.n { (idx, false) } else { (self.n - idx, true) };
+        let (a, b) = (self.v1[i & self.mask], self.v2[i >> self.shift]);
+        let re = a.0.mul_add(b.0, -(a.1 * b.1));
+        let im = a.1.mul_add(b.0, a.0 * b.1);
+        (re as f32, if conj { -(im as f32) } else { im as f32 })
+    }
+}
+
+/// One radix-4 or radix-2 forward pass (`rfftp4` / `rfftp2`).
+struct RealPass {
+    l1: usize,
+    ido: usize,
+    ip: usize,
+    wa: Vec<f32>,
+}
+
+impl RealPass {
+    fn new(l1: usize, ido: usize, ip: usize, roots: &UnityRoots) -> RealPass {
+        let rfct = roots.n / (ip * l1 * ido);
+        let mut wa = vec![0f32; (ip - 1) * (ido - 1)];
+        for j in 1..ip {
+            for i in 1..=(ido - 1) / 2 {
+                let (re, im) = roots.get(rfct * j * l1 * i);
+                wa[(j - 1) * (ido - 1) + 2 * i - 2] = re;
+                wa[(j - 1) * (ido - 1) + 2 * i - 1] = im;
+            }
+        }
+        RealPass { l1, ido, ip, wa }
+    }
+
+    fn run(&self, cc: &[Lanes], ch: &mut [Lanes]) {
+        let (l1, ido, ip) = (self.l1, self.ido, self.ip);
+        let c = |a: usize, b: usize, k: usize| a + ido * (b + l1 * k);
+        let h = |a: usize, b: usize, k: usize| a + ido * (b + ip * k);
+        let wa = |x: usize, i: usize| self.wa[i + x * (ido.max(1) - 1)];
+        if ip == 4 {
+            let hsqt2 = std::f64::consts::FRAC_1_SQRT_2 as f32;
+            for k in 0..l1 {
+                let tr1 = ladd(cc[c(0, k, 3)], cc[c(0, k, 1)]);
+                ch[h(0, 2, k)] = lsub(cc[c(0, k, 3)], cc[c(0, k, 1)]);
+                let tr2 = ladd(cc[c(0, k, 0)], cc[c(0, k, 2)]);
+                ch[h(ido - 1, 1, k)] = lsub(cc[c(0, k, 0)], cc[c(0, k, 2)]);
+                ch[h(0, 0, k)] = ladd(tr2, tr1);
+                ch[h(ido - 1, 3, k)] = lsub(tr2, tr1);
+            }
+            if ido & 1 == 0 {
+                for k in 0..l1 {
+                    // ti1 = -hsqt2 (CC1 + CC3), tr1 = hsqt2 (CC1 - CC3), each product fused into
+                    // both of its uses
+                    let s = ladd(cc[c(ido - 1, k, 1)], cc[c(ido - 1, k, 3)]);
+                    let d = lsub(cc[c(ido - 1, k, 1)], cc[c(ido - 1, k, 3)]);
+                    let (c0, c2) = (cc[c(ido - 1, k, 0)], cc[c(ido - 1, k, 2)]);
+                    ch[h(ido - 1, 0, k)] = lfma(d, hsqt2, c0);
+                    ch[h(ido - 1, 2, k)] = lfma(d, -hsqt2, c0);
+                    ch[h(0, 3, k)] = lfma(s, -hsqt2, c2);
+                    ch[h(0, 1, k)] = lfma(s, -hsqt2, lneg(c2));
+                }
+            }
+            if ido <= 2 {
+                return;
+            }
+            for k in 0..l1 {
+                let mut i = 2;
+                while i < ido {
+                    let ic = ido - i;
+                    let (cr2, ci2) = mulpm(wa(0, i - 2), wa(0, i - 1), cc[c(i - 1, k, 1)], cc[c(i, k, 1)]);
+                    let (cr3, ci3) = mulpm(wa(1, i - 2), wa(1, i - 1), cc[c(i - 1, k, 2)], cc[c(i, k, 2)]);
+                    let (cr4, ci4) = mulpm(wa(2, i - 2), wa(2, i - 1), cc[c(i - 1, k, 3)], cc[c(i, k, 3)]);
+                    let (tr1, tr4) = (ladd(cr4, cr2), lsub(cr4, cr2));
+                    let (ti1, ti4) = (ladd(ci2, ci4), lsub(ci2, ci4));
+                    let (tr2, tr3) = (ladd(cc[c(i - 1, k, 0)], cr3), lsub(cc[c(i - 1, k, 0)], cr3));
+                    let (ti2, ti3) = (ladd(cc[c(i, k, 0)], ci3), lsub(cc[c(i, k, 0)], ci3));
+                    ch[h(i - 1, 0, k)] = ladd(tr2, tr1);
+                    ch[h(ic - 1, 3, k)] = lsub(tr2, tr1);
+                    ch[h(i, 0, k)] = ladd(ti1, ti2);
+                    ch[h(ic, 3, k)] = lsub(ti1, ti2);
+                    ch[h(i - 1, 2, k)] = ladd(tr3, ti4);
+                    ch[h(ic - 1, 1, k)] = lsub(tr3, ti4);
+                    ch[h(i, 2, k)] = ladd(tr4, ti3);
+                    ch[h(ic, 1, k)] = lsub(tr4, ti3);
+                    i += 2;
+                }
+            }
+        } else {
+            for k in 0..l1 {
+                ch[h(0, 0, k)] = ladd(cc[c(0, k, 0)], cc[c(0, k, 1)]);
+                ch[h(ido - 1, 1, k)] = lsub(cc[c(0, k, 0)], cc[c(0, k, 1)]);
+            }
+            if ido & 1 == 0 {
+                for k in 0..l1 {
+                    ch[h(0, 1, k)] = lneg(cc[c(ido - 1, k, 1)]);
+                    ch[h(ido - 1, 0, k)] = cc[c(ido - 1, k, 0)];
+                }
+            }
+            if ido <= 2 {
+                return;
+            }
+            for k in 0..l1 {
+                let mut i = 2;
+                while i < ido {
+                    let ic = ido - i;
+                    let (tr2, ti2) = mulpm(wa(0, i - 2), wa(0, i - 1), cc[c(i - 1, k, 1)], cc[c(i, k, 1)]);
+                    ch[h(i - 1, 0, k)] = ladd(cc[c(i - 1, k, 0)], tr2);
+                    ch[h(ic - 1, 1, k)] = lsub(cc[c(i - 1, k, 0)], tr2);
+                    ch[h(i, 0, k)] = ladd(ti2, cc[c(i, k, 0)]);
+                    ch[h(ic, 1, k)] = lsub(ti2, cc[c(i, k, 0)]);
+                    i += 2;
+                }
+            }
+        }
+    }
+}
+
+/// The forward real FFT plan for one length (a power of two of at least 4).
+pub(crate) struct TfRealFft {
+    n: usize,
+    passes: Vec<RealPass>,
+}
+
+impl TfRealFft {
+    pub(crate) fn new(n: usize) -> TfRealFft {
+        // rfftpass::factorize: fours, then a two (moved to the front)
+        let mut factors = vec![];
+        let mut m = n;
+        while m & 3 == 0 {
+            factors.push(4);
+            m >>= 2;
+        }
+        if m & 1 == 0 {
+            m >>= 1;
+            factors.push(2);
+            let last = factors.len() - 1;
+            factors.swap(0, last);
+        }
+        assert!(m == 1, "TfRealFft: {n} is not a power of two");
+        let roots = UnityRoots::new(n);
+        let mut passes = vec![];
+        let mut l1 = 1;
+        for f in factors {
+            passes.push(RealPass::new(l1, n / (f * l1), f, &roots));
+            l1 *= f;
+        }
+        TfRealFft { n, passes }
+    }
+
+    /// Transforms four frames at once (one per lane) in place, using `tmp` (n lanes) as the
+    /// second buffer. The result is FFTPACK's half-complex order: r0, r1, i1, ..., r(n/2).
+    pub(crate) fn run4(&self, data: &mut [Lanes], tmp: &mut [Lanes]) {
+        let (mut a, mut b) = (&mut data[..self.n], &mut tmp[..self.n]);
+        let mut in_tmp = false;
+        for p in self.passes.iter().rev() {
+            p.run(a, b);
+            std::mem::swap(&mut a, &mut b);
+            in_tmp = !in_tmp;
+        }
+        if in_tmp {
+            // the result is in `a`, which is `tmp`
+            b.copy_from_slice(a);
+        }
     }
 }
 
@@ -733,42 +1372,68 @@ mod eigen_probe {
     #[ignore]
     fn eigen_kernels_against_tensorflow() {
         let Ok(dir) = std::env::var("PREPDECK_HP_OPS") else { return };
-        let x = read_f32(&format!("{dir}/ops_x.f32"));
-        let n = x.len();
-        let report = |name: &str, want: &[f32], packet: fn(f32) -> f32, scalar: fn(f32) -> f32| {
-            let bad = x.iter().zip(want).enumerate().filter(|(i, (&a, &w))| (if *i < n & !3 { packet(a) } else { scalar(a) }).to_bits() != w.to_bits()).count();
-            eprintln!("  {name}: {bad} of {n} differ");
-        };
-        report("tanh", &read_f32(&format!("{dir}/ops_tanh.f32")), super::tf_tanh_packet, super::tf_tanh_scalar);
-        report("sigmoid", &read_f32(&format!("{dir}/ops_sig.f32")), super::tf_sigmoid_packet, super::tf_sigmoid_scalar);
-        // RFFT / ComplexAbs on windowed frames (fr<n>.f32: 600 frames; rfft<n>.f32 complex,
-        // rfa<n>.f32 magnitudes, from rbops RFFT / RFFTAbs)
+        if std::fs::metadata(format!("{dir}/ops_x.f32")).is_ok() {
+            let x = read_f32(&format!("{dir}/ops_x.f32"));
+            let n = x.len();
+            let report = |name: &str, want: &[f32], packet: fn(f32) -> f32, scalar: fn(f32) -> f32| {
+                let bad = x.iter().zip(want).enumerate().filter(|(i, (&a, &w))| (if *i < n & !3 { packet(a) } else { scalar(a) }).to_bits() != w.to_bits()).count();
+                eprintln!("  {name}: {bad} of {n} differ");
+            };
+            report("tanh", &read_f32(&format!("{dir}/ops_tanh.f32")), super::tf_tanh_packet, super::tf_tanh_scalar);
+            report("sigmoid", &read_f32(&format!("{dir}/ops_sig.f32")), super::tf_sigmoid_packet, super::tf_sigmoid_scalar);
+        }
+        // RFFT / ComplexAbs on windowed frames (fr<n>.f32; rfft<n>.f32 complex, rfa<n>.f32
+        // magnitudes, from rbops RFFT / RFFTAbs) against TfRealFft
         for size in [1024usize, 2048, 4096] {
             let Ok(_) = std::fs::metadata(format!("{dir}/fr{size}.f32")) else { continue };
             let fr = read_f32(&format!("{dir}/fr{size}.f32"));
             let tc = read_f32(&format!("{dir}/rfft{size}.f32"));
             let ta = read_f32(&format!("{dir}/rfa{size}.f32"));
             let bins = size / 2 + 1;
-            let mut planner = rustfft::FftPlanner::<f32>::new();
-            let fft = planner.plan_fft_forward(size);
+            let fft = super::TfRealFft::new(size);
+            let (mut buf, mut tmp) = (vec![[0f32; 4]; size], vec![[0f32; 4]; size]);
             let (mut re_bad, mut abs_bad, mut hyp_bad, mut worst) = (0usize, 0usize, 0usize, 0f32);
-            for f in 0..fr.len() / size {
-                let mut buf: Vec<rustfft::num_complex::Complex<f32>> = fr[f * size..(f + 1) * size].iter().map(|&v| rustfft::num_complex::Complex::new(v, 0.0)).collect();
-                fft.process(&mut buf);
-                for b in 0..bins {
-                    let (r, i) = (tc[2 * (f * bins + b)], tc[2 * (f * bins + b) + 1]);
-                    re_bad += (buf[b].re.to_bits() != r.to_bits() || buf[b].im.to_bits() != i.to_bits()) as usize;
-                    let m = buf[b].re.hypot(buf[b].im);
-                    let w = ta[f * bins + b];
-                    abs_bad += (m.to_bits() != w.to_bits()) as usize;
-                    hyp_bad += (r.hypot(i).to_bits() != w.to_bits()) as usize;
-                    worst = worst.max((m - w).abs() / w.max(1e-12));
+            let nf = fr.len() / size;
+            for f0 in (0..nf).step_by(4) {
+                for (i, c) in buf.iter_mut().enumerate() {
+                    for (l, v) in c.iter_mut().enumerate() {
+                        *v = if f0 + l < nf { fr[(f0 + l) * size + i] } else { 0.0 };
+                    }
+                }
+                fft.run4(&mut buf, &mut tmp);
+                for l in 0..4.min(nf - f0) {
+                    let f = f0 + l;
+                    for b in 0..bins {
+                        let (pr, pi) = if b == 0 { (buf[0][l], 0.0) } else if b == size / 2 { (buf[size - 1][l], 0.0) } else { (buf[2 * b - 1][l], buf[2 * b][l]) };
+                        let (r, i) = (tc[2 * (f * bins + b)], tc[2 * (f * bins + b) + 1]);
+                        re_bad += (pr.to_bits() != r.to_bits() || pi.to_bits() != i.to_bits()) as usize;
+                        let m = if b == 0 || b == size / 2 { pr.abs() } else { pr.hypot(pi) };
+                        let w = ta[f * bins + b];
+                        abs_bad += (m.to_bits() != w.to_bits()) as usize;
+                        hyp_bad += (r.hypot(i).to_bits() != w.to_bits()) as usize;
+                        worst = worst.max((m - w).abs() / w.max(1e-12));
+                    }
                 }
             }
-            let tot = fr.len() / size * bins;
+            let tot = nf * bins;
             eprintln!("  rfft {size}: {tot} bins, complex differs {re_bad}, magnitude differs {abs_bad} (worst rel {worst:.2e}); hypotf of TF's complex vs TF's ComplexAbs differs {hyp_bad}");
         }
+        // the filterbank MatMul (mag<2 bins>.f32 frames x bins, fb<bins>.f32, mm<2 bins>.f32 from
+        // rbops MatMul with the default thread count)
+        for bins in [512usize, 1024, 2048] {
+            let (Ok(mag), Ok(fb), Ok(want)) = (std::fs::read(format!("{dir}/mag{}.f32", 2 * bins)), std::fs::read(format!("{dir}/fb{bins}.f32")), std::fs::read(format!("{dir}/mm{}.f32", 2 * bins))) else { continue };
+            let f = |b: Vec<u8>| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+            let (mag, fb, want) = (f(mag), f(fb), f(want));
+            let bank = super::bank_from_matrix(&fb, bins);
+            let mut out = vec![0f32; want.len()];
+            super::filterbank_product(&mag, bins, &bank, &mut out, super::tf_threads());
+            let bad = out.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            eprintln!("  filterbank {bins} bins: {} frames, {bad} of {} outputs differ", mag.len() / bins, want.len());
+        }
         for (name, xs, ys, f) in [("cos", "ops_cosx", "ops_cos", super::tf_cos_packet as fn(f32) -> f32), ("log", "ops_logx", "ops_log", super::tf_log_packet)] {
+            if std::fs::metadata(format!("{dir}/{xs}.f32")).is_err() {
+                continue;
+            }
             let x = read_f32(&format!("{dir}/{xs}.f32"));
             let want = read_f32(&format!("{dir}/{ys}.f32"));
             let bad = want.iter().zip(&x).filter(|(w, a)| f(**a).to_bits() != w.to_bits()).count();

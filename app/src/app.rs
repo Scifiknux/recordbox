@@ -708,7 +708,9 @@ mod related_tests {
 
 /// Two grids describe the same beats (same anchors within 1 ms and 0.01 BPM).
 pub fn grids_match(a: &BeatGrid, b: &BeatGrid) -> bool {
-    a.anchors.len() == b.anchors.len() && a.anchors.iter().zip(&b.anchors).all(|(x, y)| (x.time - y.time).abs() < 0.001 && (x.bpm - y.bpm).abs() < 0.01 && x.beat == y.beat)
+    // Cached analysis sections can otherwise replace a newly analysed
+    // beat list with the same anchors but different fractions or length.
+    a.current_list() == b.current_list() && a.anchors.len() == b.anchors.len() && a.anchors.iter().zip(&b.anchors).all(|(x, y)| (x.time - y.time).abs() < 0.001 && (x.bpm - y.bpm).abs() < 0.01 && x.beat == y.beat)
 }
 
 pub fn key_distance(a: i32, b: i32) -> Option<i32> {

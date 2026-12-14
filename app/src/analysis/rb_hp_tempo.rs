@@ -295,12 +295,12 @@ mod tests {
 }
 
 #[cfg(test)]
-mod oracle_tests {
+pub(crate) mod oracle_tests {
     use super::*;
 
     /// The oracle dumps of the tempo-change corpus (`scratch/o4/<name>.m<mode>.txt`, written by
     /// `scripts/orun4.py` with rbhp): every one whose analysis took the tempo-change path.
-    fn hendou_dumps() -> Vec<(String, super::super::stage_tests::Dump)> {
+    pub(crate) fn hendou_dumps() -> Vec<(String, super::super::stage_tests::Dump)> {
         let Ok(dir) = std::env::var("PREPDECK_HP_ORACLE") else { return vec![] };
         let only: Vec<String> = std::env::var("PREPDECK_HP_ONLY").map(|v| v.split(',').map(|s| s.to_string()).collect()).unwrap_or_default();
         let mut v: Vec<(String, super::super::stage_tests::Dump)> = std::fs::read_dir(&dir)
