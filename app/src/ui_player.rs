@@ -351,15 +351,14 @@ pub fn wave_bars(mode: u8, v: [u8; 4]) -> Vec<(f32, Color32)> {
 pub(crate) fn draw_overview(app: &mut App, ui: &mut Ui, r: Rect, pos: f64) {
     let p = ui.painter().clone();
     let dur = app.deck.duration.max(0.001);
-    // Measured from the original: baseline 30 pt below the top (the top 11 pt hold the hot cue
-    // letters), bars up to 24 pt tall, a 3 pt progress frame from 3 pt under the baseline and
-    // white minute ticks from 8 to 10 pt under it.
+    // Baseline 30 pt below the top. The 25-row image includes an
+    // empty final row. Its display area starts two points down.
     let base = r.min.y + 30.0;
-    let full_h = 24.0;
+    let full_h = 29.0 * 24.0 / 25.0;
     // The overview always shows the whole mix, as in rekordbox: only the enlarged waveform
     // follows the parts that sound.
     if let Some(w) = app.deck.wave.as_ref() {
-        crate::ui_wave::overview(&p, &app.deck, w, app.prefs.wave_color, r.min.x - 0.5, r.width() + 0.5, base - 0.5, full_h, (pos / dur) as f32);
+        crate::ui_wave::overview(&p, &app.deck, w, app.prefs.wave_color, r.min.x - 0.5, r.width() + 0.5, r.min.y + 2.0 + full_h, full_h, (pos / dur) as f32);
     } else if app.deck.track.is_some() {
         p.text(r.center(), Align2::CENTER_CENTER, "Analyzing…", FontId::proportional(11.0), DIM.c());
     }
@@ -500,8 +499,23 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
     let span = crate::ui_perf_layouts::span(app).unwrap_or_else(|| f64::from(app.prefs.export_zoom()));
     let span = crate::ui_feel::zoom_span(ui, r, span);
     // (The deck's tempo scales it: `wave_drag::tempo_scale`.)
-    let px_per_s = r.width() as f64 / (span * crate::wave_drag::tempo_scale(app));
+    // The single player's renderer takes its width from the viewport.
+    // The playhead is drawn on the centre pixel of the one-point overlay.
+    let single = !app.performance() && !half_mode;
+    let width = if single { r.width() - 1. } else { r.width() };
+    let px_per_s = f64::from(width.max(1.)) / (span * crate::wave_drag::tempo_scale(app));
     let cx = r.center().x + cx_off;
+    let smooth = app.performance() || app.playing() || app.deck.drag_origin.is_some();
+    let offset = if smooth { pos * px_per_s } else { ((pos * 1000.).trunc() * px_per_s / 1000.).trunc() };
+    let zero = f64::from(cx - if single { 0.5 } else { 0. }) - offset;
+    let beat_x = |t: f64| {
+        if smooth || !single {
+            (cx - 0.5 + ((t - pos) * px_per_s) as f32).round() + 0.5
+        } else {
+            // WidgetWaveView::calcImageTopPosition and drawBackgroundBeatGridGL.
+            (zero + (t * 1000.).trunc() * px_per_s / 1000.).floor() as f32 + 0.5
+        }
+    };
     let t_of = |x: f32| pos + (x - cx) as f64 / px_per_s;
     app.deck.detail_map = Some((r, pos, px_per_s));
     let x_of = |t: f64| cx + ((t - pos) * px_per_s) as f32;
@@ -539,7 +553,7 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
             if half_mode && b.beat == 1 {
                 continue;
             }
-            let x = (x_of(b.time) - 0.5).round() + 0.5;
+            let x = beat_x(b.time);
             p.line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(1.0_f32, hex(0x4C4C4C)));
         }
     }
@@ -555,24 +569,14 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
         } else if app.performance() {
             r.height() + 3.5 - 42.0
         } else {
-            // The Export player has 24 pt around this beat rectangle.
-            // The full-height image leaves 42 pt for the two label rows.
-            r.height() + 24.0 - 42.0
+            // PlayerWaveView removes two points from the panel and
+            // keeps 42 pt inside the full image for labels and markers.
+            r.height() + 23.0 - 42.0
         };
-        // The single-player image is clipped to the underlying container.
-        // Its beat overlay and cursor include the extra point at the right.
-        let wave_pps = if app.performance() || half_mode {
-            px_per_s
-        } else {
-            px_per_s * f64::from((r.width() - 1.).max(1.)) / f64::from(r.width().max(1.))
-        };
-        let offset = pos * wave_pps;
-        let smooth = app.performance() || app.playing() || app.deck.drag_origin.is_some();
         detail.paint(&p, crate::ui_wave::Lane {
             range: r.min.x..r.max.x,
             baseline: if half_wave { fy(r.max.y) } else { mid },
-            vertical: false, half: half_wave, down: flip, full, duration: dur, pps: wave_pps,
-            zero: f64::from(cx) - if smooth { offset } else { offset.trunc() },
+            vertical: false, half: half_wave, down: flip, full, duration: dur, pps: px_per_s, zero,
         });
     } else if app.deck.track.is_some() {
         p.text(r.center() + vec2(60.0, 0.0), Align2::LEFT_CENTER, if app.deck.loading.is_some() { "Loading…" } else { "Analyzing…" }, FontId::proportional(12.0), fixed(0x969696).c());
@@ -627,13 +631,13 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
     let i0 = app.deck.beats.partition_point(|b| b.time < tl);
     for b in app.deck.beats[i0..].iter().take_while(|b| b.time <= tr) {
         // Lines sit on whole points so that they stay 1 pt wide.
-        let x = (x_of(b.time) - 0.5).round() + 0.5;
+        let x = beat_x(b.time);
         if half_mode {
             // Marks along this deck's outer edge only; the lines run to the shared middle.
             if b.beat == 1 {
                 crate::icons_player::bar_cap(&p, x, fy(r.min.y), dir, BAR_RED);
                 if app.deck.wave.is_some() {
-                    p.rect_filled(Rect::from_two_pos(pos2(x - 0.5, fy(r.min.y + 4.0)), pos2(x + 0.5, fy(r.max.y))), 0.0, ON_ACCENT);
+                    crate::ui_wave::downbeat(&p, Rect::from_two_pos(pos2(x - 0.5, fy(r.min.y + 4.0)), pos2(x + 0.5, fy(r.max.y))), false);
                 }
             } else {
                 crate::icons_player::beat_cap(&p, x, fy(r.min.y), dir, hex(0x7C7C7C));
@@ -660,7 +664,7 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
             // Bar: red 5 × 4 pt triangles at both ends, a white line between them.
             crate::icons_player::bar_cap(&p, x, r.min.y, 1.0, BAR_RED);
             crate::icons_player::bar_cap(&p, x, r.max.y, -1.0, BAR_RED);
-            p.rect_filled(Rect::from_min_max(pos2(x - 0.5, r.min.y + 5.0), pos2(x + 0.5, r.max.y - 5.0)), 0.0, ON_ACCENT);
+            crate::ui_wave::downbeat(&p, Rect::from_min_max(pos2(x - 0.5, r.min.y + 5.0), pos2(x + 0.5, r.max.y - 5.0)), false);
         } else {
             // Beat: a 3 pt grey wedge with a 4 pt stem at both ends.
             crate::icons_player::beat_cap(&p, x, r.min.y, 1.0, hex(0x7C7C7C));
@@ -778,8 +782,9 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
                     app.deck.cue_drag = Some((id, app.deck.cues.clone(), t_of(pp.x) - start));
                 }
                 None => {
-                    app.deck.drag_origin = Some((pp.map(|p| p.x).unwrap_or(cx), pos));
-                    crate::wave_drag::start(app);
+                    let down = pp.map(|p| p.x).unwrap_or(cx);
+                    let now = resp.interact_pointer_pos().map_or(down, |p| p.x);
+                    crate::wave_drag::start(app, down, pos, now, resp.drag_delta().x);
                 }
             }
         }

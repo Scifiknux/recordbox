@@ -14,8 +14,17 @@ pub(crate) use overview::overview;
 type Layers = [(f32, Color32); 3];
 const BLANK: (f32, Color32) = (0., Color32::TRANSPARENT);
 
-// Native vertex colours after the Metal display transform. Sampled
-// in sRGB on the enlarged waveform in the Export reference.
+/// The downbeat has a white stroke and a black stroke of equal width
+/// immediately after it, even across the brightest part of the wave.
+pub(crate) fn downbeat(p: &eframe::egui::Painter, white: eframe::egui::Rect, vertical: bool) {
+    use eframe::egui::vec2;
+    let offset = if vertical { vec2(0., white.height()) } else { vec2(white.width(), 0.) };
+    p.rect_filled(white, 0., Color32::WHITE);
+    p.rect_filled(white.translate(offset), 0., Color32::BLACK);
+}
+
+// Approximate the reduced Export palette for cached 150 Hz files
+// while the player's full list of vertices is still being built.
 fn display([r, g, b]: [u8; 3]) -> Color32 {
     match [r, g, b] {
         [0, 85, 225] => Color32::from_rgb(0, 78, 224),

@@ -1423,7 +1423,7 @@ pub(crate) fn draw_detail_vertical(app: &mut App, ui: &mut Ui, lane: Rect, pos: 
             cap(&p, xl, y, 1.0, BAR_RED, true);
             cap(&p, xr, y, -1.0, BAR_RED, true);
             if app.deck.wave.is_some() {
-                p.rect_filled(Rect::from_min_max(pos2(xl + 5.0, y - 0.5), pos2(xr - 5.0, y + 0.5)), 0.0, ON_ACCENT);
+                crate::ui_wave::downbeat(&p, Rect::from_min_max(pos2(xl + 5.0, y - 0.5), pos2(xr - 5.0, y + 0.5)), true);
             }
         } else {
             cap(&p, xl, y, 1.0, gy(0x7C7C7C), false);
@@ -1517,8 +1517,9 @@ pub(crate) fn draw_detail_vertical(app: &mut App, ui: &mut Ui, lane: Rect, pos: 
             let start = app.deck.cues.iter().find(|c| c.id == id).map(|c| c.start).unwrap_or(0.0);
             app.deck.cue_drag = Some((id, app.deck.cues.clone(), t_of(pp.y) - start));
         } else {
-            app.deck.drag_origin = Some((pp.map(|p| p.y).unwrap_or(cy), pos));
-            crate::wave_drag::start(app);
+            let down = pp.map(|p| p.y).unwrap_or(cy);
+            let now = resp.interact_pointer_pos().map_or(down, |p| p.y);
+            crate::wave_drag::start(app, down, pos, now, resp.drag_delta().y);
         }
     }
     if let Some((id, _, grab)) = app.deck.cue_drag.clone() {

@@ -104,16 +104,20 @@ impl Detail<'_> {
             };
             let start = lane.range.start as f64;
             let end = lane.range.end as f64;
-            let first = ((start - lane.zero) / width).floor().max(0.) as usize;
+            let first = (((start - lane.zero) / width).floor().max(0.) as usize).saturating_sub(1);
             let last = (((end - lane.zero) / width).ceil().max(0.) as usize)
                 .min(z.len().div_ceil(zoom::TILE_MS));
-            let pitch = width / zoom::TILE_MS.div_ceil(zoom::TILE_MS.div_ceil(target)) as f64;
+            let group = zoom::TILE_MS.div_ceil(target);
+            let pitch = width / zoom::TILE_MS.div_ceil(group) as f64;
             for tile in first..last {
                 let x = lane.zero + tile as f64 * width;
                 let data = z.tile(tile, target, style);
                 for (i, col) in data.iter().enumerate() {
-                    let left = (x + i as f64 * pitch).max(start);
-                    let right = (x + (i + 1) as f64 * pitch).min(end);
+                    // Metal draws each line from the column centre to
+                    // 1.5 pitches beyond it. Adjacent columns overlap.
+                    let centre = x + (i as f64 + 0.5) * pitch;
+                    let left = centre.max(start);
+                    let right = (centre + 1.5 * pitch).min(end);
                     if right > left {
                         for &layer in col {
                             lane.colour(&mut mesh, left as f32, right as f32, layer);

@@ -10,12 +10,24 @@
 
 use crate::app::App;
 
-/// The button went down on the waveform body.
-pub fn start(app: &mut App) {
+/// A drag was recognised on the waveform body. The deck kept playing while
+/// egui distinguished a drag from a click. Don't replay all that pointer
+/// travel as one fast scratch. Keep the full displacement for a paused deck
+/// or an Export seek, where the press is the absolute anchor.
+pub fn start(app: &mut App, down: f32, pos: f64, now: f32, delta: f32) {
     if scratching(app) {
         app.deck.x.dk.wave_held = true;
         app.jog_touch(true);
+        let current = app.pos();
+        app.deck.drag_origin = Some((scratch_origin(down, now, delta), current));
+        crate::ui_feel::hold_pos(app, current);
+    } else {
+        app.deck.drag_origin = Some((down, pos));
     }
+}
+
+fn scratch_origin(down: f32, now: f32, delta: f32) -> f32 {
+    (now - delta).clamp(down.min(now), down.max(now))
 }
 
 fn scratching(app: &App) -> bool {
@@ -40,16 +52,28 @@ pub fn to(app: &mut App, t: f64, dt: f64) -> f64 {
 pub(crate) fn move_record(s: &mut crate::audio::PlayState, before: f64, t: f64, dt: f64) {
     let Some(audio) = &s.audio else { return };
     let sr = f64::from(audio.sr);
-    // The audio applies a speed one buffer late. Correcting the entire
-    // error at once would swing the speed back and forth.
+    // CoreAudio may consume a whole block or none between two display
+    // updates. Track the middle of that interval rather than its start.
+    // React immediately to stops and reversals, but average successive
+    // same-direction speeds to avoid a lurch on a long/short frame pair.
     let dt = dt.clamp(1.0 / 500.0, 1.0 / 20.0);
+    let step = t - before;
     let behind = before - s.pos / sr;
-    let v = if t == before && behind.abs() < 0.003 { 0.0 } else { ((t - before) / dt + (0.25 * behind / dt).clamp(-2.0, 2.0)).clamp(-48.0, 48.0) };
+    let lead = (step * 0.7).clamp(-0.012, 0.012);
+    let mut v = if step == 0.0 && behind.abs() < 0.003 {
+        0.0
+    } else {
+        let correction = 0.5 * (behind + lead * 0.5) / dt;
+        (step / dt + correction.clamp(-2.0, 2.0)).clamp(-48.0, 48.0)
+    };
+    if let crate::deck::Jog::Speed(last) = s.dk.jog {
+        if s.dk.wave_left.is_finite() && last * step > 0. && v * step > 0. {
+            v = 0.5 * (v + last);
+        }
+    }
     s.dk.jog = crate::deck::Jog::Speed(v);
-    // A callback can straddle two display updates. Allow half a step of
-    // travel past the hand (at most 12 ms), then hold there even if the
-    // UI stalls. A still pointer has no such allowance.
-    let lead = ((t - before) * 0.5).clamp(-0.012, 0.012);
+    // Stop within a fraction of a step (at most 12 ms) even if the UI
+    // stalls. A still pointer has no such allowance.
     s.dk.wave_left = (t + lead) * sr - s.pos;
 }
 
@@ -88,7 +112,20 @@ fn scale_for(bpm: f64, speed: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::scale_for;
+    use super::{scale_for, scratch_origin};
+
+    #[test]
+    fn playing_scratch_starts_with_only_the_recognised_step() {
+        for d in [-1., 1.] {
+            let now = 100. + 9. * d;
+            assert_eq!(now - scratch_origin(100., now, 3. * d), 3. * d);
+            // A single fast movement can cover the whole distance. A move
+            // into the widget before the press must never count towards it.
+            assert_eq!(scratch_origin(100., now, 9. * d), 100.);
+            assert_eq!(scratch_origin(100., now, 19. * d), 100.);
+            assert_eq!(scratch_origin(100., now, 0.), now);
+        }
+    }
 
     #[test]
     fn two_decks_at_the_same_bpm_have_the_same_beat_spacing() {
