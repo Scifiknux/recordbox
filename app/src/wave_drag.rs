@@ -67,15 +67,27 @@ pub(crate) fn move_record(s: &mut crate::audio::PlayState, step: f64, t: f64, dt
     // movement in the audio thread. Otherwise a long then a short frame
     // can give a constant pointer drag two very different speeds.
     let dt = dt.clamp(1.0 / 500.0, 1.0 / 20.0);
-    let first = !s.dk.wave_left.is_finite();
-    let dt = if first { dt } else { 0.6 * dt + 0.4 * s.dk.wave_dt };
+    let first = !s.dk.wave_left.is_finite() || s.dk.wave_dt <= 0.;
+    // A missed refresh is often followed by two close reports. Limit
+    // the influence of any one interval rather than interpreting that
+    // pair as a sudden braking and acceleration of the hand. A real
+    // change of direction or pointer displacement still applies at once.
+    let dt = if first {
+        dt
+    } else {
+        let prev = s.dk.wave_dt;
+        0.6 * dt.clamp(0.75 * prev, 1.25 * prev) + 0.4 * prev
+    };
     s.dk.wave_dt = dt;
     let behind = t - step - s.pos / sr;
     // One part of the first step is accounted for by the new position.
     // The other three parts let the sound follow the hand between calls.
     let lead = (0.75 * step).clamp(-0.016, 0.016);
-    let mut v = if step == 0.0 && behind.abs() < 0.003 {
-        0.0
+    let mut v = if step == 0. {
+        // Once the hand stops, finish the remaining fraction of the
+        // movement across a buffer. Do not leave the sound a few ms
+        // away from the displayed cue through the rest of the hold.
+        if behind.abs() * sr < 0.5 { 0. } else { (behind / dt).clamp(-2., 2.) }
     } else {
         let correction = if first { 0. } else { (0.5 * behind + lead / 3.) / dt };
         // WidgetWaveView::mouseDrag clamps the platter speed in both directions.

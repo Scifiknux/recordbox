@@ -2004,9 +2004,39 @@ mod tests {
                         for _ in 0..10 {
                             render_deck(&mut s, &mut out, 2, rate);
                         }
-                        assert!((position(&s) - target).abs() < 0.0031);
+                        assert!((position(&s) - target).abs() < 1. / SR as f64);
                         assert!((position(&s) - at).abs() < 0.0001);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn waveform_delayed_redraw_followed_by_two_close_updates() {
+        // Export, default scale. One long frame followed by two close
+        // pointer reports. One audio block ran just before the second
+        // report. The overly slow speed after the delay left a 29 ms gap.
+        for dir in [-1., 1.] {
+            for rate in [44100, 48000] {
+                let mut s = dc_deck(SR as usize * 4);
+                let step = dir * 3. / 152.25;
+                s.pos = 2. * SR as f64;
+                s.dk.jog = Jog::Touch;
+                let mut block = [0.; 2 * 512];
+                let mut target = 2. + step * 0.25;
+                for dt in [0.007893, 0.009186, 0.008489, 0.007520] {
+                    crate::wave_drag::move_record(&mut s, step, target, dt);
+                    render_deck(&mut s, &mut block, 2, rate);
+                    target += step;
+                }
+                crate::wave_drag::move_record(&mut s, step, target, 0.016831);
+                render_deck(&mut s, &mut block, 2, rate);
+                for dt in [0.002242, 0.006153] {
+                    target += step;
+                    crate::wave_drag::move_record(&mut s, step, target, dt);
+                    let gap = (target - s.pos / SR as f64).abs();
+                    assert!(gap < 0.025, "{rate} Hz after {dt} s, gap {} ms", gap * 1000.);
                 }
             }
         }

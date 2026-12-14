@@ -204,35 +204,38 @@ pub fn waveform(mono: &[f32], sr: f64) -> Waveform {
     let mut hp2 = Biquad::new("hp", HIGH_CUT, 0.707, sr, 0.0);
     let mut mh = Biquad::new("hp", LOW_CUT, 0.707, sr, 0.0);
     let mut ml = Biquad::new("lp", HIGH_CUT, 0.707, sr, 0.0);
-    let mut peak = vec![[0f32; 4]; n];
-    let mut sq = vec![[0f64; 4]; n];
-    let mut cnt = vec![0u32; n];
-    for (i, &x) in mono.iter().enumerate() {
-        let x = x as f64;
-        let lo = lp2.run(lp1.run(x));
-        let hi = hp2.run(hp1.run(x));
-        let mi = ml.run(mh.run(x));
-        let fi = ((i as f64) / hop) as usize;
-        if fi >= n {
-            break;
+    // Keep just the current column's peaks and sums. The six filters
+    // retain their history across the column boundaries.
+    let mut start = 0;
+    let mut frames = Vec::with_capacity(n);
+    for i in 1..=n {
+        // Locate the first sample in the next column. Reapply the
+        // original division at the boundary for fractional hops.
+        let mut end = ((i as f64 * hop) as usize).min(mono.len());
+        if end < mono.len() && (end as f64) / hop < i as f64 {
+            end += 1;
         }
-        for (k, v) in [x, lo, mi, hi].iter().enumerate() {
-            peak[fi][k] = peak[fi][k].max(v.abs() as f32);
-            sq[fi][k] += v * v;
-        }
-        cnt[fi] += 1;
-    }
-    let frames = (0..n)
-        .map(|i| {
-            let mut o = [0u8; 8];
-            for k in 0..4 {
-                o[k] = (peak[i][k].min(1.0) * 255.0).round() as u8;
-                let rms = (sq[i][k] / cnt[i].max(1) as f64).sqrt();
-                o[4 + k] = (rms * 510.0).round().min(255.0) as u8;
+        let mut peak = [0f64; 4];
+        let mut sq = [0f64; 4];
+        for &x in &mono[start..end] {
+            let x = f64::from(x);
+            let lo = lp2.run(lp1.run(x));
+            let hi = hp2.run(hp1.run(x));
+            let mi = ml.run(mh.run(x));
+            for (k, v) in [x, lo, mi, hi].into_iter().enumerate() {
+                peak[k] = peak[k].max(v.abs());
+                sq[k] += v * v;
             }
-            o
-        })
-        .collect();
+        }
+        let mut o = [0u8; 8];
+        for k in 0..4 {
+            o[k] = ((peak[k] as f32).min(1.0) * 255.0).round() as u8;
+            let rms = (sq[k] / (end - start).max(1) as f64).sqrt();
+            o[4 + k] = (rms * 510.0).round().min(255.0) as u8;
+        }
+        frames.push(o);
+        start = end;
+    }
     Waveform { frames, measured: None }
 }
 
@@ -1162,6 +1165,46 @@ mod ground_truth {
 #[cfg(test)]
 mod edge_input_tests {
     use super::*;
+
+    #[test]
+    fn waveform_keeps_peaks_and_energy_across_columns_and_a_one_sample_tail() {
+        // Captured from the original per-sample accumulator. Adjacent
+        // impulses straddle a boundary with filter history on both sides.
+        for (sr, expected) in [
+            (44100, [
+                [255, 2, 38, 154, 37, 3, 10, 30],
+                [96, 1, 18, 172, 11, 1, 4, 20],
+                [64, 0, 2, 38, 128, 0, 3, 77],
+            ]),
+            (48000, [
+                [255, 2, 35, 160, 36, 2, 9, 30],
+                [96, 1, 16, 170, 11, 1, 4, 19],
+                [64, 0, 1, 40, 128, 0, 3, 80],
+            ]),
+        ] {
+            let n = sr / 150;
+            let mut pcm = vec![0.; 2 * n + 1];
+            pcm[0] = 1.;
+            pcm[n - 1] = -0.75;
+            pcm[n] = 0.375;
+            pcm[2 * n] = 0.25;
+            assert_eq!(waveform(&pcm, sr as f64).frames, expected);
+        }
+        assert!(waveform(&[], 44100.).frames.is_empty());
+    }
+
+    #[test]
+    fn waveform_fractional_boundary_uses_the_original_sample_clock() {
+        // Here 63 * hop rounds to an integer, but 34230 / hop is just
+        // under 63. An unconditional ceil would move the impulse right.
+        let mut pcm = vec![0.; 34232];
+        pcm[34230] = 1.;
+        let wave = waveform(&pcm, 81500.);
+        assert_eq!(&wave.frames[62..], &[
+            [255, 0, 2, 194, 22, 0, 0, 17],
+            [0, 0, 8, 105, 0, 0, 15, 211],
+        ]);
+    }
 
     fn dec(samples: Vec<f32>) -> Decoded {
         let n = samples.len() / 2;
