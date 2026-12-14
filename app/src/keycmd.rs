@@ -1082,7 +1082,6 @@ pub fn run(app: &mut App, ka: Ka, unit: u8, press: bool) {
             if let Some(k) = list.get(i as usize).copied() {
                 app.px.cfx_user = true;
                 app.px.cfx_kind = k;
-                app.px.cfx_param = app.px.fxx.cfx_params[k as usize % 9];
             }
         }
         StemFx(r) => {

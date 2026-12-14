@@ -461,7 +461,6 @@ pub fn apply(app: &mut App, hub: &Arc<Hub>, device: &str, m: M, deck: u8, n: u8,
                     } else {
                         app.px.cfx_user = true;
                         app.px.cfx_kind = k;
-                        app.px.cfx_param = app.px.fxx.cfx_params[k as usize % 9];
                     }
                 }
             }
@@ -762,9 +761,7 @@ pub fn apply(app: &mut App, hub: &Arc<Hub>, device: &str, m: M, deck: u8, n: u8,
         }
         M::CfxSub => {
             if let Some(p) = unit {
-                app.px.cfx_param = p;
-                let k = app.px.cfx_kind as usize % 9;
-                app.px.fxx.cfx_params[k] = p;
+                crate::ui_fx::set_cfx_param(app, p);
             }
         }
         M::FxMomentary(u, s, ch) => {

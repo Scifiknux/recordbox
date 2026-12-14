@@ -2576,8 +2576,8 @@ mod tests {
     /// Rewriting a rekordbox-made export.pdb keeps every track's unmanaged bytes and strings.
     #[test]
     fn rewrite_keeps_unmanaged_track_fields() {
-        let p = dirs::home_dir().unwrap().join("Developer/rekordbox-rea/analysis/format-oracles/Holzhaus__rekordcrate/data/complete_export/demo_tracks/PIONEER/rekordbox/export.pdb");
-        let Ok(bytes) = std::fs::read(&p) else { return };
+        use crate::export::fixtures;
+        let Some(bytes) = fixtures::read(fixtures::DEMO_DB) else { return };
         let a = parse_pdb(bytes).unwrap();
         assert!(!a.tracks.is_empty());
         let b = parse_pdb(build_export_pdb(&a)).unwrap();
@@ -2599,8 +2599,8 @@ mod tests {
     /// rekordbox export row for row, byte for byte (rekordcrate's demo_tracks export).
     #[test]
     fn fixed_tables_match_a_real_rekordbox_export() {
-        let p = dirs::home_dir().unwrap().join("Developer/rekordbox-rea/analysis/format-oracles/Holzhaus__rekordcrate/data/complete_export/demo_tracks/PIONEER/rekordbox/export.pdb");
-        let Ok(bytes) = std::fs::read(&p) else { return };
+        use crate::export::fixtures;
+        let Some(bytes) = fixtures::read(fixtures::DEMO_DB) else { return };
         let real = pdb::Database::parse(bytes.clone()).unwrap();
         let ours = pdb::Database::parse(build_export_pdb(&parse_pdb(bytes).unwrap())).unwrap();
         for t in [6u32, 16, 17, 18, 19] {
@@ -2830,11 +2830,15 @@ mod tests {
 
     #[test]
     fn reads_real_rekordbox_export_if_available() {
-        let p = std::env::var("PREPDECK_FIXTURE_PDB").unwrap_or_default();
-        if p.is_empty() {
-            return;
-        }
-        let lib = parse_pdb(std::fs::read(p).unwrap()).unwrap();
+        use crate::export::fixtures;
+        let bytes = match std::env::var_os("PREPDECK_FIXTURE_PDB") {
+            Some(p) => std::fs::read(p).expect("read PREPDECK_FIXTURE_PDB"),
+            None => match fixtures::read(fixtures::OTHER_DB) {
+                Some(data) => data,
+                None => return,
+            }
+        };
+        let lib = parse_pdb(bytes).unwrap();
         assert!(!lib.tracks.is_empty());
         for t in lib.tracks.values() {
             assert!(t.file_path.starts_with("/Contents"));

@@ -399,15 +399,15 @@ impl App {
             let val = crate::midi_map::Val::On(down, if down { 127 } else { 0 });
             crate::midi::apply(app, &hub, "rbxtest-release", f, 0, val, false, 0);
         };
-        let pos = pos2(576.0, 42.0);
+        let pos = if frame >= 340 { pos2(696.0, 42.0) } else { pos2(576.0, 42.0) };
         match frame {
             140 => send(self, "FX1Assign1", true),
             150 => send(self, "FX1ReleaseFXOn", true),
             160 => keycmd::run(self, Ka::FxReleaseOn, 0, true),
             170 => send(self, "FX1ReleaseFXOn", false),
-            179 | 219 => raw.events.push(egui::Event::PointerMoved(pos)),
-            180 | 200 | 220 | 240 => raw.events.push(egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed: frame == 180 || frame == 220,
+            179 | 219 | 349 => raw.events.push(egui::Event::PointerMoved(pos)),
+            180 | 200 | 220 | 240 | 350 | 360 => raw.events.push(egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: matches!(frame, 180 | 220 | 350),
                 modifiers: egui::Modifiers::default(),
             }),
             190 => keycmd::run(self, Ka::FxReleaseOn, 0, false),
@@ -417,11 +417,20 @@ impl App {
             260 => send(self, "FX1ReleaseFXOn", false),
             270 => send(self, "FX1AssignMaster", true),
             280 => send(self, "FX1Assign2", true),
-            140..=299 if frame % 10 == 7 => {
+            300 => self.prefs.fx.effect.release_units = 1,
+            310 => send(self, "FX2ReleaseFXOn", true),
+            320 => send(self, "FX1ReleaseFXOn", true),
+            330 => send(self, "FX2ReleaseFXOn", false),
+            340 => send(self, "FX1ReleaseFXOn", false),
+            370 => send(self, "FX2ReleaseFXOn", true),
+            380 => self.prefs.fx.effect.release_units = 2,
+            390 => self.prefs.fx.effect.release_units = 1,
+            140..=399 if frame % 10 == 7 => {
                 if let Some(rack) = crate::fx::RACK.lock().as_ref() {
                     let p = &rack.units[0].params;
-                    eprintln!("releasecheck: {frame} held={} master={} ch1={} ch2={}", p.release.is_some(),
-                        p.assign[crate::fx::MASTER], p.assign[0], p.assign[1]);
+                    eprintln!("releasecheck: {frame} held={} master={} ch1={} ch2={} shared={} held2={}", p.release.is_some(),
+                        p.assign[crate::fx::MASTER], p.assign[0], p.assign[1], rack.master_release.is_some(),
+                        rack.units[1].params.release.is_some());
                 }
             }
             _ => {}

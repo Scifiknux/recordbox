@@ -219,6 +219,8 @@ pub struct FxExtra {
     /// CFX multi mode: an effect and an on/off per channel (decks 1 to 4, master, sampler).
     pub cfx_multi: bool,
     pub cfx_multi_kind: [u8; 6],
+    /// Multi mode's PARAM targets the last touched effect independently of USER.
+    cfx_focus: u8,
     pub cfx_multi_on: [bool; 6],
     /// PARAM of each CFX effect.
     pub cfx_params: [f32; 9],
@@ -229,8 +231,34 @@ pub struct FxExtra {
 
 impl Default for FxExtra {
     fn default() -> Self {
-        FxExtra { master_release: Default::default(), master_tempo: Default::default(), loaded: false, pending: None, cfx_multi: false, cfx_multi_kind: [0; 6], cfx_multi_on: [true; 6], cfx_params: [0.5; 9], pad: Default::default(), mfx: Default::default() }
+        FxExtra { master_release: Default::default(), master_tempo: Default::default(), loaded: false, pending: None, cfx_multi: false, cfx_multi_kind: [0; 6], cfx_focus: 0, cfx_multi_on: [true; 6], cfx_params: [0.5; 9], pad: Default::default(), mfx: Default::default() }
     }
+}
+
+impl FxExtra {
+    fn param_kind(&self, user: bool, kind: u8) -> u8 {
+        if self.cfx_multi {
+            self.cfx_focus
+        } else if user {
+            kind
+        } else {
+            crate::cfx::DEFAULT_LIST[0]
+        }
+    }
+
+    pub fn touch_colour(&mut self, channel: usize) {
+        if self.cfx_multi {
+            if let Some(k) = self.cfx_multi_kind.get(channel) {
+                self.cfx_focus = *k;
+            }
+        }
+    }
+}
+
+pub fn set_cfx_param(app: &mut App, value: f32) {
+    let x = &mut app.px.fxx;
+    let k = x.param_kind(app.px.cfx_user, app.px.cfx_kind);
+    x.cfx_params[k as usize] = value.clamp(0.0, 1.0);
 }
 
 fn cfx_ok(k: u8) -> u8 {
@@ -255,7 +283,7 @@ pub fn restore(app: &mut App, s: &FxSaved) {
     x.cfx_params = s.cfx.params.map(|p| if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.5 });
     app.px.cfx_user = s.cfx.user;
     app.px.cfx_kind = cfx_ok(s.cfx.user_fx);
-    app.px.cfx_param = x.cfx_params[(if app.px.cfx_user { app.px.cfx_kind } else { 0 }) as usize % 9];
+    x.cfx_focus = crate::cfx::DEFAULT_LIST[0];
 }
 
 /// The Sound Color FX of a channel (0..3 = decks 1 to 4, 4 = master, 5 = sampler): effect,
@@ -278,7 +306,8 @@ pub fn cfx_for(app: &App, ch: usize) -> (u8, f32, f32) {
         let k = x.cfx_multi_kind[ch.min(5)];
         (k, if x.cfx_multi_on[ch.min(5)] { color } else { 0.5 }, x.cfx_params[k as usize % 9])
     } else {
-        (if app.px.cfx_user { app.px.cfx_kind } else { 0 }, color, app.px.cfx_param)
+        let k = x.param_kind(app.px.cfx_user, app.px.cfx_kind);
+        (k, color, x.cfx_params[k as usize])
     }
 }
 
@@ -841,6 +870,7 @@ fn tempo_controls(ui: &mut Ui, tempo: &mut release::Tempo, u: usize, bl: Lay, ta
 fn color_knob(app: &mut App, ui: &mut Ui, kc: egui::Pos2, c: usize, rad: f32) {
     let v = if c == fx::SAMPLER { app.px.sampler.cfx_color } else { app.px.cfx_color[c] };
     if let Some(nv) = fx_knob_r(ui, kc, rad, ("cfxcolor", c), v, 0.5, true).0 {
+        app.px.fxx.touch_colour(c);
         let nv = if (nv - 0.5).abs() < 0.015 { 0.5 } else { nv };
         if c == fx::SAMPLER {
             app.px.sampler.cfx_color = nv;
@@ -878,7 +908,7 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
     if multi {
         // PARAM is the shown effect's... each effect keeps its own; the knob here sets the
         // one of the effect last touched (FILTER until then).
-        let pk = app.px.cfx_kind as usize % 9;
+        let pk = app.px.fxx.cfx_focus as usize;
         if let Some(v) = fx_knob_r(ui, param.center(), param_rad, "cfxparam", app.px.fxx.cfx_params[pk], 0.5, false).0 {
             app.px.fxx.cfx_params[pk] = v;
         }
@@ -898,7 +928,7 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
             p.text(er.center(), Align2::CENTER_CENTER, crate::cfx::name(kind), caps(9.0), WHITE.c());
             if eresp.clicked() {
                 app.px.fxx.cfx_multi_on[ch] = !on;
-                app.px.cfx_kind = kind;
+                app.px.fxx.touch_colour(ch);
             }
             let _ = eresp.on_hover_text("Turns the effect on/off.");
             let lr = c.list.shrink2(vec2(0.5, 0.0));
@@ -910,7 +940,7 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
                     let Some(kd) = kd else { continue };
                     if ui.selectable_label(kind == kd, name).clicked() {
                         app.px.fxx.cfx_multi_kind[ch] = kd;
-                        app.px.cfx_kind = kd;
+                        app.px.fxx.touch_colour(ch);
                         ui.memory_mut(|m| m.close_popup());
                     }
                 }
@@ -924,11 +954,9 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
     let [default_r, user_r] = row.choices();
     if choice(ui, default_r.shrink2(vec2(0.5, 0.0)), "cfxdefault", "DEFAULT", !user).clicked() {
         app.px.cfx_user = false;
-        app.px.cfx_param = app.px.fxx.cfx_params[crate::cfx::DEFAULT_LIST[0] as usize];
     }
     if choice(ui, user_r.shrink2(vec2(0.5, 0.0)), "cfxuser", "USER", user).clicked() {
         app.px.cfx_user = true;
-        app.px.cfx_param = app.px.fxx.cfx_params[app.px.cfx_kind as usize % 9];
     }
     // The effect: FILTER in DEFAULT; in USER a click lists the nine types.
     let kind = if user { app.px.cfx_kind } else { crate::cfx::DEFAULT_LIST[0] };
@@ -946,15 +974,12 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
                 let Some(kd) = kd else { continue };
                 if ui.selectable_label(kind == kd, name).clicked() {
                     app.px.cfx_kind = kd;
-                    // (Each effect keeps its own PARAM.)
-                    app.px.cfx_param = app.px.fxx.cfx_params[kd as usize % 9];
                     ui.memory_mut(|m| m.close_popup());
                 }
             }
         });
     }
-    if let Some(v) = fx_knob_r(ui, param.center(), param_rad, "cfxparam", app.px.cfx_param, 0.5, false).0 {
-        app.px.cfx_param = v;
+    if let Some(v) = fx_knob_r(ui, param.center(), param_rad, "cfxparam", app.px.fxx.cfx_params[kind as usize], 0.5, false).0 {
         app.px.fxx.cfx_params[kind as usize % 9] = v;
     }
     for (i, (label, ch)) in channels.into_iter().enumerate() {
@@ -1350,6 +1375,23 @@ mod tests {
                 assert!(m.units[1].left() + 248.0 < m.volume.left());
             }
         }
+    }
+
+    #[test]
+    fn multi_colour_does_not_replace_the_single_colour_or_its_parameter() {
+        let mut x = FxExtra::default();
+        x.cfx_params[..3].copy_from_slice(&[0.2, 0.8, 0.5]);
+        x.cfx_multi_kind[0] = 2;
+        x.cfx_multi = true;
+        x.touch_colour(0);
+        assert_eq!(x.param_kind(true, 1), 2);
+        let target = x.param_kind(true, 1) as usize;
+        x.cfx_params[target] = 0.7;
+        x.cfx_multi = false;
+        assert_eq!(x.cfx_params[x.param_kind(true, 1) as usize], 0.8);
+        assert_eq!(x.cfx_params[x.param_kind(false, 1) as usize], 0.2);
+        x.cfx_multi = true;
+        assert_eq!(x.cfx_params[x.param_kind(false, 1) as usize], 0.7);
     }
 
     #[test]

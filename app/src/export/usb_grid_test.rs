@@ -55,12 +55,50 @@ fn export_grid(grid: &BeatGrid, sr: u32, frames: usize) -> Written {
     run_export(req, &|_| {}, &AtomicBool::new(false)).unwrap();
     let lib = read_device(&root).unwrap();
     assert_eq!(lib.tracks.len(), 1);
-    let t = lib.tracks.values().next().unwrap();
+    let (&dev_id, t) = lib.tracks.iter().next().unwrap();
     let dat = root.join(t.analyze_path.trim_start_matches('/'));
     let entries = anlz::pqtz_entries(&anlz::read_sections(&dat)["PQTZ"]);
     let ext = anlz::read_sections(&dat.with_extension("EXT"));
-    let fractions = ext.get("PQT2").map(|sec| anlz::pqt2_fractions(sec)).unwrap_or_default();
+    let fractions = ext
+        .get("PQT2")
+        .map(|sec| anlz::pqt2_fractions(sec))
+        .unwrap_or_default();
     assert_eq!(entries.len(), fractions.len());
+    let imported = super::device_import::import_track(
+        &root,
+        &lib,
+        dev_id,
+        &dir.path().join("music"),
+        &dir.path().join("data"),
+        &dir.path().join("artwork"),
+    )
+    .unwrap();
+    if entries.is_empty() {
+        assert!(imported.grid.is_none());
+    } else {
+        let read = imported.grid.unwrap();
+        let beats = read.beats(frames as f64 / f64::from(sr) + 3.0);
+        assert_eq!(
+            beats.len(),
+            entries.len(),
+            "device import changed the beat count"
+        );
+        for (i, (b, &(num, tempo, ms))) in beats.iter().zip(&entries).enumerate() {
+            assert_eq!(
+                (u16::from(b.beat), (b.bpm * 100.0).round() as u16),
+                (num, tempo)
+            );
+            assert_eq!(
+                (b.time * 1e6).round() as u64,
+                u64::from(ms) * 1000 + u64::from(fractions[i]),
+                "device beat {i}"
+            );
+        }
+        let copied =
+            crate::rbimport::read_pqtz_grid(&imported.anlz_base.unwrap().with_extension("DAT"))
+                .unwrap();
+        assert!(crate::app::grids_match(&copied, &read));
+    }
     Written {
         entries,
         fractions,
@@ -68,11 +106,77 @@ fn export_grid(grid: &BeatGrid, sr: u32, frames: usize) -> Written {
     }
 }
 
+#[test]
+#[ignore = "requires PREPDECK_ANLZ_PAIRS"]
+fn import_complete_reference_grids() {
+    let paths: Vec<_> = super::fixtures::pairs()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(_, base)| std::path::Path::new(base).with_extension("DAT"))
+        .collect();
+    assert!(!paths.is_empty());
+    let mut times = vec![];
+    let mut grids = vec![];
+    for _ in 0..11 {
+        grids.clear();
+        let start = std::time::Instant::now();
+        for p in &paths {
+            grids.push(crate::rbimport::read_pqtz_grid(p).expect("read grid"));
+        }
+        times.push(start.elapsed().as_micros());
+    }
+    times.sort_unstable();
+    let (mut matched, mut total, mut parts, mut bytes) = (0, 0, 0, 0);
+    for (path, grid) in paths.iter().zip(&grids) {
+        let encoded = serde_json::to_vec(grid).unwrap();
+        bytes += encoded.len();
+        let stored: BeatGrid = serde_json::from_slice(&encoded).unwrap();
+        assert!(crate::app::grids_match(&stored, grid));
+        let entries = anlz::pqtz_entries(&anlz::read_sections(path)["PQTZ"]);
+        let ext = anlz::read_sections(&path.with_extension("EXT"));
+        let fractions = ext
+            .get("PQT2")
+            .map(|s| anlz::pqt2_fractions(s))
+            .unwrap_or_default();
+        parts += fractions.len();
+        total += entries.len();
+        let beats = stored.beats(f64::from(entries.last().unwrap().2) / 1000.0 + 0.002);
+        if beats.len() == entries.len()
+            && beats
+                .iter()
+                .zip(&entries)
+                .enumerate()
+                .all(|(i, (b, &(num, tempo, ms)))| {
+                    u16::from(b.beat) == num
+                        && (b.bpm * 100.0).round() as u16 == tempo
+                        && (b.time * 1e6).round() as u64
+                            == u64::from(ms) * 1000
+                                + u64::from(fractions.get(i).copied().unwrap_or(0))
+                })
+        {
+            matched += 1;
+        }
+    }
+    eprintln!(
+        "read {} DAT grids in {} us median, {} JSON bytes, {} beats, {} fractions, {} grids exact",
+        paths.len(),
+        times[5],
+        bytes,
+        total,
+        parts,
+        matched
+    );
+    assert_eq!(matched, paths.len());
+}
+
 fn expected(list: &[(i64, i32, i32)], sr: u32) -> (Vec<Entry>, Vec<u16>) {
     list.iter()
         .map(|&(pos, beat, bpm)| {
             let us = pos.max(0) * 1_000_000 / i64::from(sr);
-            ((beat.clamp(1, 4) as u16, bpm as u16, (us / 1000) as u32), (us % 1000) as u16)
+            (
+                (beat.clamp(1, 4) as u16, bpm as u16, (us / 1000) as u32),
+                (us % 1000) as u16,
+            )
         })
         .unzip()
 }
@@ -99,13 +203,28 @@ fn tempo_change_keeps_list_length_and_microseconds_on_device() {
 fn library_roundtrip_keeps_an_uneven_grid_until_edited() {
     let sr = 44_100;
     let list: Vec<_> = (0..84)
-        .map(|n| (441 + n * 22050 + if n >= 20 { 15800 } else { 0 }, 1 + n % 4, 12000 + n % 7))
+        .map(|n| {
+            (
+                441 + n * 22050 + if n >= 20 { 15800 } else { 0 },
+                1 + n % 4,
+                12000 + n % 7,
+            )
+        })
         .collect();
     let grid = rb_hp::grid_from_list(&list, sr);
     assert!(!grid.listed.is_empty());
     let written = export_grid(&grid, sr, 43 * sr as usize);
-    assert!(written.anchors_match, "the stored anchor fingerprint changed on reload");
-    let want = expected(&list.iter().map(|&(pos, b, t)| (i64::from(pos), b, t)).collect::<Vec<_>>(), sr);
+    assert!(
+        written.anchors_match,
+        "the stored anchor fingerprint changed on reload"
+    );
+    let want = expected(
+        &list
+            .iter()
+            .map(|&(pos, b, t)| (i64::from(pos), b, t))
+            .collect::<Vec<_>>(),
+        sr,
+    );
     assert_eq!(written.entries, want.0);
     assert_eq!(written.fractions, want.1);
     let anchors_only = BeatGrid {
@@ -138,10 +257,14 @@ fn library_roundtrip_keeps_an_uneven_grid_until_edited() {
 #[ignore]
 fn tempo_usb_against_oracle() {
     let all = rb_hp::tempo::oracle_tests::hendou_dumps();
-    assert!(!all.is_empty(), "set PREPDECK_HP_ORACLE to the tempo corpus");
+    assert!(
+        !all.is_empty(),
+        "set PREPDECK_HP_ORACLE to the tempo corpus"
+    );
     let (mut counts, mut grids, mut fractions, mut anchors, mut beats) = (0, 0, 0, 0, 0);
     for (name, d) in &all {
-        let dec = rb_hp::tempo::corpus::case_pcm(&d.path).unwrap_or_else(|| panic!("missing audio for {name}"));
+        let dec = rb_hp::tempo::corpus::case_pcm(&d.path)
+            .unwrap_or_else(|| panic!("missing audio for {name}"));
         let mode = name.rsplit_once(".m").unwrap().1.parse().unwrap();
         let grid = match rb_hp::analyze(&dec, mode, (120.0, 0.0, 1)) {
             Ok(hp) => hp.grid,
@@ -157,7 +280,11 @@ fn tempo_usb_against_oracle() {
         anchors += usize::from(written.anchors_match);
         if written.entries != want || written.fractions != parts || !written.anchors_match {
             let first = written.entries.iter().zip(&want).position(|(a, b)| a != b);
-            let frac = written.fractions.iter().zip(&parts).position(|(a, b)| a != b);
+            let frac = written
+                .fractions
+                .iter()
+                .zip(&parts)
+                .position(|(a, b)| a != b);
             eprintln!(
                 "{name}: {} vs {} beats, PQTZ {first:?}, PQT2 {frac:?}, listed {}, anchors {}",
                 written.entries.len(),

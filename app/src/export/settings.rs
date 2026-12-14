@@ -292,10 +292,9 @@ mod tests {
     /// rekordbox (rekordcrate's real exports), when that checkout is present.
     #[test]
     fn defaults_match_real_exports() {
-        let base = dirs::home_dir().unwrap().join("Developer/rekordbox-rea/analysis/format-oracles/Holzhaus__rekordcrate/data/complete_export/demo_tracks/PIONEER");
-        if !base.is_dir() {
-            return;
-        }
+        use crate::export::fixtures;
+        let Some(root) = fixtures::root() else { return };
+        let base = root.join(fixtures::DEMO);
         let files = UsbSettings::default().files();
         for name in ["MYSETTING.DAT", "DJMMYSETTING.DAT"] {
             let real = std::fs::read(base.join(name)).unwrap();

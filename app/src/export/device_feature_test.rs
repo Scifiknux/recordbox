@@ -278,8 +278,7 @@ fn b9_rekordbox_3ex_files_are_recognised_and_passed_through() {
     assert!(!is_3ex(b"PMAI\0\0\0\x1c"));
     // A stand-in for rekordbox's own analysis set of a synced track (a real .3EX when one is
     // on this machine, read only).
-    let real = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/anlzpairs.tsv"))
-        .unwrap_or_default()
+    let real = super::fixtures::pairs()
         .lines()
         .filter_map(|l| l.split_once('\t').map(|x| PathBuf::from(x.1).with_extension("3EX")))
         .find(|p| p.is_file())

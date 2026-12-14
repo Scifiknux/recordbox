@@ -346,9 +346,9 @@ mod tests {
     #[test]
     fn no_real_export_holds_a_bank_list_so_the_export_says_why() {
         assert!(EXPORT_NOT_KNOWN.contains("not known"));
-        let root = dirs::home_dir().unwrap().join("Developer/rekordbox-rea/analysis/format-oracles");
-        for p in ["Holzhaus__rekordcrate/data/complete_export/demo_tracks/PIONEER/rekordbox/export.pdb", "Holzhaus__rekordcrate/data/pdb/num_rows/export.pdb", "fragmede__rekordbox-pdb/tests/data/bigger-export.pdb"] {
-            let Ok(bytes) = std::fs::read(root.join(p)) else { continue };
+        use crate::export::fixtures;
+        for p in [fixtures::DEMO_DB, fixtures::MANY_DB, fixtures::OTHER_DB] {
+            let Some(bytes) = fixtures::read(p) else { return };
             let db = crate::export::pdb::Database::parse(bytes).unwrap();
             for t in crate::export::usb::KEPT_TABLES {
                 assert!(db.data_pages(t).is_empty(), "{p}: table {t} has rows; its layout can now be studied");

@@ -124,11 +124,10 @@ pub struct PlayerExt {
     pub stem_fx: [bool; 4],
     /// The two FX units of the Performance FX panel.
     pub fx: [crate::ui_fx::FxUi; 2],
-    /// The CFX row: the effect, DEFAULT (FILTER) or USER (the chosen one), PARAM, and the
+    /// The CFX row: the effect, DEFAULT (FILTER) or USER (the chosen one), and the
     /// COLOR knobs of decks 1 to 4 and the master (0.5 = off).
     pub cfx_kind: u8,
     pub cfx_user: bool,
-    pub cfx_param: f32,
     pub cfx_color: [f32; 5],
     /// The rest of the FX panel's state: CFX multi mode, PARAM per effect, what was last saved.
     pub fxx: crate::ui_fx::FxExtra,
@@ -168,7 +167,7 @@ impl MixStrip {
 
 impl Default for PlayerExt {
     fn default() -> Self {
-        PlayerExt { parked: std::array::from_fn(|_| Deck::default()), parked_backup: [None, None, None, None], active: 0, muted: false, master: 0, crossfader: 0.5, dual_control: false, wave_link: false, mix: [MixStrip::new(1), MixStrip::new(2), MixStrip::new(1), MixStrip::new(2)], hp_mix: 0.5, hp_level: 0.5, master_db: [-120.0; 2], pad_mode: [0; 4], loop_manual: [false; 4], stem_fx: [true; 4], fx: [crate::ui_fx::FxUi::new(), crate::ui_fx::FxUi::new()], cfx_kind: 0, cfx_user: false, cfx_param: 0.5, cfx_color: [0.5; 5], fxx: Default::default(), parked_quantize: [true; 4], parked_loop: [None; 4], sampler: crate::ui_sampler::SamplerUi::new() }
+        PlayerExt { parked: std::array::from_fn(|_| Deck::default()), parked_backup: [None, None, None, None], active: 0, muted: false, master: 0, crossfader: 0.5, dual_control: false, wave_link: false, mix: [MixStrip::new(1), MixStrip::new(2), MixStrip::new(1), MixStrip::new(2)], hp_mix: 0.5, hp_level: 0.5, master_db: [-120.0; 2], pad_mode: [0; 4], loop_manual: [false; 4], stem_fx: [true; 4], fx: [crate::ui_fx::FxUi::new(), crate::ui_fx::FxUi::new()], cfx_kind: 0, cfx_user: false, cfx_color: [0.5; 5], fxx: Default::default(), parked_quantize: [true; 4], parked_loop: [None; 4], sampler: crate::ui_sampler::SamplerUi::new() }
     }
 }
 

@@ -8,6 +8,8 @@ pub mod usb;
 #[cfg(test)]
 mod usb_test;
 #[cfg(test)]
+mod fixtures;
+#[cfg(test)]
 mod usb_grid_test;
 #[cfg(test)]
 mod usb_fix_test;

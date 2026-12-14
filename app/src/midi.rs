@@ -3482,6 +3482,7 @@ pub fn apply(app: &mut App, hub: &Arc<Hub>, device: &str, f: &Func, deck: u8, va
         }
         Act::CfxColor(ch) => {
             if let Some(p) = unit {
+                app.px.fxx.touch_colour(ch as usize);
                 if ch as usize == crate::fx::SAMPLER {
                     app.px.sampler.cfx_color = p;
                 } else {
@@ -3497,7 +3498,6 @@ pub fn apply(app: &mut App, hub: &Arc<Hub>, device: &str, f: &Func, deck: u8, va
                 let k = list[(i + dir).rem_euclid(list.len() as i32) as usize];
                 app.px.cfx_user = true;
                 app.px.cfx_kind = k;
-                app.px.cfx_param = app.px.fxx.cfx_params[k as usize % 9];
             }
         }
         Act::SamplerPad(pad, velocity) => {
