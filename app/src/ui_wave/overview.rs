@@ -24,9 +24,14 @@ fn band_peak(cols: &[[u8; 3]]) -> f32 {
 // detail colour and needs to be applied before computing the peak.
 fn stacked([l, m, h]: [u8; 3], peak: f32, height: f32) -> Layers {
     let lo = l as i8 as f32 * 1.2;
-    let mid = lo + m as i8 as f32 * 0.6;
-    let top = mid + treble(h) * 1.2;
-    let scale = |v: f32| (v / peak * height).clamp(1., height);
+    let mid = (m as i8 as f32).mul_add(0.6, lo);
+    let top = treble(h).mul_add(1.2, mid);
+    // Preserve the original order of operations. The top of a lane can
+    // land right on a 1/512-pixel boundary before edge coverage is rounded.
+    let scale = |v: f32| {
+        let top = (1. - (v + peak) * 0.5 * peak.recip()) * (height * 2.);
+        (height - top).clamp(1., height.max(1.))
+    };
     [
         (scale(top), Color32::WHITE),
         (scale(mid), Color32::from_rgb(255, 166, 0)),
@@ -119,14 +124,30 @@ pub(super) fn band_image(src: &[[u8; 3]]) -> eframe::egui::ColorImage {
     let peak = band_peak(src);
     for (x, &triple) in src.iter().enumerate() {
         for (h, col) in stacked(triple, peak, 24.) {
-            for i in 0..h.ceil().min(24.) as usize {
-                let cell = &mut image.pixels[(23 - i) * w + x];
-                let mix = (h - i as f32).clamp(0., 1.);
-                *cell = cell.lerp_to_gamma(col, mix);
+            let full = h as usize;
+            for i in 0..full {
+                image.pixels[(23 - i) * w + x] = col;
+            }
+            if full < 24 {
+                let edge = &mut image.pixels[(23 - full) * w + x];
+                *edge = edge_pixel(*edge, col, h - full as f32);
             }
         }
     }
     image
+}
+
+// CoreGraphics quantises a vertical line's coverage to 256 steps. Expand
+// each channel to 16 bits (v * 257) and keep the high part of each product
+// before combining. Rounding after interpolation brightens the edges where
+// several bands finish inside a single pixel.
+fn edge_pixel(below: Color32, line: Color32, fraction: f32) -> Color32 {
+    let alpha = ((fraction * 256.).round() as u32).saturating_sub(1);
+    let weighted = |value: u8, weight: u32| (u32::from(value) * 257 * weight) >> 8;
+    let at = |i: usize| {
+        ((weighted(line[i], alpha) + weighted(below[i], 255 - alpha) + 2) >> 8) as u8
+    };
+    Color32::from_rgba_premultiplied(at(0), at(1), at(2), at(3))
 }
 
 #[derive(Hash)]
@@ -253,6 +274,19 @@ pub(super) fn colour_image(src: &[[u8; 6]], mode: u8) -> ColorImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_edges_blend_over_transparency_and_other_bands() {
+        let clear = Color32::TRANSPARENT;
+        let white = Color32::WHITE;
+        let mid = Color32::from_rgb(255, 166, 0);
+        assert_eq!(edge_pixel(clear, white, 0.), clear);
+        assert_eq!(edge_pixel(clear, white, 1.), white);
+        assert_eq!(edge_pixel(clear, white, 0.5).to_array(), [127; 4]);
+        assert_eq!(edge_pixel(mid, WAVE_LOW, 0.125).to_array(), [224, 156, 27, 255]);
+        let edge = edge_pixel(clear, white, 0.9375);
+        assert_eq!(edge_pixel(edge, mid, 0.9375).to_array(), [253, 170, 15, 253]);
+    }
     #[test]
     fn colours_are_normalised_independently_of_whole_track_height() {
         let quiet = [100, 60, 75, 20, 10, 0];

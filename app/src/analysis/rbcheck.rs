@@ -222,7 +222,8 @@ mod aacprobe {
     fn aac_paths() {
         let Ok(list) = std::env::var("PREPDECK_AUDIO") else { return };
         for p in list.split('|') {
-            let apple = crate::analysis::rb_reader::apple_aac::decode(p);
+            // Compare raw decoder output, including any padding after the media timeline.
+            let apple = crate::analysis::rb_reader::apple_aac::decode(p, None);
             let mine = crate::audio::decode_file(p).ok().map(|d| (d.samples.iter().map(|v| crate::analysis::rb_beat1::reader_sample(*v) as i16).collect::<Vec<i16>>(), d.sr));
             match (apple, mine) {
                 (Some((a, ra)), Some((m, rm))) => {

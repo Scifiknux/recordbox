@@ -147,7 +147,7 @@ pub(crate) fn decode_with_codec(path: &str) -> Result<(Decoded, bool)> {
     // AAC in MP4: decoded by AudioToolbox as rekordbox does (analysis/rb_reader.rs).
     #[cfg(target_os = "macos")]
     if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_AAC && crate::analysis::rb_reader::use_rb_aac(path) {
-        if let Some((pcm, rate)) = crate::analysis::rb_reader::apple_aac::decode(path) {
+        if let Some((pcm, rate)) = crate::analysis::rb_reader::apple_aac::decode(path, declared_frames.zip(time_base)) {
             let frames = pcm.len() / 2;
             return Ok((Decoded { sr: rate, samples: pcm.iter().map(|v| *v as f32 / 32768.0).collect(), raw_frames: frames, damaged: 0, truncated: false }, is_mp3));
         }

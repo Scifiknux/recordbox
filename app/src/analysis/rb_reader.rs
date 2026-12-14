@@ -205,12 +205,14 @@ mod tests {
 /// format to 16-bit signed packed integer PCM at the file's rate and channel count, the file's
 /// magic cookie, and, when the file has packet table info, the converter's prime info set to
 /// zero leading and trailing frames), fed one packet at a time with `AudioFileReadPacketData`.
-/// The timeline is the packets' own (sample table durations from 0): the encoder's priming
-/// samples stay, nothing is trimmed. rekordbox's reader then turns the 16-bit values into floats
+/// The timeline is the packets' own (sample table durations from 0). Priming stays, as does
+/// any silent tail included in the packet durations. The last packet may be shorter than
+/// the decoder's output. rekordbox's reader then turns the 16-bit values into floats
 /// (/ 32768) and back; returned here as 16-bit interleaved stereo and the sample rate.
 #[cfg(target_os = "macos")]
 pub mod apple_aac {
     use std::ffi::c_void;
+    use symphonia::core::units::TimeBase;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug)]
@@ -325,9 +327,52 @@ pub mod apple_aac {
         }
     }
 
+    // FileReadMp4::getFrameMap sums the packet durations. For a complete
+    // MP4 track, the media header covers that same span, before edit lists.
+    // The Apple gapless remainder alone is misleading. An encoder can leave
+    // it inside a full last packet, or write a partial packet instead.
+    fn timeline(decoded: usize, fpp: u32, rate: u32, media: Option<(u64, TimeBase)>) -> usize {
+        let Some((ticks, tb)) = media else { return decoded };
+        if tb.denom == 0 || tb.numer == 0 || rate == 0 {
+            return decoded;
+        }
+        let product = ticks as u128 * tb.numer as u128 * rate as u128;
+        let scale = tb.denom as u128;
+        if product % scale != 0 || product / scale > decoded as u128 {
+            return decoded;
+        }
+        let frames = (product / scale) as usize;
+        // Never let stale metadata cut into an earlier packet.
+        if frames > 0 && decoded - frames < fpp as usize { frames } else { decoded }
+    }
+
+    #[test]
+    fn aac_respects_short_packet_but_keeps_priming_and_full_packets() {
+        let clock = TimeBase::new(1, 44100);
+        let length = |n, t| timeline(n, 1024, 44100, Some((t, clock)));
+        // 58,080 frames of audio. One encoder stores 1,024 leading frames
+        // and a 736-frame final packet. Another writes 59 whole packets.
+        assert_eq!(length(58 * 1024, 59104), 59104);
+        assert_eq!(length(59 * 1024, 60416), 60416);
+        assert_eq!(length(12929 * 1024, 13239015), 13239015);
+        assert_eq!(timeline(2048, 1024, 48000, Some((1000, TimeBase::new(1, 24000)))), 2000);
+        assert_eq!(length(2048, 1025), 1025);
+    }
+
+    #[test]
+    fn aac_ignores_missing_inconsistent_or_fractional_durations() {
+        let clock = TimeBase::new(1, 48000);
+        for info in [
+            None, Some((0, clock)), Some((1024, clock)), Some((2049, clock)),
+            Some((u64::MAX, clock)), Some((41, TimeBase::new(1, 1001))),
+        ] {
+            assert_eq!(timeline(2048, 1024, 48000, info), 2048);
+        }
+    }
+
     /// (16-bit interleaved stereo, sample rate). None when the file is not AAC or AudioToolbox
     /// refuses it.
-    pub fn decode(path: &str) -> Option<(Vec<i16>, u32)> {
+    pub fn decode(path: &str, media: Option<(u64, TimeBase)>) -> Option<(Vec<i16>, u32)> {
         unsafe {
             let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), path.as_ptr(), path.len() as isize, 0);
             if url.is_null() {
@@ -437,7 +482,11 @@ pub mod apple_aac {
                     break;
                 }
             }
-            (!out.is_empty()).then_some((out, src.sample_rate as u32))
+            let rate = src.sample_rate as u32;
+            if f.next == f.total && total.checked_mul(u64::from(fpp)) == Some((out.len() / 2) as u64) {
+                out.truncate(2 * timeline(out.len() / 2, fpp, rate, media));
+            }
+            (!out.is_empty()).then_some((out, rate))
         }
     }
 }
