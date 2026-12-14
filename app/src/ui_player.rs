@@ -564,10 +564,12 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
     } else if let Some(w) = app.deck.x.stem_wave.as_ref().filter(|_| stem_view).map(|s| &s.1).or(app.deck.wave.as_ref()) {
         let mut detail = crate::ui_wave::Detail::new(w, app.prefs.wave_color, (!stem_view).then_some(&app.deck));
         let half_wave = half_mode || app.prefs.wave_half;
-        let full = if half_wave {
+        let full = if app.performance() {
+            // h_lane placed the beat marks 1 pt and 2.5 pt inside
+            // the viewport. The native margins use the whole lane.
+            crate::analysis::rb_wave::zoom::performance_span(r.height() + 3.5, false, half_wave)
+        } else if half_wave {
             r.height() - 8.0
-        } else if app.performance() {
-            r.height() + 3.5 - 42.0
         } else {
             // PlayerWaveView removes two points from the panel and
             // keeps 42 pt inside the full image for labels and markers.

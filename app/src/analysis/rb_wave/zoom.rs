@@ -9,6 +9,14 @@ use std::f64::consts::PI;
 mod tiles;
 pub(crate) use tiles::Style;
 
+/// WidgetPlayerDJ::operateWaveViewInitialize selects horizontal 0x124 /
+/// 0x144 and vertical 0x224 / 0x244. Their two margins are 9 and 15 pt
+/// per side. Half waveforms (1 and 3) keep only one 8 pt margin.
+pub(crate) fn performance_span(across: f32, vertical: bool, half: bool) -> f32 {
+    let margin = if half { 8. } else if vertical { 30. } else { 18. };
+    (across - margin).max(1.)
+}
+
 pub(crate) struct Zoom {
     bands: Vec<[i16; 3]>,
     pub(crate) tile_samples: usize,
@@ -132,6 +140,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_height_survives_the_four_deck_layout() {
+        assert_eq!(performance_span(48., false, false), 30.);
+        assert_eq!(performance_span(69., false, false), 51.);
+        assert_eq!(performance_span(124., true, false), 94.);
+        assert_eq!(performance_span(62., true, false), 32.);
+        assert_eq!(performance_span(48., false, true), 40.);
+    }
+
+    #[test]
     fn player_peaks_keep_float_precision_and_stop_at_the_last_valid_sample() {
         // Unlike the signed audio analyser there is no 32768/32767 gain.
         // A one-sample tail must not repeat the preceding loud window.
@@ -252,7 +269,7 @@ mod tests {
         let mut cols = 0;
         let mut max_err = 0f32;
         let mut colour_errors = 0;
-        for case in 0..160 {
+        for case in 0..224 {
             let [w, n, height, kind] =
                 std::array::from_fn(|_| u32::from_le_bytes(take(4).try_into().unwrap()) as usize);
             let gain = std::array::from_fn(|_| {
@@ -267,14 +284,13 @@ mod tests {
                 gain,
             };
             let first = w / 2 - w * (n / 2) / n;
-            let full = (height
-                - match kind {
-                    0 => 42,
-                    0x124 => 18,
-                    0x244 => 30,
-                    1 | 3 => 8,
-                    _ => unreachable!(),
-                }) as f32;
+            let full = match kind {
+                0 => height as f32 - 42.,
+                0x124 | 0x144 => performance_span(height as f32, false, false),
+                0x224 | 0x244 => performance_span(height as f32, true, false),
+                1 | 3 => performance_span(height as f32, false, true),
+                _ => unreachable!(),
+            };
             for i in 0..w - first {
                 let (a, b) = super::super::span(i, n, w);
                 let expected: [f32; 3] =
@@ -300,7 +316,7 @@ mod tests {
             }
         }
         assert!(remaining.is_empty());
-        eprintln!("160 views, {cols} columns, maximum span delta {max_err}, {colour_errors} colour errors");
+        eprintln!("224 views, {cols} columns, maximum span delta {max_err}, {colour_errors} colour errors");
         assert_eq!(colour_errors, 0);
     }
 }

@@ -61,7 +61,7 @@ fn tiles_against_original() {
     let mut bad = [0; 4];
     let mut blank = 0;
     let mut max_y = 0f32;
-    for case in 0..135 {
+    for case in 0..189 {
         let [target, tile, height, kind, mode, _] =
             std::array::from_fn(|_| u32::from_le_bytes(take(4).try_into().unwrap()) as usize);
         let zoom = signals(
@@ -71,8 +71,8 @@ fn tiles_against_original() {
         );
         let (inset, border) = match kind {
             0 => (27, 42),
-            0x124 => (9, 18),
-            0x244 => (15, 30),
+            0x124 | 0x144 => (9, 18),
+            0x224 | 0x244 => (15, 30),
             1 | 3 => (0, 8),
             _ => unreachable!(),
         };
@@ -134,7 +134,7 @@ fn tiles_against_original() {
     }
     assert!(rest.is_empty());
     eprintln!(
-        "135 tiles, {counts:?} vertices, {blank} nonfinite, max span delta {max_y}, errors {bad:?}"
+        "189 tiles, {counts:?} vertices, {blank} nonfinite, max span delta {max_y}, errors {bad:?}"
     );
     assert_eq!(bad, [0; 4]);
 }

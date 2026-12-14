@@ -49,8 +49,8 @@ fn colour_against_original() {
             .collect();
         let (inset, border) = match kind {
             0 => (27, 42),
-            0x124 => (9, 18),
-            0x244 => (15, 30),
+            0x124 | 0x144 => (9, 18),
+            0x224 | 0x244 => (15, 30),
             1 => (8, 8),
             3 => (0, 8),
             _ => unreachable!(),
@@ -120,9 +120,9 @@ fn colour_against_original() {
         n += 1;
     }
     eprintln!("{n} views {ncols:?} columns, {count} visible vertices, {empty} empty, {peak_errs} peak errors, max span delta {max}, layer errors {errs:?}");
-    assert_eq!(n, 270);
-    assert_eq!(empty, 23760);
-    assert_eq!(count, 1185480);
+    assert_eq!(n, 378);
+    assert_eq!(empty, 30558);
+    assert_eq!(count, 1662378);
     assert_eq!(peak_errs, 0);
     assert_eq!(errs, [0, 0]);
 }

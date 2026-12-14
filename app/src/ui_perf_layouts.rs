@@ -1360,7 +1360,7 @@ pub(crate) fn draw_detail_vertical(app: &mut App, ui: &mut Ui, lane: Rect, pos: 
             range: lane.min.y..lane.max.y,
             baseline: if half { xr } else { xc },
             vertical: true, half, down: false,
-            full: xr - xl - if half { 8.0 } else { 18.0 },
+            full: crate::analysis::rb_wave::zoom::performance_span(lane.width(), true, half),
             duration: dur, pps, zero: f64::from(cy) - pos * pps,
         });
     } else if app.deck.track.is_some() {
