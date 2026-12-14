@@ -18,6 +18,58 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::Decoder;
 use symphonia::core::formats::Packet;
 
+/// Symphonia 0.5.5 counts SSND's 8-byte header as part of the sound after it has
+/// already consumed that header. If a tag follows, its first few bytes can become
+/// extra samples. Limit only when COMM and SSND independently agree on the length.
+pub fn aiff_frames(input: &mut symphonia::core::io::MediaSourceStream) -> std::io::Result<Option<u64>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use symphonia::core::io::SeekBuffered;
+
+    let mut header = [0u8; 12];
+    let aiff = input.read_exact(&mut header).is_ok()
+        && &header[..4] == b"FORM" && matches!(&header[8..], b"AIFF" | b"AIFC");
+    if !aiff {
+        input.seek_buffered(0);
+        return Ok(None);
+    }
+    let limit = (|| -> Option<u64> {
+        let mut frames = None;
+        // No audio is decoded here. Skip artwork and other metadata without
+        // allocating based on sizes from an untrusted file.
+        for _ in 0..1024 {
+            let mut chunk = [0; 8];
+            input.read_exact(&mut chunk).ok()?;
+            let size = u32::from_be_bytes(chunk[4..].try_into().ok()?) as u64;
+            let skip = size + (size & 1);
+            let consumed = match &chunk[..4] {
+                b"COMM" if size >= 18 => {
+                    let mut spec = [0; 8];
+                    input.read_exact(&mut spec).ok()?;
+                    let channels = u16::from_be_bytes([spec[0], spec[1]]) as u64;
+                    let count = u32::from_be_bytes(spec[2..6].try_into().ok()?) as u64;
+                    let bits = u16::from_be_bytes([spec[6], spec[7]]) as u64;
+                    if channels == 0 || count == 0 || !matches!(bits, 8 | 16 | 24 | 32 | 64) {
+                        return None;
+                    }
+                    frames = Some((count, channels * (bits / 8)));
+                    8
+                }
+                b"SSND" => {
+                    let (count, width) = frames?;
+                    let mut info = [0; 8];
+                    input.read_exact(&mut info).ok()?;
+                    return (info == [0; 8] && size == 8 + count * width).then_some(count);
+                }
+                _ => 0,
+            };
+            input.seek(SeekFrom::Current((skip - consumed) as i64)).ok()?;
+        }
+        None
+    })();
+    input.rewind()?;
+    Ok(limit)
+}
+
 /// MP3s through rekordbox's mpg123 (installed and loadable, not switched off).
 pub fn use_rb_mp3() -> bool {
     std::env::var("PREPDECK_MP3").map(|v| v != "own").unwrap_or(true) && crate::vocal_rb_mp3::library_loads()
@@ -279,6 +331,44 @@ pub mod apple_aac {
         fn CFRelease(p: *const c_void);
     }
 
+    // On Apple silicon, Apple's AAC converter can round the same samples
+    // differently depending on the call stack. Even a single-count change
+    // can flip a close key. The original analysis thread enters the converter
+    // 16 bytes past a 64-byte boundary. Keep that invariant independent of
+    // compiler optimisation, inlining and the caller's stack.
+    //
+    // SAFETY: Darwin arm64 C ABI. All six arguments are passed unchanged in
+    // x0..x5. Save the frame record, align down and reserve 48 extra bytes.
+    // SP remains 16-byte aligned and is restored from the frame pointer.
+    // x8 is caller-saved. No stack arguments or borrowed buffers are moved.
+    #[cfg(target_arch = "aarch64")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn fill_analysis(
+        _converter: Converter, _input: InputProc, _user: *mut c_void,
+        _packets: *mut u32, _out: *mut BufferList, _descs: *mut PacketDesc,
+    ) -> OSStatus {
+        std::arch::naked_asm!(
+            ".cfi_startproc",
+            "stp x29, x30, [sp, #-16]!",
+            ".cfi_def_cfa_offset 16",
+            ".cfi_offset x29, -16",
+            ".cfi_offset x30, -8",
+            "mov x29, sp",
+            ".cfi_def_cfa_register x29",
+            "and x8, x29, #-64",
+            "sub sp, x8, #48",
+            "bl {convert}",
+            "mov sp, x29",
+            "ldp x29, x30, [sp], #16",
+            "ret",
+            ".cfi_endproc",
+            convert = sym AudioConverterFillComplexBuffer,
+        );
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    use self::AudioConverterFillComplexBuffer as fill_analysis;
+
     const fn fourcc(s: &[u8; 4]) -> u32 {
         u32::from_be_bytes(*s)
     }
@@ -370,9 +460,39 @@ pub mod apple_aac {
         }
     }
 
-    /// (16-bit interleaved stereo, sample rate). None when the file is not AAC or AudioToolbox
-    /// refuses it.
+    // The analysis reader budgets the last compressed packet against its
+    // valid output length. When it cannot fit, the native read ends in
+    // silence. A one-frame remainder requests a complete packet instead.
+    fn silent_tail(frames: usize, packet_frames: u32, channels: u32, bytes: u32) -> usize {
+        if packet_frames != 1024 || frames <= 1024 || !(1..=2).contains(&channels) {
+            return 0;
+        }
+        let n = frames % 1024;
+        if n > 1 && bytes as usize > n * channels as usize * 2 { n } else { 0 }
+    }
+
+    #[test]
+    fn aac_short_final_packet_uses_reader_capacity() {
+        assert_eq!(silent_tail(2048, 1024, 2, 743), 0);
+        assert_eq!(silent_tail(2049, 1024, 2, 743), 0);
+        assert_eq!(silent_tail(2050, 1024, 2, 743), 2);
+        assert_eq!(silent_tail(2048 + 185, 1024, 2, 743), 185);
+        assert_eq!(silent_tail(2048 + 186, 1024, 2, 743), 0);
+        assert_eq!(silent_tail(2048 + 186, 1024, 1, 743), 186);
+        assert_eq!(silent_tail(2048 + 185, 1024, 2, 740), 0);
+        assert_eq!(silent_tail(2048 + 185, 2048, 2, 743), 0);
+    }
+
+    /// Full playback decode, including any valid audio in the final packet.
     pub fn decode(path: &str, media: Option<(u64, TimeBase)>) -> Option<(Vec<i16>, u32)> {
+        read(path, media, false)
+    }
+
+    pub fn analyse(path: &str, media: Option<(u64, TimeBase)>) -> Option<(Vec<i16>, u32)> {
+        read(path, media, true)
+    }
+
+    fn read(path: &str, media: Option<(u64, TimeBase)>, analysis: bool) -> Option<(Vec<i16>, u32)> {
         unsafe {
             let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), path.as_ptr(), path.len() as isize, 0);
             if url.is_null() {
@@ -460,12 +580,14 @@ pub mod apple_aac {
             }
             let mut f = Feed { file, next: 0, total: total as i64, max_packet: maxp, data: vec![], desc: PacketDesc::default() };
             let fpp = src.frames_per_packet.max(1);
+            let match_reader = analysis && src.format_id == fourcc(b"aac ") && fpp == 1024;
+            let fill = if match_reader { fill_analysis } else { AudioConverterFillComplexBuffer };
             let mut out: Vec<i16> = Vec::with_capacity((total as usize) * fpp as usize * 2);
             let mut buf = vec![0i16; (fpp * ch) as usize];
             loop {
                 let mut frames = fpp;
                 let mut bl = BufferList { n: 1, buf: AudioBuffer { channels: ch, size: frames * 2 * ch, data: buf.as_mut_ptr() as *mut c_void } };
-                let st = AudioConverterFillComplexBuffer(conv, feed, &mut f as *mut Feed as *mut c_void, &mut frames, &mut bl, std::ptr::null_mut());
+                let st = fill(conv, feed, &mut f as *mut Feed as *mut c_void, &mut frames, &mut bl, std::ptr::null_mut());
                 if frames == 0 {
                     break;
                 }
@@ -484,7 +606,12 @@ pub mod apple_aac {
             }
             let rate = src.sample_rate as u32;
             if f.next == f.total && total.checked_mul(u64::from(fpp)) == Some((out.len() / 2) as u64) {
-                out.truncate(2 * timeline(out.len() / 2, fpp, rate, media));
+                let frames = timeline(out.len() / 2, fpp, rate, media);
+                out.truncate(2 * frames);
+                if match_reader {
+                    let tail = silent_tail(frames, fpp, ch, f.desc.data_byte_size);
+                    out[2 * (frames - tail)..].fill(0);
+                }
             }
             (!out.is_empty()).then_some((out, rate))
         }

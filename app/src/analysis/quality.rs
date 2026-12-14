@@ -98,7 +98,7 @@ struct Item {
 }
 
 fn prediction(item: &Item, settings: &AnalysisSettings, digest: bool) -> Result<Value> {
-    let (d, mp3) = crate::audio::decode_with_codec(&item.path)?;
+    let (d, mp3) = crate::audio::decode_for_analysis(&item.path)?;
     let mut result = analyze_pcm(&d, settings, mp3, None);
     if settings.key_nn {
         result.key_nn = crate::key_nn::detect_with_pitch(&item.path, &d, settings.key_pitch);

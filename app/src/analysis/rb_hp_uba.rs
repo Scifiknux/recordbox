@@ -485,7 +485,10 @@ impl<'a> UbaRefine<'a> {
             beats = (((*bpm as f64) * f64::from_bits(0x3f91111111111111)) * d1 / sr4 as f64) as i32;
         }
         self.bpm_adjust(bpm, list, beats);
-        self.beat_position_adjust(list);
+        // An empty search has no evidence for a shift. Keep the incoming grid.
+        if !self.beat_data.is_empty() {
+            self.beat_position_adjust(list);
+        }
     }
 
     /// `createBeatData(bpm, start)` (0x10113c9d8): beat positions (quarter rate) from `start`.
@@ -596,7 +599,10 @@ impl<'a> UbaRefine<'a> {
         if trace() {
             eprintln!("P 10113c028 {bpm0:.17} {a2} {start} {beats}");
         }
-        if start < 0 || bpm0 <= 0.0 || !(1..=51).contains(&a2) || beats < 1 || self.env.cap <= start {
+        if start < 0 || !bpm0.is_finite() || bpm0 <= 0.0 || !(1..=51).contains(&a2) || beats < 1 || self.env.cap <= start {
+            // A silent fold can leave the second search starting at -0.05.
+            // The native early return leaves the caller scanning forever.
+            *more = false;
             return;
         }
         let mut local = 0f64;
@@ -1406,7 +1412,9 @@ impl<'a> UbaRefine<'a> {
         if v17 < a3 || a3 < 0 || v17 < a2 || list.is_empty() {
             return;
         }
-        let v22 = ((v16 as f32) * ((0.004 * list[0].interval as f64) as f32)) as i32;
+        // Both multiplies are single precision. Promoting the
+        // interval before scaling can shorten an added beat by one sample.
+        let v22 = (v16 as f32 * (0.004f32 * list[0].interval)) as i32;
         let v23 = 4 * (a3 - a2);
         let total = self.env.total;
         let mut neg = 0usize;
@@ -1488,6 +1496,26 @@ pub fn reader16(x: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offset_extends_at_the_single_precision_interval() {
+        let env = Uba::new(44100, &vec![0; 2 * 25000]);
+        let mut list = vec![BeatInfo::new(100, 60000.0 / 108.0, 4)];
+        UbaRefine::new(&env).offset_beat_position(0, 0, &mut list);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[1].pos, list[1].num), (24600, 1));
+    }
+
+    #[test]
+    fn no_peak_leaves_the_provisional_grid_alone() {
+        let env = Uba::new(44100, &[0; 4096]);
+        let mut bpm = 120.0;
+        let mut list = vec![BeatInfo::new(100, 500.0, 1)];
+        UbaRefine::new(&env).analyze(&mut bpm, &mut list);
+        assert_eq!(bpm, 120.0);
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].pos, list[0].num), (100, 1));
+    }
 
     #[test]
     fn biquad_dc_gain_and_rejection() {

@@ -107,7 +107,7 @@ pub(crate) struct SavedGrid<'a> {
 }
 
 pub(crate) fn analyze_track(path: &str, s: &AnalysisSettings, saved: Option<SavedGrid>) -> Result<AnalysisResult> {
-    let (dec, mp3) = crate::audio::decode_with_codec(path)?;
+    let (dec, mp3) = crate::audio::decode_for_analysis(path)?;
     let mut r = analyze_pcm(&dec, &AnalysisSettings { vocal: false, ..s.clone() }, mp3, saved);
     if s.vocal {
         r.vocal = crate::vocal_rb::analyse_file(path, Some(&dec));
@@ -121,7 +121,7 @@ pub(crate) fn analyze_track(path: &str, s: &AnalysisSettings, saved: Option<Save
 /// Analyze Key uses the same file reader and stereo detector as a full
 /// analysis. It never builds a waveform, measures gain or separates stems.
 pub(crate) fn analyze_key_file(path: &str, s: &AnalysisSettings, supplied: Option<(&BeatGrid, f64)>) -> Result<(i32, Option<crate::key_nn::NnKey>)> {
-    let orig = crate::audio::decode_file(path)?;
+    let (orig, _) = crate::audio::decode_for_analysis(path)?;
     let key = {
         let conv = rb_reader::for_analysis(&orig);
         saved_grid_key(conv.as_ref().unwrap_or(&orig), supplied)

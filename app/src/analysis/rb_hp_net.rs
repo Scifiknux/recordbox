@@ -625,7 +625,7 @@ pub struct Net {
     banks: [Vec<Band>; 3],
     /// [layer][0 = forward, 1 = backward]
     layers: Vec<[Lstm; 2]>,
-    dense_w: Vec<f32>,
+    dense_w: Vec<Band>,
     dense_b: Vec<f32>,
 }
 
@@ -671,7 +671,7 @@ impl Net {
             let b = dir_cell()?;
             layers.push([f, b]);
         }
-        let dense_w = take(&[2 * UNITS, 3])?;
+        let dense_w = bank_from_matrix(&take(&[2 * UNITS, 3])?, 2 * UNITS);
         let dense_b = take(&[3])?;
         if banks[0].len() + banks[1].len() + banks[2].len() != NUM_FEATURES / 2 {
             bail!("filterbanks do not give {NUM_FEATURES} features");
@@ -752,23 +752,11 @@ impl Net {
             run_lstm(&layer[1], &x, n, true, &mut y, UNITS);
             x = y;
         }
-        (0..n)
-            .map(|t| {
-                let h = &x[t * 2 * UNITS..(t + 1) * 2 * UNITS];
-                let mut z = [0f32; 3];
-                for (j, zj) in z.iter_mut().enumerate() {
-                    let mut s = 0f32;
-                    for (k, hk) in h.iter().enumerate() {
-                        s += hk * self.dense_w[k * 3 + j];
-                    }
-                    *zj = s + self.dense_b[j];
-                }
-                let m = z[0].max(z[1]).max(z[2]);
-                let e = z.map(|v| (v - m).exp());
-                let sum = e[0] + e[1] + e[2];
-                [e[1] / sum, e[2] / sum]
-            })
-            .collect()
+        // The final dense layer is also a blocked TensorFlow MatMul. A scalar
+        // dot product can reverse two nearly equal neighbouring beat scores.
+        let mut logits = vec![0f32; n * 3];
+        filterbank_product(&x, 2 * UNITS, &self.dense_w, &mut logits, tf_threads());
+        beat_probabilities(&logits, &self.dense_b)
     }
 
     pub fn run(&self, mono: &[f32]) -> Vec<[f32; 2]> {
@@ -1228,6 +1216,44 @@ fn tf_elementwise(i: usize, n: usize, x: f32, packet: fn(f32) -> f32, scalar: fn
     }
 }
 
+/// Eigen's arm64 packet reciprocal for the softmax sum, which is in [1, 3].
+/// Reproduce FRECPE with integer arithmetic on the leading nine significand bits,
+/// then the two FRECPS refinements. This gives the same result on other CPUs.
+#[inline]
+fn softmax_reciprocal(x: f32) -> f32 {
+    if !(1.0..=3.0).contains(&x) {
+        return 1.0 / x;
+    }
+    let bits = x.to_bits();
+    let a = 0x100 | ((bits >> 15) & 0xff);
+    let estimate = ((1u32 << 19) / (2 * a + 1) + 1) / 2;
+    let mut r = f32::from_bits(((253 - (bits >> 23)) << 23) | ((estimate - 256) << 15));
+    r *= (-x).mul_add(r, 2.0);
+    r * (-x).mul_add(r, 2.0)
+}
+
+/// The final three logits produce no-beat, beat, and downbeat probabilities.
+/// TensorFlow 2.16.1's arm64 Eigen evaluator tiles the exponential over blocks of
+/// 1,317 complete rows, taking packets of four then a scalar tail in each block.
+/// The reciprocal is a separate operation over the row sums, with its own tail.
+fn beat_probabilities(logits: &[f32], bias: &[f32]) -> Vec<[f32; 2]> {
+    const ROWS: usize = 1317;
+    let n = logits.len() / 3;
+    let mut out = Vec::with_capacity(n);
+    for block in logits.chunks(3 * ROWS) {
+        for (t, z) in block.chunks_exact(3).enumerate() {
+            let z = [z[0] + bias[0], z[1] + bias[1], z[2] + bias[2]];
+            let m = z[0].max(z[1]).max(z[2]);
+            let e = |j: usize| tf_elementwise(t * 3 + j, block.len(), z[j] - m, tf_exp_packet, f32::exp);
+            let (e0, e1, e2) = (e(0), e(1), e(2));
+            let sum = e0 + e1 + e2;
+            let inv = if out.len() < (n & !3) { softmax_reciprocal(sum) } else { 1.0 / sum };
+            out.push([e1 * inv, e2 * inv]);
+        }
+    }
+    out
+}
+
 /// One direction of a peephole LSTM layer over `n` frames of `x` (n x l.input); writes the 25
 /// outputs per frame into `y` (n x 50) at column `off`.
 /// One row times a matrix (`MatMul` of [1 x k] by [k x 100]) as Eigen's matrix-vector product
@@ -1290,6 +1316,17 @@ fn run_lstm(l: &Lstm, x: &[f32], n: usize, reverse: bool, y: &mut [f32], off: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn softmax_has_separate_packet_tails_for_exp_and_reciprocal() {
+        // TensorFlow 2.16.1 on arm64, with deliberately identical synthetic logits.
+        let x = [0.0, -0.125, -2.25].repeat(1319);
+        let y = beat_probabilities(&x, &[0.0; 3]);
+        assert_eq!(y[0].map(f32::to_bits), [0x3ee34b76, 0x3d592c03]);
+        assert_eq!(y[1316].map(f32::to_bits), [0x3ee34b78, 0x3d592c04]);
+        assert_eq!(y[1317].map(f32::to_bits), [0x3ee34b78, 0x3d592c05]);
+        assert_eq!(y[1318], y[1316]);
+    }
 
     #[test]
     fn periodic_hann_values() {

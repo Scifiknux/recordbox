@@ -88,14 +88,44 @@ pub fn mp3_timing_class(path: &str) -> Mp3Timing {
 
 /// Decode a whole file. The source file is only read.
 pub fn decode_file(path: &str) -> Result<Decoded> {
-    decode_with_codec(path).map(|(audio, _)| audio)
+    decode_pcm(path, false).map(|(audio, _)| audio)
 }
 
-/// Return the detected MP3 flag with the full decode. The analyser needs
-/// the codec to reproduce the reader's last block, even for renamed files.
-pub(crate) fn decode_with_codec(path: &str) -> Result<(Decoded, bool)> {
+/// Analysis follows the background reader's sample rounding and end of
+/// stream conventions. Never discard a playable tail when loading a deck.
+/// Return the detected MP3 flag for waveform analysis of renamed files.
+pub(crate) fn decode_for_analysis(path: &str) -> Result<(Decoded, bool)> {
+    decode_pcm(path, true)
+}
+
+fn finish_mp3(pcm: &mut [i16], rate: u32, analysis: bool) {
+    // The native MPEG-1 feed decoder consumes the last packet but never
+    // drains its pending output. Its 1,152 frames remain on the timeline.
+    const FRAME: usize = 1152 * 2;
+    if analysis && matches!(rate, 44100 | 48000) && pcm.len() >= FRAME && pcm.len() % FRAME == 0 {
+        let start = pcm.len() - FRAME;
+        pcm[start..].fill(0);
+    }
+}
+
+#[test]
+fn mp3_tail_is_specific_to_analysis_and_complete_packets() {
+    let n = 1152 * 2;
+    let mut pcm = vec![1i16; 2 * n];
+    finish_mp3(&mut pcm, 44100, false);
+    finish_mp3(&mut pcm, 22050, true);
+    finish_mp3(&mut pcm[..2*n-2], 48000, true);
+    assert!(pcm.iter().all(|&x| x == 1));
+    finish_mp3(&mut pcm, 44100, true);
+    assert_eq!(pcm.len(), 2*n);
+    assert!(pcm[..n].iter().all(|&x| x == 1));
+    assert!(pcm[n..].iter().all(|&x| x == 0));
+}
+
+fn decode_pcm(path: &str, analysis: bool) -> Result<(Decoded, bool)> {
     let file = std::fs::File::open(path)?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let aiff_frames = crate::analysis::rb_reader::aiff_frames(&mut mss)?;
     let mut hint = Hint::new();
     if let Some(ext) = std::path::Path::new(path).extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
@@ -121,7 +151,7 @@ pub(crate) fn decode_with_codec(path: &str) -> Result<(Decoded, bool)> {
     let track_id = track.id;
     let mut sr = track.codec_params.sample_rate.unwrap_or(44100);
     let mut out: Vec<f32> = Vec::new();
-    let declared_frames = track.codec_params.n_frames;
+    let declared_frames = aiff_frames.or(track.codec_params.n_frames);
     let time_base = track.codec_params.time_base;
     if let Some(n) = track.codec_params.n_frames {
         out.reserve((n as usize).min(60 * 60 * 48000) * 2);
@@ -129,7 +159,8 @@ pub(crate) fn decode_with_codec(path: &str) -> Result<(Decoded, bool)> {
     // MP3: decoded as rekordbox decodes it, with the mpg123 library it ships, when that is
     // installed and decodes the whole file cleanly (analysis/rb_reader.rs).
     if is_mp3 && crate::analysis::rb_reader::use_rb_mp3() {
-        if let Some((pcm, rate)) = crate::vocal_rb_mp3::decode_clean(path) {
+        if let Some((mut pcm, rate)) = crate::vocal_rb_mp3::decode_clean(path) {
+            finish_mp3(&mut pcm, rate, analysis);
             let frames = pcm.len() / 2;
             let declared_secs = declared_frames.map(|n| match time_base {
                 Some(tb) => {
@@ -147,7 +178,9 @@ pub(crate) fn decode_with_codec(path: &str) -> Result<(Decoded, bool)> {
     // AAC in MP4: decoded by AudioToolbox as rekordbox does (analysis/rb_reader.rs).
     #[cfg(target_os = "macos")]
     if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_AAC && crate::analysis::rb_reader::use_rb_aac(path) {
-        if let Some((pcm, rate)) = crate::analysis::rb_reader::apple_aac::decode(path, declared_frames.zip(time_base)) {
+        use crate::analysis::rb_reader::apple_aac;
+        let decode = if analysis { apple_aac::analyse } else { apple_aac::decode };
+        if let Some((pcm, rate)) = decode(path, declared_frames.zip(time_base)) {
             let frames = pcm.len() / 2;
             return Ok((Decoded { sr: rate, samples: pcm.iter().map(|v| *v as f32 / 32768.0).collect(), raw_frames: frames, damaged: 0, truncated: false }, is_mp3));
         }
@@ -245,6 +278,9 @@ pub(crate) fn decode_with_codec(path: &str) -> Result<(Decoded, bool)> {
                 }
             }
         }
+    }
+    if let Some(frames) = aiff_frames {
+        out.truncate((frames as usize).saturating_mul(2));
     }
     let decoded_frames = out.len() / 2;
     // Compared in seconds: some containers (MP4) count the declared length in their own time
