@@ -525,20 +525,10 @@ fn lane_wave(app: &App, p: &Painter, lr: Rect, d: usize, v0: f64, pps: f64, four
     let mid = lr.center().y;
     let full = lr.height() - if four { 18.0 } else { 30.0 };
     let mut detail = crate::ui_wave::Detail::new(w, app.prefs.wave_color, Some(dk));
-    let mut cols = kit::Bars::new();
-    let mut x = lr.min.x;
-    while x < lr.max.x {
-        let t0 = v0 + (x - lr.min.x) as f64 / pps;
-        if t0 <= dk.duration {
-            if let Some(layers) = detail.at(t0, t0 + 1.0 / pps, full, false) {
-                for (h, col) in layers {
-                    cols.column(x + 0.5, mid - 0.5 * h, mid + 0.5 * h, col);
-                }
-            }
-        }
-        x += 1.0;
-    }
-    cols.paint(p);
+    detail.paint(p, crate::ui_wave::Lane {
+        range: lr.min.x..lr.max.x, baseline: mid, vertical: false, half: false, down: false,
+        full, duration: dk.duration, pps, zero: f64::from(lr.min.x) - v0 * pps,
+    });
 }
 
 /// Preferences > Controller > MIX POINT LINK (reference preferences/12).

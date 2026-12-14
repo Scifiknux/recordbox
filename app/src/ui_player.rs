@@ -549,34 +549,22 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     } else if let Some(w) = app.deck.x.stem_wave.as_ref().filter(|_| stem_view).map(|s| &s.1).or(app.deck.wave.as_ref()) {
         let mut detail = crate::ui_wave::Detail::new(w, app.prefs.wave_color, (!stem_view).then_some(&app.deck));
-        let mut cols = crate::ui_kit::Bars::new();
         let half_wave = half_mode || app.prefs.wave_half;
         let full = if half_wave {
             r.height() - 8.0
         } else if app.performance() {
             r.height() + 3.5 - 42.0
         } else {
-            r.height() - 10.0
+            r.height() - 14.0
         };
-        let mut x = r.min.x;
-        while x < r.max.x {
-            let t0 = t_of(x - 0.5);
-            if t0 <= dur {
-                if let Some(layers) = detail.at(t0, t_of(x + 0.5), full, half_wave) {
-                    for (h, col) in layers {
-                        if half_mode {
-                            cols.column(x + 0.5, fy(r.max.y), fy(r.max.y - h), col);
-                        } else if app.prefs.wave_half {
-                            cols.column(x + 0.5, r.max.y - h, r.max.y, col);
-                        } else {
-                            cols.column(x + 0.5, mid - h * 0.5, mid + h * 0.5, col);
-                        }
-                    }
-                }
-            }
-            x += 1.0;
-        }
-        cols.paint(&p);
+        let offset = pos * px_per_s;
+        let smooth = app.performance() || app.playing() || app.deck.drag_origin.is_some();
+        detail.paint(&p, crate::ui_wave::Lane {
+            range: r.min.x..r.max.x,
+            baseline: if half_wave { fy(r.max.y) } else { mid },
+            vertical: false, half: half_wave, down: flip, full, duration: dur, pps: px_per_s,
+            zero: f64::from(cx) - if smooth { offset } else { offset.trunc() },
+        });
     } else if app.deck.track.is_some() {
         p.text(r.center() + vec2(60.0, 0.0), Align2::LEFT_CENTER, if app.deck.loading.is_some() { "Loading…" } else { "Analyzing…" }, FontId::proportional(12.0), fixed(0x969696).c());
     }

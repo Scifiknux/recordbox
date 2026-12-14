@@ -116,17 +116,29 @@ pub fn association_score(a: &Track, b: &Track) -> f64 {
 /// peak and RMS levels: full, low, mid, high): low, mid and high share of the level, and how
 /// much the level varies along the track.
 pub fn mood_features(preview: &[u8]) -> Option<[f64; 4]> {
-    let cols: Vec<&[u8]> = preview.chunks_exact(8).collect();
-    if cols.len() < 16 {
-        return None;
+    let wave;
+    let cols: &[[u8; 8]] = match preview.len() {
+        // Old previews stored display levels only. Use the same linear
+        // approximation as the full waveform, including every column.
+        1600 => { wave = crate::model::Waveform::from_bytes(preview); &wave.frames },
+        3200 => preview.as_chunks::<8>().0,
+        _ => return None,
+    };
+    let mut total = [0u32; 4];
+    let mut squares = 0u32;
+    for col in cols {
+        for i in 0..4 {
+            total[i] += u32::from(col[i + 4]);
+        }
+        squares += u32::from(col[4]).pow(2);
     }
-    let mean = |k: usize| cols.iter().map(|c| c[k] as f64).sum::<f64>() / cols.len() as f64;
-    let (full, low, mid, high) = (mean(4), mean(5), mean(6), mean(7));
+    let count = cols.len() as f64;
+    let [full, low, mid, high] = total.map(|v| f64::from(v) / count);
     let sum = low + mid + high;
     if full <= 0.5 || sum <= 0.5 {
         return None;
     }
-    let var = cols.iter().map(|c| (c[4] as f64 - full).powi(2)).sum::<f64>() / cols.len() as f64;
+    let var = (f64::from(squares) / count - full * full).max(0.0);
     Some([low / sum, mid / sum, high / sum, (var.sqrt() / full).min(1.0)])
 }
 
@@ -546,6 +558,18 @@ mod tests {
         assert_eq!(mix_score(&a, &half), Some(1.0));
         assert!(mix_score(&a, &off).unwrap() < 0.2);
         assert_eq!(mix_score(&a, &tr(12, 0.0, -1, 0, "", "", "")), None);
+    }
+
+    #[test]
+    fn mood_reads_both_preview_formats() {
+        // A bass hit in every other column disappeared when old display
+        // data was interpreted as pairs of peaks and RMS.
+        let old = [200u8, 120, 0, 0, 0, 0, 0, 0].repeat(200);
+        let restored = crate::model::Waveform::from_bytes(&old);
+        assert_eq!(mood_features(&old), Some([1., 0., 0., 1.]));
+        assert_eq!(mood_features(&old), mood_features(&restored.preview_bytes()));
+        assert_eq!(mood_features(&old[..1599]), None);
+        assert_eq!(mood_features(&[0; 3200]), None);
     }
 
     #[test]

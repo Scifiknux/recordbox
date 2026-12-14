@@ -4,9 +4,11 @@ use crate::analysis::rb_wave::zoom;
 use crate::app::Deck;
 use crate::model::{BandWave, Waveform, WAVE_FPS};
 use crate::theme::*;
+mod lane;
 mod overview;
 pub(crate) mod preview;
 use eframe::egui::Color32;
+pub(crate) use lane::Lane;
 pub(crate) use overview::overview;
 
 type Layers = [(f32, Color32); 3];
@@ -29,7 +31,7 @@ pub(crate) struct Detail<'a> {
     wave: &'a Waveform,
     mode: u8,
     bands: Option<&'a BandWave>,
-    zoom: Option<zoom::Reader<'a>>,
+    zoom: Option<&'a zoom::Zoom>,
 }
 
 impl<'a> Detail<'a> {
@@ -38,9 +40,7 @@ impl<'a> Detail<'a> {
         let bands = deck
             .and_then(|d| d.rb_wave.as_ref())
             .or_else(|| measured.map(|w| &w.bands));
-        let zoom = deck
-            .and_then(|d| d.zoom.get())
-            .map(|z| z.reader(measured.map(|w| w.gain)));
+        let zoom = deck.and_then(|d| d.zoom.get());
         Self {
             wave,
             mode,
@@ -56,11 +56,7 @@ impl<'a> Detail<'a> {
         }
         let start = t0.max(0.);
         if self.mode >= 2 {
-            let bands = if let Some(zoom) = &mut self.zoom {
-                let end = (t1 * 1000.).ceil() as usize;
-                let first = ((start * 1000.).ceil() as usize).min(end.saturating_sub(1));
-                zoom.column(first, end)
-            } else if let Some(data) = self.bands.filter(|w| !w.0.is_empty()) {
+            let bands = if let Some(data) = self.bands.filter(|w| !w.0.is_empty()) {
                 let a = (start * WAVE_FPS) as usize;
                 if a >= data.0.len() {
                     return None;

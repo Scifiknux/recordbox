@@ -1047,7 +1047,11 @@ pub fn page_veil(ui: &Ui, key: Id, state: u64, rect: Rect, bg: Color32) {
 pub fn zoom_span(ui: &Ui, r: Rect, span: f64) -> f64 {
     let target = (span as f32).ln();
     let v = motion::tween(ui.id().with(("feel_zoom", r.min.x as i32, r.min.y as i32)), target, motion::SCROLL, Kind::Move);
-    if v == target { span } else { (v as f64).exp() }
+    let shown = if v == target { span } else { (v as f64).exp() };
+    if crate::bench_on() {
+        crate::feel_selftest::note_span(shown);
+    }
+    shown
 }
 
 // ------------------------------------------------------------------ waveforms: the drawn play position

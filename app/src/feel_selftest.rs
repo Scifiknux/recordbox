@@ -50,6 +50,12 @@ struct Stats {
 
 static STRIP: Mutex<Option<Strip>> = Mutex::new(None);
 static STATS: Mutex<Option<Stats>> = Mutex::new(None);
+static DRAWN_SPAN: AtomicU64 = AtomicU64::new(0);
+
+/// The latest eased zoom, including when the bench deck is paused.
+pub(crate) fn note_span(seconds: f64) {
+    DRAWN_SPAN.store(seconds.to_bits(), Relaxed);
+}
 static IDLE_COUNT: AtomicU64 = AtomicU64::new(0);
 static IDLE_ON: AtomicBool = AtomicBool::new(false);
 
@@ -173,6 +179,10 @@ pub fn frame_end(app: &mut App, ctx: &egui::Context) {
 
 fn report_stats(app: &App) {
     let Some(st) = STATS.lock().unwrap().take() else { return };
+    let seconds = f64::from_bits(DRAWN_SPAN.load(Relaxed));
+    if seconds > 0.0 {
+        eprintln!("bench: waveform span {seconds} seconds");
+    }
     let mut v = st.intervals.clone();
     if v.is_empty() {
         return;

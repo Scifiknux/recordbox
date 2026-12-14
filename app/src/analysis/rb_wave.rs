@@ -7,6 +7,7 @@
 
 // Matching the analyser's one-millisecond clock matters even at 44.1 kHz.
 // Each window starts at the first sample on or after its left edge.
+pub(crate) mod colour;
 pub(crate) mod zoom;
 
 use super::rb_beat1::{preview, reader_sample};
@@ -133,6 +134,7 @@ struct Levels {
     bands: Vec<[i16; 3]>,
     preview: Vec<[i16; 6]>,
     colour: Vec<[i16; 5]>,
+    blue: Vec<[i16; 5]>,
 }
 
 #[inline]
@@ -149,6 +151,10 @@ fn mix(left: f32, right: f32) -> f64 {
 }
 
 fn peaks(stereo: Pcm, sr: usize, n: usize) -> Levels {
+    filter::<false>(stereo, sr, n)
+}
+
+fn filter<const LIVE: bool>(stereo: Pcm, sr: usize, n: usize) -> Levels {
     let lp = |hz| Filter::new(sr as f64, hz, false);
     let hp = |hz| Filter::new(sr as f64, hz, true);
     let mut mono = lp(400.);
@@ -171,6 +177,7 @@ fn peaks(stereo: Pcm, sr: usize, n: usize) -> Levels {
         bands: Vec::with_capacity(ms),
         preview: Vec::with_capacity(ms),
         colour: Vec::with_capacity(ms),
+        blue: Vec::with_capacity(if LIVE { ms } else { 0 }),
     };
     let mut start = 0;
     for i in 1..=stereo.frames * 1000 / sr {
@@ -235,11 +242,21 @@ fn peaks(stereo: Pcm, sr: usize, n: usize) -> Levels {
         result
             .colour
             .push([q(max), q(min), q(c[0]), q(c[1]), q(c[2])]);
+        if LIVE {
+            // The enlarged Blue display uses the unweighted peaks of
+            // the 200/2000 Hz crossover. The overview weights by time.
+            result
+                .blue
+                .push([q(max), q(min), q(p[1]), q(p[2]), q(p[3])]);
+        }
         start = end;
     }
     result.bands.resize(ms, [0; 3]);
     result.preview.resize(ms, [0; 6]);
     result.colour.resize(ms, [0; 5]);
+    if LIVE {
+        result.blue.resize(ms, [0; 5]);
+    }
     result
 }
 
@@ -417,10 +434,10 @@ fn whole_wave(data: &[[i16; 6]]) -> Vec<[f32; 6]> {
         .collect()
 }
 
-fn rgb_bits([_, _, lo, mid, hi]: [i16; 5]) -> u16 {
+fn rgb([_, _, lo, mid, hi]: [i16; 5]) -> [u8; 3] {
     let max = lo.max(mid).max(hi);
     if max == 0 {
-        return 511;
+        return [255; 3];
     }
     let scale = 1. / max as f32;
     let [mut r, mut g, b0] = [lo, mid, hi].map(|v| v as f32 * 255. * scale);
@@ -432,7 +449,11 @@ fn rgb_bits([_, _, lo, mid, hi]: [i16; 5]) -> u16 {
         g -= correction;
     }
     let green = (g * (-0.3 / 128.)).mul_add(r.max(b).min(128.), g);
-    let rgb = [r as u8, green as u8, (b * 1.3) as u8];
+    [r as u8, green as u8, (b * 1.3) as u8]
+}
+
+fn rgb_bits(col: [i16; 5]) -> u16 {
+    let rgb = rgb(col);
     let peak = *rgb.iter().max().unwrap();
     let [r, g, b] = rgb.map(|v| {
         if peak < 32 && peak == v {

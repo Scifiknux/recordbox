@@ -2,13 +2,15 @@
 //! the 150 Hz player files. Traced in WaveZoom::readWaveZoom and
 //! WaveView::create3BandsWaveInfo. Keep this data only for loaded decks.
 
-use super::{overview, peaks, preview_bytes, source, Envelope};
+use super::{filter, overview, preview_bytes, source, Envelope};
 use crate::audio::Decoded;
 use std::f64::consts::PI;
 
 pub(crate) struct Zoom {
     bands: Vec<[i16; 3]>,
+    pub(crate) tile_samples: usize,
     pub(crate) colour: Vec<[i16; 5]>,
+    pub(crate) blue: Vec<[i16; 5]>,
     pub(crate) whole: Vec<[u8; 3]>,
     pub(crate) rgb: Vec<[u8; 6]>,
     gain: [f32; 3],
@@ -21,15 +23,21 @@ impl Zoom {
             converted.as_ref().unwrap_or(audio),
             mp3 && converted.is_none(),
         )?;
-        let levels = peaks(pcm, sr, n);
+        let levels = filter::<true>(pcm, sr, n);
         let (whole, scale) = overview(&levels.bands);
         Some(Self {
+            tile_samples: (n * TILE_MS).div_ceil(levels.bands.len()),
             bands: levels.bands,
             colour: levels.colour,
+            blue: levels.blue,
             rgb: preview_bytes(&levels.preview),
             whole,
             gain: scale.map(|g| g as f32 * 0.01),
         })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bands.len()
     }
 
     pub(crate) fn reader(&self, gain: Option<[u16; 3]>) -> Reader<'_> {
@@ -41,6 +49,14 @@ impl Zoom {
                 .unwrap_or(self.gain),
         }
     }
+}
+
+/// WaveViewPrepare splits the timeline into fixed-duration images.
+pub(crate) const TILE_MS: usize = 256;
+
+pub(crate) fn tile_span(tile: usize, i: usize, width: usize) -> (usize, usize) {
+    let (a, b) = super::span(i, TILE_MS, width);
+    (tile * TILE_MS + a, tile * TILE_MS + b)
 }
 
 pub(crate) struct Reader<'a> {

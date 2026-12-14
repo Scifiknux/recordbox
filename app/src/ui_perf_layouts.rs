@@ -1355,22 +1355,14 @@ pub(crate) fn draw_detail_vertical(app: &mut App, ui: &mut Ui, lane: Rect, pos: 
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     } else if let Some(w) = app.deck.x.stem_wave.as_ref().filter(|_| stem_view).map(|s| &s.1).or(app.deck.wave.as_ref()) {
         let mut detail = crate::ui_wave::Detail::new(w, app.prefs.wave_color, (!stem_view).then_some(&app.deck));
-        let mut rows = crate::ui_kit::Bars::new();
-        let full = xr - xl - if app.prefs.wave_half { 8.0 } else { 18.0 };
-        let mut y = lane.min.y;
-        while y < lane.max.y {
-            let t0 = t_of(y);
-            if t0 <= dur {
-                if let Some(layers) = detail.at(t0, t_of(y + 1.0), full, app.prefs.wave_half) {
-                    for (h, col) in layers {
-                        let (left, right) = if app.prefs.wave_half { (xr - h, xr) } else { (xc - h * 0.5, xc + h * 0.5) };
-                        rows.rect(Rect::from_min_max(pos2(left, y), pos2(right, y + 1.0)), col);
-                    }
-                }
-            }
-            y += 1.0;
-        }
-        rows.paint(&p);
+        let half = app.prefs.wave_half;
+        detail.paint(&p, crate::ui_wave::Lane {
+            range: lane.min.y..lane.max.y,
+            baseline: if half { xr } else { xc },
+            vertical: true, half, down: false,
+            full: xr - xl - if half { 8.0 } else { 18.0 },
+            duration: dur, pps, zero: f64::from(cy) - pos * pps,
+        });
     } else if app.deck.track.is_some() {
         p.text(pos2(xc, cy + 20.0), Align2::CENTER_CENTER, if app.deck.loading.is_some() { "Loading…" } else { "Analyzing…" }, arial(11.0), DIM.c());
     }
