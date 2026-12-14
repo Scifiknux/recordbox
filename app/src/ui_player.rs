@@ -817,7 +817,8 @@ pub(crate) fn draw_detail_at(app: &mut App, ui: &mut Ui, r: Rect, pos: f64, cx_o
             if let (Some((x0, p0)), Some(pp)) = (app.deck.drag_origin, resp.interact_pointer_pos()) {
                 let t = p0 - (pp.x - x0) as f64 / px_per_s;
                 let dt = ui.input(|i| i.unstable_dt) as f64;
-                app.deck.x.scrub += crate::wave_drag::to(app, t, dt);
+                let step = -f64::from(resp.drag_delta().x) / px_per_s;
+                app.deck.x.scrub += crate::wave_drag::to(app, t, step, dt);
                 ui.ctx().request_repaint();
             }
         }

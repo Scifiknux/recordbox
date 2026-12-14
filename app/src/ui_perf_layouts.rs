@@ -1548,7 +1548,8 @@ pub(crate) fn draw_detail_vertical(app: &mut App, ui: &mut Ui, lane: Rect, pos: 
         if let (Some((y0, p0)), Some(pp)) = (app.deck.drag_origin, resp.interact_pointer_pos()) {
             let t = p0 - (pp.y - y0) as f64 / pps;
             let dt = ui.input(|i| i.unstable_dt) as f64;
-            app.deck.x.scrub += crate::wave_drag::to(app, t, dt);
+            let step = -f64::from(resp.drag_delta().y) / pps;
+            app.deck.x.scrub += crate::wave_drag::to(app, t, step, dt);
             ui.ctx().request_repaint();
         }
     }

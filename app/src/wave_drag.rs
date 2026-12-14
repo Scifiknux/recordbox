@@ -1,8 +1,8 @@
 //! Dragging an enlarged waveform with the pointer (the horizontal one in `ui_player.rs`, the
 //! vertical one in `ui_perf_layouts.rs`).
 //!
-//! A paused deck is moved by seeking, exactly under the pointer. A playing deck in PERFORMANCE
-//! mode is held like a touched platter and follows the pointer as a scratch (the platter's own
+//! A paused deck is moved by seeking, exactly under the pointer. A playing deck in Export or
+//! Performance is held like a touched platter and follows the pointer as a scratch (the platter's own
 //! path in the engine, `jog_touch` / `jog_speed`): before, the deck kept playing forward while
 //! every frame seeked it back under the pointer, which made the waveform jitter and the sound
 //! stutter. While the drag lasts the waveform is drawn at the pointer's position
@@ -12,8 +12,7 @@ use crate::app::App;
 
 /// A drag was recognised on the waveform body. The deck kept playing while
 /// egui distinguished a drag from a click. Don't replay all that pointer
-/// travel as one fast scratch. Keep the full displacement for a paused deck
-/// or an Export seek, where the press is the absolute anchor.
+/// travel as one fast scratch. Keep the full displacement for a paused deck.
 pub fn start(app: &mut App, down: f32, pos: f64, now: f32, delta: f32) {
     if scratching(app) {
         app.deck.x.dk.wave_held = true;
@@ -29,27 +28,30 @@ pub fn start(app: &mut App, down: f32, pos: f64, now: f32, delta: f32) {
 pub(crate) fn scratch_origin(down: f32, now: f32, delta: f32) -> f32 {
     let previous = (now - delta).clamp(down.min(now), down.max(now));
     // A flick can cross the threshold in one event. Otherwise the hand
-    // took hold between samples. Start in the middle of that interval:
-    // the sound may not advance at all until after the next screen update.
+    // took hold between samples. Keep the last quarter of the threshold
+    // interval for position and its full movement for the speed estimate.
+    // Two pointer updates can arrive before the first audio block.
     if previous == down {
         down
     } else {
-        previous + (now - previous) * 0.5
+        now - (now - previous) * 0.25
     }
 }
 
 fn scratching(app: &App) -> bool {
-    app.performance() && app.playing() && app.deck.audio.is_some()
+    // UiPlayer::eventWaveView sends touchJog and setJogSpeed in both modes.
+    app.playing() && app.deck.audio.is_some()
 }
 
 /// The pointer is at track time `t` (seconds): move the deck there. `dt`: the frame's length.
 /// Returns how far the target moved since the last call (for the waveform link).
-pub fn to(app: &mut App, t: f64, dt: f64) -> f64 {
+pub fn to(app: &mut App, t: f64, hand_step: f64, dt: f64) -> f64 {
     let t = t.clamp(0.0, app.deck.duration.max(0.0));
     let before = crate::ui_feel::held_pos(app).unwrap_or_else(|| app.pos());
     crate::ui_feel::hold_pos(app, t);
     if app.deck.x.dk.wave_held {
-        app.jog_wave(before, t, dt);
+        let step = if hand_step * (t - before) > 0. { hand_step } else { t - before };
+        app.jog_wave(step, t, dt);
     } else {
         app.seek(t);
     }
@@ -57,7 +59,7 @@ pub fn to(app: &mut App, t: f64, dt: f64) -> f64 {
 }
 
 /// Update speed and distance from a single audio position, under the deck lock.
-pub(crate) fn move_record(s: &mut crate::audio::PlayState, before: f64, t: f64, dt: f64) {
+pub(crate) fn move_record(s: &mut crate::audio::PlayState, step: f64, t: f64, dt: f64) {
     let Some(audio) = &s.audio else { return };
     let sr = f64::from(audio.sr);
     // The screen and the audio device have independent clocks. Keep
@@ -68,20 +70,16 @@ pub(crate) fn move_record(s: &mut crate::audio::PlayState, before: f64, t: f64, 
     let first = !s.dk.wave_left.is_finite();
     let dt = if first { dt } else { 0.6 * dt + 0.4 * s.dk.wave_dt };
     s.dk.wave_dt = dt;
-    let step = t - before;
-    let behind = before - s.pos / sr;
-    // Recognition usually starts halfway through a pointer interval.
-    let lead = (step * if first { 1.4 } else { 0.7 }).clamp(-0.012, 0.012);
+    let behind = t - step - s.pos / sr;
+    // One part of the first step is accounted for by the new position.
+    // The other three parts let the sound follow the hand between calls.
+    let lead = (0.75 * step).clamp(-0.016, 0.016);
     let mut v = if step == 0.0 && behind.abs() < 0.003 {
         0.0
     } else {
-        // The initial grab covers only half an interval, so the observed
-        // step alone underestimates the hand speed. Recover the other
-        // half within the same travel limit. Once moving, use only the
-        // phase error and a third of the lead to correct the speed.
-        let offset = if first { step.clamp(-0.012, 0.012) } else { lead / 3. };
-        let correction = (0.5 * behind + offset) / dt;
-        (step / dt + correction.clamp(-2.0, 2.0)).clamp(-48.0, 48.0)
+        let correction = if first { 0. } else { (0.5 * behind + lead / 3.) / dt };
+        // WidgetWaveView::mouseDrag clamps the platter speed in both directions.
+        (step / dt + correction.clamp(-2.0, 2.0)).clamp(-16.0, 16.0)
     };
     if let crate::deck::Jog::Speed(last) = s.dk.jog {
         if !first && last * step > 0. && v * step > 0. {
@@ -89,7 +87,7 @@ pub(crate) fn move_record(s: &mut crate::audio::PlayState, before: f64, t: f64, 
         }
     }
     s.dk.jog = crate::deck::Jog::Speed(v);
-    // Stop within a fraction of a step (at most 12 ms) even if the UI
+    // Stop within a fraction of a step (at most 16 ms) even if the UI
     // stalls. A still pointer has no such allowance.
     s.dk.wave_left = (t + lead) * sr - s.pos;
 }
@@ -132,10 +130,10 @@ mod tests {
     use super::{scale_for, scratch_origin};
 
     #[test]
-    fn playing_scratch_grabs_mid_step_without_shortening_a_flick() {
+    fn playing_scratch_uses_the_end_of_the_step_without_shortening_a_flick() {
         for d in [-1., 1.] {
             let now = 100. + 9. * d;
-            assert_eq!(now - scratch_origin(100., now, 3. * d), 1.5 * d);
+            assert_eq!(now - scratch_origin(100., now, 3. * d), 0.75 * d);
             // A single fast movement can cover the whole distance. A move
             // into the widget before the press must never count towards it.
             assert_eq!(scratch_origin(100., now, 9. * d), 100.);

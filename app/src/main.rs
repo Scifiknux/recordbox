@@ -226,35 +226,58 @@ impl eframe::App for Gui {
                 self.app.with_deck(0, |a| eprintln!("tempo2: deck 1 speed {:.4}, BPM {:.2}, waveform scale {:.4}", a.deck_speed(), a.current_bpm(), crate::wave_drag::tempo_scale(a)));
             }
         }
-        // `PREPDECK_SHOT_WAVEDRAG=1`: a pointer drag on the playing active deck's waveform
-        // (3 pt a frame for 30 frames, held still for 10, let go): what is drawn against where
-        // the pointer has the track, and where the audio is.
-        if std::env::var("PREPDECK_SHOT_WAVEDRAG").is_ok() {
-            static AT: std::sync::OnceLock<(egui::Pos2, f64, f64)> = std::sync::OnceLock::new();
+        // PREPDECK_SHOT_WAVEDRAG: move 3 pt a frame for 30 frames, hold
+        // for 10, then let go. Probe normal playback, reverse motion, a
+        // late redraw during the hold, or a paused deck with and without Q.
+        if let Ok(probe) = std::env::var("PREPDECK_SHOT_WAVEDRAG") {
+            static AT: std::sync::OnceLock<(egui::Pos2, std::time::Instant)> = std::sync::OnceLock::new();
+            let paused = matches!(probe.as_str(), "paused" | "quantized");
+            let dx = if probe == "reverse" { 3.0 } else { -3.0 };
             let ev = |x: f32, y: f32, down: Option<bool>| match down {
                 Some(d) => egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed: d, modifiers: Default::default() },
                 None => egui::Event::PointerMoved(egui::pos2(x, y)),
             };
             match frame {
-                62 => self.app.set_playing(true),
+                62 => {
+                    self.app.set_playing(!paused);
+                    if paused || probe == "reverse" {
+                        self.app.seek(2.0);
+                    }
+                    if paused {
+                        self.app.prefs.quantize = probe == "quantized";
+                        self.app.prefs.quantize_div = 1;
+                    }
+                }
                 69 => {
                     if let Some((r, _, pps)) = self.app.deck.detail_map {
                         let at = egui::pos2(r.center().x + 80.0, r.center().y);
-                        let _ = AT.set((at, self.app.pos(), pps));
+                        let _ = AT.set((at, std::time::Instant::now()));
+                        eprintln!("wavedrag: scale {pps:.4} pt/s");
                         raw.events.push(ev(at.x, at.y, None));
                     }
                 }
-                70 => if let Some((at, _, _)) = AT.get() { raw.events.push(ev(at.x, at.y, Some(true))) },
-                71..=100 => if let Some((at, _, _)) = AT.get() { raw.events.push(ev(at.x - 3.0 * (frame - 70) as f32, at.y, None)) },
-                111 => if let Some((at, _, _)) = AT.get() { raw.events.push(ev(at.x - 90.0, at.y, Some(false))) },
+                70 => if let Some((at, _)) = AT.get() { raw.events.push(ev(at.x, at.y, Some(true))) },
+                71..=100 => if let Some((at, _)) = AT.get() { raw.events.push(ev(at.x + dx * (frame - 70) as f32, at.y, None)) },
+                106 if probe == "stall" => std::thread::sleep(std::time::Duration::from_millis(45)),
+                111 => if let Some((at, _)) = AT.get() {
+                    if probe == "quantized" {
+                        let t = self.app.pos();
+                        if let Some(beat) = self.app.deck.beats.iter().min_by(|a, b| (a.time - t).abs().total_cmp(&(b.time - t).abs())) {
+                            eprintln!("wavedrag: nearest beat {:.6}", beat.time);
+                        }
+                    }
+                    raw.events.push(ev(at.x + dx * 30.0, at.y, Some(false)));
+                },
                 _ => {}
             }
             if (70..=116).contains(&frame) {
                 let held = crate::ui_feel::held_pos(&self.app);
                 let s = self.app.player.state.lock();
-                let (jog, playing) = (s.dk.jog, s.playing);
+                let (jog, playing, dt) = (s.dk.jog, s.playing, s.dk.wave_dt * 1000.);
+                let audio = s.audio.as_ref().map_or(0., |a| s.pos / f64::from(a.sr));
+                let ms = AT.get().map_or(0., |(_, start)| start.elapsed().as_secs_f64() * 1000.);
                 drop(s);
-                eprintln!("wavedrag: frame {frame}: pointer has it at {:?}, drawn {:.4}, audio {:.4}, {:?}, playing {playing}", held.map(|t| (t * 1e4).round() / 1e4), crate::ui_feel::shown_pos(&self.app), self.app.pos(), jog);
+                eprintln!("wavedrag: frame {frame}: pointer has it at {:?}, drawn {:.4}, audio {audio:.4}, {jog:?}, playing {playing}, time {ms:.3} ms, interval {dt:.3} ms", held.map(|t| (t * 1e4).round() / 1e4), crate::ui_feel::shown_pos(&self.app));
             }
         }
         // `PREPDECK_SHOT_DELKEY=1`: the Backspace key on a selected track of a playlist.

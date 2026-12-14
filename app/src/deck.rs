@@ -895,10 +895,10 @@ impl App {
         true
     }
 
-    pub(crate) fn jog_wave(&mut self, before: f64, t: f64, dt: f64) {
+    pub(crate) fn jog_wave(&mut self, step: f64, t: f64, dt: f64) {
         self.sync_lost();
         let mut s = self.player.state.lock();
-        crate::wave_drag::move_record(&mut s, before, t, dt);
+        crate::wave_drag::move_record(&mut s, step, t, dt);
         self.deck.x.dk.jog = s.dk.jog;
     }
 
@@ -1949,13 +1949,11 @@ mod tests {
                 s.dk.jog = Jog::Touch;
                 let origin = crate::wave_drag::scratch_origin(100., 100. + 9. * direction, 3. * direction);
                 let mut next = phase;
-                let mut last = 2.0;
                 let mut block = vec![0.; 2 * 512];
                 for frame in 0..27 {
                     let x = 100. + (9. + 3. * frame as f32) * direction;
                     let target = 2.0 - f64::from(x - origin) / 189.;
-                    crate::wave_drag::move_record(&mut s, last, target, 1. / 120.);
-                    last = target;
+                    crate::wave_drag::move_record(&mut s, -3. * f64::from(direction) / 189., target, 1. / 120.);
                     if next * 120 < (frame + 1) * 44100 {
                         render_deck(&mut s, &mut block, 2, 44100);
                         next += 512;
@@ -1968,23 +1966,68 @@ mod tests {
     }
 
     #[test]
+    fn playing_export_and_performance_follow_the_hand_and_hold_on_slow_frames() {
+        // Three points per 120 Hz update at the two default zoom levels.
+        // Check the position just as the pointer arrives and after rendering.
+        // A full buffer may start before or after a display update.
+        for pps in [152.25, 189.] {
+            for dir in [-1_f64, 1.] {
+                for rate in [44100u32, 48000, 96000] {
+                    for phase in [0u32, 100, 200, 300, 400, 500] {
+                        let mut s = dc_deck(SR as usize * 4);
+                        s.pos = 2. * SR as f64;
+                        s.dk.jog = Jog::Touch;
+                        let mut next = phase * 120;
+                        let mut out = vec![0.; 2 * 512];
+                        let origin = crate::wave_drag::scratch_origin(0., 9., 3.);
+                        let step = dir * 3. / pps;
+                        let position = |s: &PlayState| s.pos / SR as f64;
+                        let mut target = 2.;
+                        for i in 0..37 {
+                            let x = 9. + 3. * i.min(27) as f64;
+                            target = 2. + dir * (x - f64::from(origin)) / pps;
+                            let motion = if i <= 27 { step } else { 0. };
+                            crate::wave_drag::move_record(&mut s, motion, target, 1. / 120.);
+                            let before = position(&s);
+                            while next < (i + 1) * rate {
+                                render_deck(&mut s, &mut out, 2, rate);
+                                next += 512 * 120;
+                            }
+                            for at in [before, position(&s)] {
+                                assert!((target - at).abs() < 0.025,
+                                    "pps {pps} rate {rate} phase {phase} step {i}: {} ms", (target - at) * 1000.);
+                            }
+                        }
+                        // Hold the waveform with no UI updates. A plain seek
+                        // let playback run on by 34 ms across three buffers.
+                        let at = position(&s);
+                        for _ in 0..10 {
+                            render_deck(&mut s, &mut out, 2, rate);
+                        }
+                        assert!((position(&s) - target).abs() < 0.0031);
+                        assert!((position(&s) - at).abs() < 0.0001);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn waveform_first_block_keeps_up_after_a_delayed_grab() {
         // A 9.3 ms recognition frame, then two screen updates inside
-        // the next audio interval. The grab starts halfway through a step.
+        // the next audio interval. A late grab can still cover half a step.
         for dir in [-1., 1.] {
             let mut s = dc_deck(3 * SR as usize);
             s.pos = SR as f64;
             s.dk.jog = Jog::Touch;
-            let mut before = 1.;
             for (n, dt) in [0.0093, 0.0083, 0.0060].into_iter().enumerate() {
                 let target = 1. + dir * (0.5 + n as f64) / 63.;
-                crate::wave_drag::move_record(&mut s, before, target, dt);
+                crate::wave_drag::move_record(&mut s, dir / 63., target, dt);
                 let diff = (target - s.pos / SR as f64).abs();
                 assert!(diff < 0.025, "display {n} is {diff} s from the audio");
                 if n == 0 {
                     render_deck(&mut s, &mut [0.; 2 * 512], 2, 44100);
                 }
-                before = target;
             }
         }
     }
@@ -2015,7 +2058,7 @@ mod tests {
                 let mut s = dc_deck(SR as usize * 3);
                 s.pos = SR as f64;
                 let target = 1.0 + direction * 0.0159;
-                crate::wave_drag::move_record(&mut s, 1.0, target, 1.0 / 120.0);
+                crate::wave_drag::move_record(&mut s, target - 1.0, target, 1.0 / 120.0);
                 let mut block = vec![0.; 2 * 512];
                 for _ in 0..10 {
                     render_deck(&mut s, &mut block, 2, rate);
@@ -2025,12 +2068,12 @@ mod tests {
                 assert!(s.dk.jog_left.is_nan(), "wave motion yielded ownership to MIDI");
                 // A stationary pointer settles, and a reversal can move immediately.
                 for _ in 0..12 {
-                    crate::wave_drag::move_record(&mut s, target, target, 1.0 / 120.0);
+                    crate::wave_drag::move_record(&mut s, 0., target, 1.0 / 120.0);
                     render_deck(&mut s, &mut block, 2, rate);
                 }
                 assert!((s.pos / SR as f64 - target).abs() < 0.0031);
                 let position = s.pos;
-                crate::wave_drag::move_record(&mut s, target, 1.0, 1.0 / 120.0);
+                crate::wave_drag::move_record(&mut s, 1.0 - target, 1.0, 1.0 / 120.0);
                 render_deck(&mut s, &mut block, 2, rate);
                 assert!((s.pos - position) * direction < 0.0);
             }
