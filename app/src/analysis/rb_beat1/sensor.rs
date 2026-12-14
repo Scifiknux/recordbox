@@ -12,6 +12,9 @@
 
 use super::BeatInfo;
 
+/// BeatSensor::create always selects one envelope update per eight samples.
+const ENVELOPE_STEP: usize = 8;
+
 /// `BeatRangeV::s_BaseTbl` (0x1037c86c0): interval windows (ms) and the beat multiple each
 /// window stands for.
 const BASE_TBL: [(f32, f32, f32); 9] = [
@@ -394,8 +397,7 @@ struct Band {
 
 pub(super) struct Sensor {
     bands: Vec<Band>,
-    decim: i32,   // +56
-    dcount: i32,  // +60
+    dcount: usize, // +60
     count: i32,   // +104
     start: i32,   // +108
     total: i32,   // +112
@@ -408,6 +410,30 @@ pub(super) struct Sensor {
     /// Debug trace of every `calcBeat` call (same format as the oracle harness's
     /// `RB_LOG_CALCBEAT`).
     pub(super) log: Option<String>,
+}
+
+#[cfg(test)]
+#[test]
+fn beat_candidates_and_partial_sums_ignore_input_boundaries() {
+    for sr in [44100, 48000] {
+        let mono: Vec<_> = super::tests::clicks_at(128., 3.1, 0.12, sr as f64)
+            .chunks_exact(2).map(|p| p[0]).take(3 * sr + 5).collect();
+        let run = |chunk| {
+            let mut s = Sensor::new(sr as i32, mono.len() as i32);
+            for part in mono.chunks(chunk) {
+                s.put(part);
+            }
+            let partial: Vec<_> = s.bands.iter().map(|b| (b.acc.to_bits(), b.env.pos)).collect();
+            assert_eq!(s.count as usize, mono.len());
+            assert_eq!(s.dcount, (mono.len() - 1) % ENVELOPE_STEP);
+            (s.list, partial)
+        };
+        let single = run(1);
+        assert!(!single.0.is_empty());
+        for chunk in [7, 8, 9, 128, 588, 640, 4096, mono.len()] {
+            assert_eq!(run(chunk), single, "{sr} Hz, {chunk} frames per call");
+        }
+    }
 }
 
 impl Sensor {
@@ -452,13 +478,12 @@ impl Sensor {
                 ma: ma.map(|n| MovAvg { buf: vec![0.0; n], idx: 0, sum: 0.0 }),
                 buf: vec![0.0; block],
                 acc: 0.0,
-                env: mk_env(8),
+                env: mk_env(ENVELOPE_STEP as i32),
                 pk: PeakBuf { band: k as i32, ring: vec![PeakInfo::default(); 32], cap: 32, dev: f32::MAX, ..Default::default() },
             });
         }
         Sensor {
             bands,
-            decim: 8,
             dcount: 0,
             count: 0,
             start: 0,
@@ -506,19 +531,27 @@ impl Sensor {
                 }
             }
             left -= n as i32;
-            for i in 0..n {
-                self.count += 1;
-                if self.count < self.start {
-                    continue;
+            // BeatSensor counts from one and excludes the last sample.
+            let mut i = (self.start - self.count - 1).clamp(0, n as i32) as usize;
+            let end = (self.total - self.count - 1).min(n as i32) as usize;
+            self.count += (self.total - self.count).min(n as i32);
+            // Consume one envelope interval per band. Both the filter
+            // block and the caller's buffer may split an interval. Keep
+            // the original order of additions even across those cuts.
+            while i < end {
+                let take = (ENVELOPE_STEP - self.dcount).min(end - i);
+                if take == ENVELOPE_STEP {
+                    for b in &mut self.bands {
+                        b.acc = b.buf[i..i + ENVELOPE_STEP].iter().sum();
+                    }
+                } else {
+                    for b in &mut self.bands {
+                        b.acc = b.buf[i..i + take].iter().fold(b.acc, |sum, &x| sum + x);
+                    }
                 }
-                if self.count >= self.total {
-                    break;
-                }
-                for b in self.bands.iter_mut() {
-                    b.acc = b.acc + b.buf[i];
-                }
-                self.dcount += 1;
-                if self.dcount >= self.decim {
+                self.dcount += take;
+                i += take;
+                if self.dcount == ENVELOPE_STEP {
                     self.dcount = 0;
                     self.decimated_step();
                 }
@@ -572,7 +605,7 @@ impl Sensor {
     }
 
     fn decimated_step(&mut self) {
-        let decim = self.decim as f32;
+        let decim = ENVELOPE_STEP as f32;
         let log = &mut self.log;
         for b in self.bands.iter_mut() {
             let v = b.acc / decim;

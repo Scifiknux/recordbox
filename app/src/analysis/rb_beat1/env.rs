@@ -16,9 +16,8 @@ pub(super) struct Uem {
     sr: i32,
     consumed: i32,
     filled: i32,
-    buf: Vec<f64>,
-    t40: Vec<f64>,
-    t48: Vec<f64>,
+    /// First low-passed level in the 128-frame group currently being filled.
+    first: f64,
     lp1: Biquad,
     lp2: Biquad,
     lp5: Biquad,
@@ -27,6 +26,31 @@ pub(super) struct Uem {
     env: Vec<i16>,
     /// +96: peak values at their positions.
     pk: Vec<i16>,
+}
+
+#[cfg(test)]
+#[test]
+fn split_input_keeps_the_first_envelope_sample_and_the_tail() {
+    for sr in [44100, 48000] {
+        let total = 97 * BLOCK + 3;
+        let pcm: Vec<i16> = (0..2 * total).map(|i| (i * 10973) as i16).collect();
+        // Reference order before streaming the first two filters.
+        let mut reference = Uem::new(sr, total);
+        let low: Vec<_> = pcm.chunks_exact(2)
+            .map(|p| reference.lp1.step((f64::from(p[1]) + f64::from(p[0])) * 0.5))
+            .collect();
+        let filtered: Vec<_> = low.into_iter().map(|x| reference.lp2.step(x)).collect();
+        let expected: Vec<_> = filtered.iter().step_by(BLOCK as usize).map(|x| {
+            (reference.hp.step(reference.lp5.step(x.abs())) as i32) as i16
+        }).collect();
+        for size in [1, 7, 127, 128, 129, 588, 640, total as usize] {
+            let mut env = Uem::new(sr, total);
+            for chunk in pcm.chunks(size * 2) {
+                env.put(chunk);
+            }
+            assert_eq!(env.env, expected, "rate {sr}, chunk {size}");
+        }
+    }
 }
 
 /// Index of the last element `<= x` (-1 if none).
@@ -78,9 +102,7 @@ impl Uem {
             sr,
             consumed: 0,
             filled: 0,
-            buf: vec![0.0; BLOCK as usize],
-            t40: vec![0.0; BLOCK as usize],
-            t48: vec![0.0; BLOCK as usize],
+            first: 0.,
             lp1: Biquad::lowpass2d(150.0, sr as f64),
             lp2: Biquad::lowpass2d(150.0, sr as f64),
             lp5: Biquad::lowpass2d(5.0, rate),
@@ -91,40 +113,28 @@ impl Uem {
     }
 
     /// `putSample(short*, n)` with the analyser's interleaved 16-bit block.
-    pub(super) fn put(&mut self, s: &[i16]) {
-        let n = (s.len() / 2) as i32;
-        let mut done = 0i32;
-        while done < n {
-            let avail = n - done + self.filled;
-            let upto = BLOCK.min(avail);
-            let cnt = upto - self.filled;
-            for i in 0..cnt.max(0) {
-                let k = (done + i) as usize;
-                self.buf[(self.filled + i) as usize] = ((s[2 * k + 1] as f64) + (s[2 * k] as f64)) * 0.5;
+    pub(super) fn put(&mut self, mut s: &[i16]) {
+        // Only the first filtered sample of each 128-frame block enters
+        // the envelope. Advance both filters on every frame, retaining
+        // that first value through split calls and the final short block.
+        while s.len() >= 2 && self.consumed < self.total {
+            let left = (BLOCK - self.filled).min(self.total - self.consumed);
+            let n = (s.len() / 2).min(left as usize);
+            let (head, rest) = s.split_at(2 * n);
+            s = rest;
+            for (i, pair) in head.chunks_exact(2).enumerate() {
+                let x = (f64::from(pair[1]) + f64::from(pair[0])) * 0.5;
+                let y = self.lp2.step(self.lp1.step(x));
+                if i == 0 && self.filled == 0 {
+                    self.first = y.abs();
+                }
             }
-            self.consumed += cnt;
-            self.filled = upto;
-            if BLOCK <= avail || self.consumed >= self.total {
-                let m = upto.max(0) as usize;
-                for i in 0..m {
-                    self.t40[i] = self.lp1.step(self.buf[i]);
-                }
-                for i in 0..(self.filled.max(0) as usize) {
-                    self.t48[i] = self.lp2.step(self.t40[i]);
-                }
-                let x = self.t48[0].abs();
-                self.t48[0] = x;
-                let y = self.lp5.step(x);
-                let z = self.hp.step(y);
+            self.consumed += n as i32;
+            self.filled += n as i32;
+            if self.filled == BLOCK || self.consumed == self.total {
                 let at = ((self.consumed - self.filled) / BLOCK) as usize;
-                if at < self.env.len() {
-                    self.env[at] = (z as i32) as i16;
-                }
+                self.env[at] = (self.hp.step(self.lp5.step(self.first)) as i32) as i16;
                 self.filled = 0;
-            }
-            done += cnt;
-            if self.consumed >= self.total {
-                return;
             }
         }
     }

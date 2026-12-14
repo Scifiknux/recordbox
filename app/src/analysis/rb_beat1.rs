@@ -55,6 +55,7 @@ pub struct Stages {
 /// reader makes 16-bit values (`PcmReaderTemplate<Float2>::getStreamAt(int, short*, short*,
 /// int)` 0x102853e3c: × 32768, above 32767 → 32767, otherwise below −32768 or NaN → −32768,
 /// truncated toward zero) and `CBeatAnalyzeThread::getStreamAt` turns them back into floats.
+#[inline]
 pub fn reader_sample(x: f32) -> f32 {
     let v = x * 32768.0;
     let v = if v > 32767.0 {
@@ -816,7 +817,7 @@ mod tests {
         clicks_at(bpm, secs, offset, 44100.0)
     }
 
-    fn clicks_at(bpm: f64, secs: f64, offset: f64, sr: f64) -> Vec<f32> {
+    pub(super) fn clicks_at(bpm: f64, secs: f64, offset: f64, sr: f64) -> Vec<f32> {
         let n = (secs * sr) as usize;
         let mut v = vec![0f32; n];
         let p = 60.0 / bpm;
