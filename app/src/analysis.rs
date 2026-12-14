@@ -29,6 +29,8 @@ pub mod rb_reader;
 pub mod rb_hp;
 pub mod rb_beat1;
 pub(crate) mod rb_wave;
+#[cfg(test)]
+mod quality;
 
 impl Default for AnalysisSettings {
     fn default() -> Self {
