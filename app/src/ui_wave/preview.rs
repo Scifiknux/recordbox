@@ -2,16 +2,18 @@
 //! not the complete waveforms. A newly analysed track has a fresh Arc
 //! even when the filename, duration and row ID have stayed the same.
 
-use super::overview::{band_image, colour_image};
+use super::overview::{band_image, quick_colour_image};
 use crate::db::Db;
 use crate::model::{WaveOverview, Waveform};
 use crate::theme::*;
 use eframe::egui::{self, pos2, Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions};
 use std::sync::Arc;
 
+const CACHE_LIMIT: usize = 160;
+
 #[derive(Clone)]
 enum Image {
-    Measured(TextureHandle),
+    Measured(Arc<TextureHandle>),
     Legacy(egui::Mesh),
 }
 
@@ -19,8 +21,78 @@ struct Cached {
     id: i64,
     data: Arc<[u8]>,
     mode: u8,
-    size: [usize; 2],
+    size: PreviewSize,
     image: Image,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PreviewSize {
+    points: [usize; 2],
+    retina: bool,
+}
+
+impl PreviewSize {
+    fn bitmap(self, full: ColorImage) -> ColorImage {
+        let row = resize(full, self.points);
+        if self.retina { double_pixels(row) } else { row }
+    }
+
+    fn options(self) -> TextureOptions {
+        if self.retina { TextureOptions::NEAREST } else { TextureOptions::LINEAR }
+    }
+}
+
+// Drawing 1,200 native gradients per track on the UI thread can stall a
+// scroll by several frames. Show the quick version immediately and refine
+// each texture once. A weak handle cannot update a reused row or keep an
+// evicted texture alive.
+#[cfg(target_os = "macos")]
+mod gradients {
+    use super::*;
+    use std::sync::{mpsc, OnceLock, Weak};
+
+    pub(super) struct Job {
+        pub texture: Weak<TextureHandle>,
+        pub columns: Vec<[u8; 6]>,
+        pub mode: u8,
+        pub size: PreviewSize,
+        pub ctx: egui::Context,
+    }
+
+    impl Job {
+        fn render(self) {
+            if self.texture.strong_count() == 0 {
+                return;
+            }
+            let full = crate::ui_wave::overview::colour_image(&self.columns, self.mode);
+            let preview = self.size.bitmap(full);
+            if let Some(texture) = self.texture.upgrade() {
+                texture.as_ref().clone().set(preview, self.size.options());
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+        }
+
+        pub(super) fn enqueue(self) {
+            static QUEUE: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+            let queue = QUEUE.get_or_init(|| {
+                let (tx, rx) = mpsc::channel::<Job>();
+                std::thread::Builder::new()
+                    .name("waveform previews".into())
+                    .spawn(move || {
+                        for job in rx {
+                            job.render();
+                        }
+                    })
+                    .ok()?;
+                Some(tx)
+            });
+            if let Some(tx) = queue {
+                // Only entries still in the bounded cache need rendering.
+                // The worker skips stale requests after a long scroll.
+                let _ = tx.send(self);
+            }
+        }
+    }
 }
 
 pub(crate) fn draw(p: &Painter, rect: Rect, db: &Db, id: i64, data: &Arc<[u8]>, mode: u8) {
@@ -28,7 +100,13 @@ pub(crate) fn draw(p: &Painter, rect: Rect, db: &Db, id: i64, data: &Arc<[u8]>, 
         static CELLS: std::cell::RefCell<std::collections::VecDeque<Cached>> = Default::default();
     }
     let n = rect.width() as usize;
-    let size = [n, rect.height() as usize];
+    let size = PreviewSize {
+        points: [n, rect.height() as usize],
+        retina: p.ctx().pixels_per_point() == 2.,
+    };
+    if size.points.contains(&0) {
+        return;
+    }
     let image = CELLS.with(|items| {
         let items = &mut *items.borrow_mut();
         let entry = if let Some(i) = items.iter().position(|e| {
@@ -37,19 +115,30 @@ pub(crate) fn draw(p: &Painter, rect: Rect, db: &Db, id: i64, data: &Arc<[u8]>, 
             items.remove(i).unwrap()
         } else {
             let image = if let Some(src) = db.wave_overview(id, mode >= 2) {
-                let image = match src {
-                    WaveOverview::Bands(columns) => band_image(&columns),
-                    WaveOverview::Colour(columns) => colour_image(&columns, mode),
+                let image = match &src {
+                    WaveOverview::Bands(columns) => band_image(columns),
+                    WaveOverview::Colour(columns) => quick_colour_image(columns, mode),
                 };
-                Image::Measured(p.ctx().load_texture(
+                let texture = Arc::new(p.ctx().load_texture(
                     "preview",
-                    resize(image, size),
-                    TextureOptions::LINEAR,
-                ))
+                    size.bitmap(image),
+                    size.options(),
+                ));
+                #[cfg(target_os = "macos")]
+                if let WaveOverview::Colour(columns) = src {
+                    gradients::Job {
+                        texture: Arc::downgrade(&texture),
+                        columns,
+                        mode,
+                        size,
+                        ctx: p.ctx().clone(),
+                    }.enqueue();
+                }
+                Image::Measured(texture)
             } else {
                 Image::Legacy(legacy(data, n, rect.height(), mode))
             };
-            if items.len() >= 160 {
+            if items.len() >= CACHE_LIMIT {
                 items.pop_front();
             }
             Cached {
@@ -109,6 +198,37 @@ fn resize(src: ColorImage, [w, h]: [usize; 2]) -> ColorImage {
         }
     }
     result
+}
+
+// At 2x, the four neighbouring samples are a quarter and three quarters
+// of a point from each pixel centre. The browser interpolates the stored
+// sRGB channels directly. Leaving it to the GPU filters in linear light,
+// which makes short transients too bright. Keep alpha premultiplied.
+fn double_pixels(src: ColorImage) -> ColorImage {
+    let [w, h] = src.size;
+    let mut dst = ColorImage::new([w * 2, h * 2], Color32::TRANSPARENT);
+    let neighbour = |i: usize, len: usize| {
+        if i % 2 == 0 { (i / 2).saturating_sub(1) } else { (i / 2 + 1).min(len - 1) }
+    };
+    for y in 0..h * 2 {
+        let row = y / 2 * w;
+        let next = neighbour(y, h) * w;
+        for x in 0..w * 2 {
+            let col = x / 2;
+            let other = neighbour(x, w);
+            let a = src.pixels[row + col];
+            let b = src.pixels[row + other];
+            let c = src.pixels[next + col];
+            let d = src.pixels[next + other];
+            let channel = |i: usize| {
+                ((9 * u16::from(a[i]) + 3 * (u16::from(b[i]) + u16::from(c[i])) + u16::from(d[i]) + 8) / 16) as u8
+            };
+            dst.pixels[y * 2 * w + x] = Color32::from_rgba_premultiplied(
+                channel(0), channel(1), channel(2), channel(3),
+            );
+        }
+    }
+    dst
 }
 
 fn display_columns(pv: &[u8]) -> Vec<[u8; 4]> {
@@ -194,5 +314,18 @@ mod tests {
         let small = resize(line, [2, 1]);
         assert_eq!(small.pixels[0], small.pixels[1]);
         assert_eq!(small.pixels[0].a(), 28);
+    }
+
+    #[test]
+    fn retina_preserves_the_border_and_interpolates_encoded_edges() {
+        let mut src = ColorImage::new([2, 2], Color32::TRANSPARENT);
+        src.pixels[0] = Color32::WHITE;
+        let img = double_pixels(src);
+        assert_eq!(img.size, [4, 4]);
+        assert_eq!(img.pixels[0], Color32::WHITE);
+        assert_eq!(img.pixels[1].to_array(), [191; 4]);
+        assert_eq!(img.pixels[5].to_array(), [143; 4]);
+        assert_eq!(img.pixels[10].to_array(), [16; 4]);
+        assert_eq!(img.pixels[15], Color32::TRANSPARENT);
     }
 }

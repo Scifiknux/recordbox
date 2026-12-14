@@ -244,13 +244,27 @@ fn colour([l, r, low, red, green, blue]: [u8; 6], mode: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+fn colour_level(col: &[u8; 6]) -> i8 {
+    (col[3] as i8).max(col[4] as i8).max(col[5] as i8)
+}
+
 pub(super) fn colour_image(src: &[[u8; 6]], mode: u8) -> ColorImage {
+    #[cfg(target_os = "macos")]
+    {
+        let peak = src.iter().map(colour_level).max().unwrap_or(1).max(1) as f32;
+        if let Some(img) = retina::colour_strip(src, mode, peak) {
+            return img;
+        }
+    }
+    quick_colour_image(src, mode)
+}
+
+pub(super) fn quick_colour_image(src: &[[u8; 6]], mode: u8) -> ColorImage {
     let width = src.len();
     let mut img = ColorImage::new([width, 25], Color32::TRANSPARENT);
-    let levels = |col: &[u8; 6]| col[3..].iter().map(|&v| v as i8).max().unwrap();
-    let peak = src.iter().map(levels).max().unwrap_or(1).max(1) as f32;
+    let peak = src.iter().map(colour_level).max().unwrap_or(1).max(1) as f32;
     for (x, v) in src.iter().enumerate() {
-        let height = levels(v) as f32 / peak * 25.;
+        let height = colour_level(v) as f32 / peak * 25.;
         let white = v[5] as i8 as f32 / peak * 25.;
         let c = colour(*v, mode);
         for i in 0..height.ceil().min(24.) as usize {
@@ -274,6 +288,40 @@ pub(super) fn colour_image(src: &[[u8; 6]], mode: u8) -> ColorImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs generated whole-track images"]
+    fn compare_overview_images() {
+        const ROW: usize = 4 + 1200 * 6 + 1200 * 25 * 4;
+        let path = std::env::var("PREPDECK_STRIP_ORACLE").unwrap();
+        let data = std::fs::read(path).unwrap();
+        assert_eq!(data.len(), 45 * ROW);
+        let mut counts = [0; 3];
+        let mut differences = [0; 3];
+        let mut elapsed = [std::time::Duration::ZERO; 3];
+        for row in data.chunks_exact(ROW) {
+            let mode = u32::from_le_bytes(row[..4].try_into().unwrap()) as usize;
+            let (raw, expected) = row[4..].split_at(1200 * 6);
+            let columns = raw.as_chunks::<6>().0;
+            let start = std::time::Instant::now();
+            let image = if mode == 2 {
+                let bands: Vec<_> = columns.iter().map(|v| [v[3], v[4], v[5]]).collect();
+                band_image(&bands)
+            } else {
+                colour_image(columns, mode as u8)
+            };
+            elapsed[mode] += start.elapsed();
+            assert_eq!(image.size, [1200, 25]);
+            counts[mode] += image.pixels.len();
+            differences[mode] += image.pixels.iter().zip(expected.chunks_exact(4))
+                .filter(|(a, b)| a.to_array() != *b)
+                .count();
+        }
+        eprintln!("Blue, RGB, 3Band {counts:?} pixels, {differences:?} differences in {elapsed:?}");
+        assert_eq!(counts, [450_000; 3]);
+        assert_eq!(differences, [0; 3]);
+    }
 
     #[test]
     fn partial_edges_blend_over_transparency_and_other_bands() {

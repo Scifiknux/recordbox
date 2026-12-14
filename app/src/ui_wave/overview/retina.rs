@@ -7,7 +7,70 @@ use core_graphics::base::kCGImageAlphaPremultipliedLast;
 use core_graphics::color_space::{kCGColorSpaceSRGB, CGColorSpace};
 use core_graphics::context::CGContext;
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+use core_graphics::gradient::{CGGradient, CGGradientDrawingOptions};
 use eframe::egui::ColorImage;
+
+fn srgb() -> Option<CGColorSpace> {
+    // SAFETY: the system colour-space name lives for the entire process.
+    CGColorSpace::create_with_name(unsafe { kCGColorSpaceSRGB })
+}
+
+fn bitmap(space: &CGColorSpace, w: usize, h: usize) -> CGContext {
+    CGContext::create_bitmap_context(None, w, h, 8, w * 4, space, kCGImageAlphaPremultipliedLast)
+}
+
+// WidgetLoudView::createWholeImage draws each Blue or RGB column as two
+// overlapping lines. The white underlay follows the high frequencies.
+// The gradient continues past the last filled pixel, even at full height.
+pub(super) fn colour_strip(src: &[[u8; 6]], mode: u8, peak: f32) -> Option<ColorImage> {
+    let width = src.len();
+    if width == 0 || width > 4096 {
+        return None;
+    }
+    let space = srgb()?;
+    let mut cg = bitmap(&space, width, 25);
+    let unit = |v: u8| (v as f32 * (1. / 255.)) as f64;
+    let top = |v: i8| {
+        let y = ((v as f32 + peak) * 0.5 * peak.recip()).clamp(0., 1.);
+        (1. - y).mul_add(50., -1.)
+    };
+    cg.set_rgb_fill_color(1., 1., 1., unit(128));
+    for (x, col) in src.iter().enumerate() {
+        let rect = |y: f32| {
+            CGRect::new(
+                &CGPoint::new(x as f64, 1.),
+                &CGSize::new(1., (24. - y.max(0.)) as f64),
+            )
+        };
+        let white = top(col[5] as i8);
+        if white < 24. {
+            cg.fill_rect(rect(white));
+        }
+        let y = top(super::colour_level(col));
+        if y >= 24. {
+            continue;
+        }
+        let [r, g, b, _] = super::colour(*col, mode).to_array().map(unit);
+        let gradient = CGGradient::create_with_color_components(
+            &space,
+            &[r, g, b, unit(128), r, g, b, 1.],
+            &[0., 1.],
+            2,
+        );
+        cg.save();
+        cg.clip_to_rect(rect(y));
+        cg.translate(0., 25.);
+        cg.scale(1., -1.);
+        cg.draw_linear_gradient(
+            &gradient,
+            CGPoint::new(0., y as f64),
+            CGPoint::new(0., 25.),
+            CGGradientDrawingOptions::all(),
+        );
+        cg.restore();
+    }
+    Some(ColorImage::from_rgba_premultiplied([width, 25], cg.data()))
+}
 
 pub(super) fn scaled(image: &ColorImage, [w, h]: [usize; 2]) -> Option<ColorImage> {
     let [sw, sh] = image.size;
@@ -20,26 +83,13 @@ pub(super) fn scaled(image: &ColorImage, [w, h]: [usize; 2]) -> Option<ColorImag
     {
         return None;
     }
-    // SAFETY: the immutable colour-space name belongs to CoreGraphics for
-    // the lifetime of the process. Both bitmaps allocate their own storage.
-    let space = CGColorSpace::create_with_name(unsafe { kCGColorSpaceSRGB })?;
-    let bitmap = |width, height| {
-        CGContext::create_bitmap_context(
-            None,
-            width,
-            height,
-            8,
-            width * 4,
-            &space,
-            kCGImageAlphaPremultipliedLast,
-        )
-    };
-    let mut source = bitmap(sw, sh);
+    let space = srgb()?;
+    let mut source = bitmap(&space, sw, sh);
     for (dest, pixel) in source.data().chunks_exact_mut(4).zip(&image.pixels) {
         dest.copy_from_slice(&pixel.to_array());
     }
     let src = source.create_image()?;
-    let mut result = bitmap(w, h);
+    let mut result = bitmap(&space, w, h);
     let area = CGRect::new(&CGPoint::new(0., 0.), &CGSize::new(w as f64, h as f64));
     result.draw_image(area, &src);
     // The intermediate already contains premultiplied colour. The second
