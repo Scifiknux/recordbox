@@ -127,6 +127,20 @@ pub fn track_mode(conn: &Connection, track_id: i64) -> Option<i64> {
     conn.query_row("SELECT mode FROM sampler_samples WHERE track_id=?1 ORDER BY id LIMIT 1", [track_id], |r| r.get(0)).ok()
 }
 
+/// The row icons and the Attribute filter must agree with track_mode.
+/// The lowest sample ID wins when an older library has more than one row.
+pub(crate) fn track_types(conn: &Connection) -> std::collections::HashMap<i64, u8> {
+    let mut result = std::collections::HashMap::new();
+    if let Ok(mut st) = conn.prepare("SELECT track_id,mode FROM sampler_samples WHERE track_id>0 ORDER BY id") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+            for (track, mode) in rows.flatten() {
+                result.entry(track).or_insert_with(|| type_of_mode(mode));
+            }
+        }
+    }
+    result
+}
+
 /// Set the mode of the sample rows made from these collection tracks.
 pub fn set_track_mode(conn: &Connection, track_ids: &[i64], mode: i64) {
     for t in track_ids {
@@ -508,6 +522,10 @@ impl App {
                     out.push(s);
                 }
             }
+        }
+        if !out.is_empty() {
+            self.cue_tools.sample_types = None;
+            self.list_dirty = true;
         }
         out
     }

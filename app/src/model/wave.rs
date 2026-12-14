@@ -21,12 +21,57 @@ pub struct MeasuredWave {
 }
 
 const HEADER: &[u8; 5] = b"\x03WAVE";
-const FIXED: usize = HEADER.len() + 12 + 400 + 100 + 1200 * (6 + 3) + 6;
+const PREFIX: usize = HEADER.len() + 12;
+const FIXED: usize = PREFIX + 400 + 100 + 1200 * (6 + 3) + 6;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WaveOverview {
+    Bands(Vec<[u8; 3]>),
+    Colour(Vec<[u8; 6]>),
+}
+
+// The track list can use just the part it needs, without allocating or
+// decoding a full track's worth of 150 Hz data for each newly visible row.
+fn layout(header: &[u8], len: usize) -> Option<(usize, usize, usize)> {
+    let mut data = header.strip_prefix(HEADER)?;
+    let mut count = || Some(u32::from_le_bytes(take(&mut data, 4)?.try_into().ok()?) as usize);
+    let linear = count()?;
+    let blue = count()?;
+    let detail = count()?;
+    let expected = FIXED
+        .checked_add(linear.checked_mul(8)?)?
+        .checked_add(blue)?
+        .checked_add(detail.checked_mul(5)?)?;
+    (len == expected && detail != 0 && blue != 0 && linear == detail)
+        .then_some((linear, blue, detail))
+}
+
+impl WaveOverview {
+    pub(crate) fn load(
+        len: usize,
+        bands: bool,
+        mut read: impl FnMut(usize, &mut [u8]) -> Option<()>,
+    ) -> Option<Self> {
+        let mut header = [0; PREFIX];
+        read(0, &mut header)?;
+        let (linear, blue, _) = layout(&header, len)?;
+        if bands {
+            let mut data = vec![[0; 3]; 1200];
+            read(len - 6 - 3 * 1200, data.as_flattened_mut())?;
+            Some(Self::Bands(data))
+        } else {
+            let mut data = vec![[0; 6]; 1200];
+            read(PREFIX + 8 * linear + 500 + blue, data.as_flattened_mut())?;
+            Some(Self::Colour(data))
+        }
+    }
+}
 
 impl MeasuredWave {
     pub(super) fn encode(&self, linear: &[[u8; 8]]) -> Vec<u8> {
         let blue = self.blue_detail.len();
         let detail = self.rgb_detail.len();
+        debug_assert_eq!(linear.len(), detail);
         debug_assert_eq!(self.bands.0.len(), detail);
         debug_assert_eq!(self.bands.1.len(), 1200);
         debug_assert_eq!(self.rgb.len(), 1200);
@@ -52,19 +97,8 @@ impl MeasuredWave {
     }
 
     pub(super) fn decode(bytes: &[u8]) -> Option<Waveform> {
-        let mut data = bytes.strip_prefix(HEADER)?;
-        let mut count = || Some(u32::from_le_bytes(take(&mut data, 4)?.try_into().ok()?) as usize);
-        let linear = count()?;
-        let blue_len = count()?;
-        let detail = count()?;
-        // Validate the complete footprint before allocating from stored counts.
-        let expected = FIXED
-            .checked_add(linear.checked_mul(8)?)?
-            .checked_add(blue_len)?
-            .checked_add(detail.checked_mul(5)?)?;
-        if expected != bytes.len() || detail == 0 || blue_len == 0 || linear == 0 {
-            return None;
-        }
+        let (linear, blue_len, detail) = layout(bytes, bytes.len())?;
+        let mut data = &bytes[PREFIX..];
         let frames = read(&mut data, linear)?;
         let blue = take(&mut data, 400)?.try_into().ok()?;
         let small = take(&mut data, 100)?.try_into().ok()?;

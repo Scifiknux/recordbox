@@ -93,77 +93,72 @@ fn icon_cue(p: &egui::Painter, left_center: egui::Pos2, col: Color32) {
     p.text(r.center() + vec2(0.0, 0.2), Align2::CENTER_CENTER, "CUE", bold(6.5), col);
 }
 
-/// Attribute column (60 pt, two 30 pt halves as in the original): left half now playing,
-/// missing file and Tag List marks plus the colour; right half the analysis state and CUE.
+/// The local Attribute and Status cells, in the same order as the header.
+/// A duplicate-files list can also reserve a middle cell for cloud status.
 pub fn status_cell(app: &mut App, ui: &mut Ui, t: &Track, r: Rect) {
     let p = ui.painter().with_clip_rect(r);
     let a = Rect::from_min_size(r.min, vec2(30.0, r.height()));
-    // Three 30 pt cells: state, (rekordbox's cloud status, not used here), attributes.
-    let b = Rect::from_min_max(pos2((r.max.x - 30.0).max(r.min.x + 30.0), r.min.y), r.max);
-    p.line_segment([pos2(a.max.x - 0.5, r.min.y), pos2(a.max.x - 0.5, r.max.y)], Stroke::new(1.0, BG));
-    p.line_segment([pos2(b.min.x - 0.5, r.min.y), pos2(b.min.x - 0.5, r.max.y)], Stroke::new(1.0, BG));
-    let cy = r.center().y;
-    let mut tips: Vec<&str> = vec![];
-    let loaded = app.deck.track == Some(t.id);
+    let b = Rect::from_min_max(pos2((r.max.x - 30.0).max(a.max.x), r.min.y), r.max);
+    let mut tips = vec![];
+    for x in [a.max.x, b.min.x] {
+        p.rect_filled(Rect::from_min_max(pos2(x - 1.0, r.min.y), pos2(x, r.max.y)), 0.0, BG);
+    }
+    crate::ui_edit::attribute_icons(app, &p.with_clip_rect(a), a, t.id, &mut tips);
+    let p = p.with_clip_rect(b);
+    let cy = b.center().y;
+    let loaded = (0..app.deck_count()).find(|&n| app.deck_of(n).track == Some(t.id));
     let in_tag = app.ext.tag_set.contains(&t.id);
-    // Left half.
-    if t.missing {
-        icon_missing(&p, pos2(a.min.x + 9.0, cy));
+    let cued = app.cue_counts.get(&t.id).is_some_and(|(h,m)| h+m > 0);
+    // ListViewer::paintStatusColumn selects a single right glyph in priority
+    // order. Loading a cued track replaces the CUE mark until it is ejected.
+    let paired = t.grid_locked || t.analyzed == 1;
+    let right = pos2(b.min.x + if paired { 21.5 } else { 14.5 }, cy);
+    let mut occupied = true;
+    if t.analyzed == 2 {
+        icon_unsupported(&p, right);
+        tips.push("File format not supported");
+    } else if t.missing {
+        icon_missing(&p, right);
         tips.push("File is missing");
-    } else if loaded {
-        // The original's `playing` glyph: a 7×8 pt triangle.
-        let c = pos2(a.min.x + 9.0, cy);
-        let col = if app.playing() { PLAY_GREEN } else { WHITE.c() };
-        p.add(egui::Shape::convex_polygon(vec![c + vec2(-3.5, -4.0), c + vec2(3.5, 0.0), c + vec2(-3.5, 4.0)], col, Stroke::NONE));
-        tips.push("Now playing");
-    }
-    if in_tag {
-        icon_tag_list(&p, pos2(a.min.x + 21.0, cy), gy(0xA0A0A0));
+    } else if let Some(deck) = loaded {
+        if app.performance() {
+            p.text(right, Align2::CENTER_CENTER, (deck + 1).to_string(), rb_bold(10.5), WHITE.c());
+        } else {
+            p.add(egui::Shape::convex_polygon(vec![right + vec2(-3.5,-4.0),right + vec2(-3.5,4.0),right + vec2(3.5,0.0)], WHITE.c(), Stroke::NONE));
+        }
+        tips.push("Track loaded");
+    } else if t.analyzed == 3 {
+        let total = app.analysis_total.max(1) as f32;
+        let pending = app.pool.pending.load(std::sync::atomic::Ordering::Relaxed) as f32;
+        let frac = ((total - pending) / total).clamp(0.0, 1.0);
+        let tt = app.ctx.input(|i| i.time) as f32;
+        let ic = pos2(b.min.x + 7.0, cy);
+        ring(&p, ic, 4.6, 0.0, std::f32::consts::TAU, Stroke::new(1.4, gy(0x4A4A4A)));
+        ring(&p, ic, 4.6, tt * 4.0, std::f32::consts::TAU * (0.15 + 0.85 * frac), Stroke::new(1.6, BLUE));
+        p.text(pos2(b.min.x + 13.0, cy), Align2::LEFT_CENTER, format!("{}%", (frac * 100.0) as i32), FontId::proportional(8.0), DIM2.c());
+        app.ctx.request_repaint();
+        tips.push("Now Analyzing");
+    } else if in_tag {
+        icon_tag_list(&p, right, gy(0xA0A0A0));
         tips.push("Track exists in the Tag List");
-    } else if t.color > 0 {
-        p.rect_filled(Rect::from_center_size(pos2(a.min.x + 21.0, cy), vec2(8.0, 8.0)), 1.0, label_color(t.color));
-    }
-    // Right half.
-    let cued = app.cue_counts.get(&t.id).map(|(h, m)| h + m > 0).unwrap_or(false);
-    let ic = pos2(b.min.x + 8.0, cy);
-    match t.analyzed {
-        3 => {
-            // Analysing: a ring that fills with the progress of the analysis run.
-            let total = app.analysis_total.max(1) as f32;
-            let pending = app.pool.pending.load(std::sync::atomic::Ordering::Relaxed) as f32;
-            let frac = ((total - pending) / total).clamp(0.0, 1.0);
-            let tt = app.ctx.input(|i| i.time) as f32;
-            ring(&p, ic, 4.6, 0.0, std::f32::consts::TAU, Stroke::new(1.4, gy(0x4A4A4A)));
-            ring(&p, ic, 4.6, tt * 4.0, std::f32::consts::TAU * (0.15 + 0.85 * frac), Stroke::new(1.6, BLUE));
-            p.text(pos2(b.min.x + 15.0, cy), Align2::LEFT_CENTER, format!("{}%", (frac * 100.0) as i32), FontId::proportional(8.0), DIM2.c());
-            app.ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            tips.push("Now Analyzing");
-        }
-        2 => {
-            icon_unsupported(&p, ic);
-            tips.push("File format not supported");
-        }
-        0 => {
-            // Not analysed: an empty ring.
-            p.circle_stroke(ic, 4.6, Stroke::new(1.3, gy(0x787878)));
-            p.circle_filled(ic, 1.2, gy(0x787878));
-            tips.push("Track is not analyzed");
-        }
-        _ => {}
-    }
-    // Reference 01/04: the skin's 21 x 9 pt "CUE" mark (#969696) starts 12 pt into the half and
-    // runs under the column line; the analysed star (12 x 11 pt, white) sits over its first
-    // letter, or in the middle of the half when there is no cue.
-    if cued && t.analyzed != 3 {
-        p.with_clip_rect(Rect::from_min_max(b.min, pos2(b.max.x - 1.0, b.max.y))).text(pos2(b.min.x + 12.2, cy + 0.6), Align2::LEFT_CENTER, "CUE", rb(10.2), if t.analyzed == 1 { DIM.c() } else { OFF.c() });
+    } else if cued {
+        let x = if paired { 12.2 } else { 4.0 };
+        p.text(pos2(b.min.x + x, cy + 0.6), Align2::LEFT_CENTER, "CUE", rb(10.2), DIM.c());
         tips.push("Track has Hot Cue/Memory Cue");
+    } else {
+        occupied = false;
     }
-    if t.analyzed == 1 {
-        let sc = pos2(b.min.x + if cued { 7.5 } else { 14.5 }, cy - 0.5);
-        crate::icons_src::star(&p, sc + vec2(0.0, 0.0), true, WHITE.c());
+    let left = pos2(b.min.x + if occupied {7.5} else {14.5}, cy - 0.5);
+    if t.grid_locked && t.analyzed != 3 {
+        crate::icons_src::tree_lock(&p, left, DIM.c(), BG.c());
+        tips.push("Analysis locked");
+    } else if t.analyzed == 1 {
+        crate::icons_src::star(&p, left, true, WHITE.c());
+    } else if t.analyzed == 0 && !occupied {
+        p.circle_stroke(left, 4.6, Stroke::new(1.3, gy(0x787878)));
+        p.circle_filled(left, 1.2, gy(0x787878));
+        tips.push("Track is not analyzed");
     }
-    // The middle cell: EDIT and Track Type attributes (ui_edit.rs).
-    crate::ui_edit::attribute_icons(app, &p, Rect::from_min_max(pos2(a.max.x, r.min.y), pos2(b.min.x, r.max.y)), t.id, &mut tips);
     if !tips.is_empty() && app.prefs.tooltips && ui.rect_contains_pointer(r) {
         let resp = ui.interact(r, ui.id().with(("attr_tip", t.id, r.min.y as i32)), Sense::hover());
         resp.on_hover_text(tips.join("\n"));

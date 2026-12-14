@@ -93,7 +93,7 @@ pub fn sort_hot(cues: &mut [Cue]) -> bool {
 
 impl CueTools {
     pub fn cached_type(&self, id: i64) -> Option<u8> {
-        self.types.as_ref().and_then(|m| m.get(&id).copied()).filter(|t| *t != 0)
+        self.sample_types.as_ref().and_then(|m| m.get(&id)).or_else(|| self.types.as_ref()?.get(&id)).copied().filter(|t| *t != 0)
     }
     pub fn has_type(&self, id: i64) -> bool {
         self.cached_type(id).is_some()
@@ -108,6 +108,8 @@ pub struct CueTools {
     pub message: Option<(String, String)>,
     /// Sampler play mode per track: 1 Oneshot, 2 Loop (absent: Normal). Loaded on first use.
     types: Option<HashMap<i64, u8>>,
+    /// A sample row overrides the saved setting, even when explicitly Normal.
+    pub(crate) sample_types: Option<HashMap<i64, u8>>,
 }
 
 impl App {
@@ -207,6 +209,9 @@ impl App {
     /// Read the kept Track Types once (for drawing, which then reads `cue_tools.cached_type`).
     pub fn track_types_ready(&mut self) {
         let _ = self.track_types();
+        if self.cue_tools.sample_types.is_none() {
+            self.cue_tools.sample_types = Some(crate::sampler_lib::track_types(&self.db.conn));
+        }
     }
 
     /// The value kept for tracks that have no sample row.
@@ -226,6 +231,8 @@ impl App {
         }
         let s = serde_json::to_string(&*m).unwrap_or_default();
         self.db.set_setting("track_types", &s);
+        self.cue_tools.sample_types = None;
+        self.list_dirty = true;
     }
 }
 

@@ -1,0 +1,258 @@
+use super::{Layers, BLANK};
+use crate::app::Deck;
+use crate::model::Waveform;
+use crate::theme::*;
+use crate::ui_kit::Bars;
+use eframe::egui::{Color32, ColorImage, Painter};
+
+fn treble(v: u8) -> f32 {
+    (0.5 - 0.5 * ((v as i8 as f64 / 128.) * 3.14159265).cos()) as f32 * 128.
+}
+
+fn band_peak(cols: &[[u8; 3]]) -> f32 {
+    cols.iter()
+        .map(|&[l, m, h]| l as i8 as f32 + m as i8 as f32 + treble(h))
+        .fold(1f32, f32::max)
+        .min(128.)
+}
+
+// WidgetLoudView::create3BandsWholeImage. The overview uses a common
+// peak for the three stacked bands. Its treble curve differs from the
+// detail colour and needs to be applied before computing the peak.
+fn stacked([l, m, h]: [u8; 3], peak: f32, height: f32) -> Layers {
+    let lo = l as i8 as f32 * 1.2;
+    let mid = lo + m as i8 as f32 * 0.6;
+    let top = mid + treble(h) * 1.2;
+    let scale = |v: f32| (v / peak * height).clamp(1., height);
+    [
+        (scale(top), Color32::WHITE),
+        (scale(mid), Color32::from_rgb(255, 166, 0)),
+        (scale(lo), WAVE_LOW),
+    ]
+}
+
+pub(crate) fn overview(
+    p: &Painter,
+    deck: &Deck,
+    w: &Waveform,
+    mode: u8,
+    x0: f32,
+    width: f32,
+    base: f32,
+    height: f32,
+    progress: f32,
+) {
+    let n = width.max(1.) as usize;
+    let mut bars = Bars::new();
+    let mut put = |i: usize, layer: Layers| {
+        let x = x0 + i as f32 + 0.5;
+        let played = i as f32 / (n as f32) < progress;
+        for (h, c) in layer {
+            bars.column(
+                x,
+                base,
+                base - h,
+                if played { c.gamma_multiply(0.45) } else { c },
+            );
+        }
+    };
+    let measured = w.measured.as_deref();
+    let zoom = deck.zoom.get();
+    let src = if mode >= 2 {
+        deck.rb_wave
+            .as_ref()
+            .or_else(|| measured.map(|wave| &wave.bands))
+            .map(|b| b.1.as_slice())
+            .filter(|b| !b.is_empty())
+            .or_else(|| zoom.map(|z| z.whole.as_slice()))
+            .map(Source::Bands)
+    } else {
+        measured
+            .map(|w| w.rgb.as_slice())
+            .or_else(|| zoom.map(|z| z.rgb.as_slice()))
+            .map(|c| Source::Colour(c, mode))
+    };
+    if let Some(src) = src {
+        paint(p, src, x0, width, base, height, progress);
+        return;
+    } else {
+        let cols = w.columns(n);
+        if mode >= 2 {
+            let values: Vec<_> = cols
+                .iter()
+                .map(crate::export::anlz::three_band_overview)
+                .collect();
+            let peak = band_peak(&values);
+            for (i, v) in values.into_iter().enumerate() {
+                put(i, stacked(v, peak, height));
+            }
+        } else {
+            let top = cols
+                .iter()
+                .map(|c| {
+                    let d = Waveform::disp(c);
+                    d[0].max(d[1])
+                })
+                .max()
+                .unwrap_or(255)
+                .max(1) as f32;
+            let norm = (255. / top).min(4.);
+            for (i, c) in cols.iter().enumerate() {
+                let v = Waveform::disp(c).map(|v| (v as f32 * norm).min(255.) as u8);
+                let (h, c) = crate::ui_player::wave_bars(mode, v)[0];
+                put(i, [(h * height, c), BLANK, BLANK]);
+            }
+        }
+    }
+    bars.paint(p);
+}
+
+// WidgetLoudView prepares its overview as a 1200 by 25 image. Rasterise
+// once on the original grid, including partial coverage of edge pixels.
+// Scaling the bars themselves to the destination width drops narrow hits.
+pub(super) fn band_image(src: &[[u8; 3]]) -> eframe::egui::ColorImage {
+    let w = src.len();
+    let mut image = eframe::egui::ColorImage::new([w, 25], Color32::TRANSPARENT);
+    let peak = band_peak(src);
+    for (x, &triple) in src.iter().enumerate() {
+        for (h, col) in stacked(triple, peak, 24.) {
+            for i in 0..h.ceil().min(24.) as usize {
+                let cell = &mut image.pixels[(23 - i) * w + x];
+                let mix = (h - i as f32).clamp(0., 1.);
+                *cell = cell.lerp_to_gamma(col, mix);
+            }
+        }
+    }
+    image
+}
+
+#[derive(Hash)]
+enum Source<'a> {
+    Bands(&'a [[u8; 3]]),
+    Colour(&'a [[u8; 6]], u8),
+}
+
+fn paint(p: &Painter, src: Source<'_>, x0: f32, width: f32, base: f32, height: f32, progress: f32) {
+    use eframe::egui::{pos2, Rect, TextureHandle, TextureOptions};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(u64,TextureHandle)>>=Default::default();
+    }
+    let mut hash = DefaultHasher::new();
+    src.hash(&mut hash);
+    let key = hash.finish();
+    let texture = CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((_, texture)) = cache.iter().find(|e| e.0 == key) {
+            return texture.clone();
+        }
+        let image = match src {
+            Source::Bands(src) => band_image(src),
+            Source::Colour(src, mode) => colour_image(src, mode),
+        };
+        let texture = p
+            .ctx()
+            .load_texture("overview", image, TextureOptions::LINEAR);
+        if cache.len() >= 16 {
+            drop(cache.remove(0));
+        }
+        cache.push((key, texture.clone()));
+        texture
+    });
+    let y = base - height;
+    let rect = Rect::from_min_max(pos2(x0, y), pos2(x0 + width, base + height / 24.));
+    let mut left = rect;
+    left.max.x = x0 + width * progress.clamp(0., 1.);
+    let mut right = rect;
+    right.min.x = left.max.x;
+    for (part, tint) in [
+        (left, Color32::WHITE.gamma_multiply(0.45)),
+        (right, Color32::WHITE),
+    ] {
+        if part.width() > 0. {
+            p.with_clip_rect(part).image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                tint,
+            );
+        }
+    }
+}
+
+// WidgetLoudView::createWholeImage uses the white (high-frequency) part
+// as a translucent underlay, and a separate gradient for the body.
+fn colour([l, r, low, red, green, blue]: [u8; 6], mode: u8) -> Color32 {
+    if mode == 0 {
+        let peak = (l as i8).max(r as i8) as i32;
+        let index = if peak <= 0 || low > 127 {
+            7
+        } else {
+            (8 * (peak - low as i32) / peak).clamp(0, 7) as usize
+        };
+        return hex([
+            0x106098, 0x1080B8, 0x0890F8, 0x10B8E8, 0x78C0E0, 0x90C0F8, 0x90C0F8, 0xD0E8F8,
+        ][index]);
+    }
+    let levels = [red, green, blue].map(|v| v as i8);
+    let peak = levels.into_iter().max().unwrap();
+    if peak <= 0 {
+        return Color32::WHITE;
+    }
+    let scale = 1. / peak as f32;
+    let [r, g, b] = levels.map(|v| (v as f32 * 255. * scale) as u8);
+    Color32::from_rgb(r, g, b)
+}
+
+pub(super) fn colour_image(src: &[[u8; 6]], mode: u8) -> ColorImage {
+    let width = src.len();
+    let mut img = ColorImage::new([width, 25], Color32::TRANSPARENT);
+    let levels = |col: &[u8; 6]| col[3..].iter().map(|&v| v as i8).max().unwrap();
+    let peak = src.iter().map(levels).max().unwrap_or(1).max(1) as f32;
+    for (x, v) in src.iter().enumerate() {
+        let height = levels(v) as f32 / peak * 25.;
+        let white = v[5] as i8 as f32 / peak * 25.;
+        let c = colour(*v, mode);
+        for i in 0..height.ceil().min(24.) as usize {
+            let offset = i as f32;
+            let light = (white - offset).clamp(0., 1.) * 0.5;
+            let alpha =
+                (height - offset).clamp(0., 1.) * (1. - 0.5 * (offset + 1.5) / (height + 1.));
+            let back = light * (1. - alpha);
+            let pixel = |v: u8| (v as f32 * alpha + 255. * back).round() as u8;
+            img.pixels[(23 - i) * width + x] = Color32::from_rgba_premultiplied(
+                pixel(c.r()),
+                pixel(c.g()),
+                pixel(c.b()),
+                pixel(255),
+            );
+        }
+    }
+    img
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn colours_are_normalised_independently_of_whole_track_height() {
+        let quiet = [100, 60, 75, 20, 10, 0];
+        let loud = [100, 60, 100, 100, 50, 0];
+        assert_eq!(colour(quiet, 1), colour(loud, 1));
+        assert_eq!(colour(quiet, 0), hex(0x0890F8));
+        assert_eq!(colour(loud, 0), hex(0x106098));
+        let image = colour_image(&[quiet, loud, [0; 6]], 1);
+        let heights: Vec<_> = (0..3)
+            .map(|x| {
+                image
+                    .pixels
+                    .iter()
+                    .skip(x)
+                    .step_by(3)
+                    .filter(|p| p.a() != 0)
+                    .count()
+            })
+            .collect();
+        assert_eq!(heights, [5, 24, 0]);
+    }
+}

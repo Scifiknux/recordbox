@@ -145,9 +145,8 @@ pub struct EditState {
     menu_shown: Vec<bool>,
     /// Tracks made by a render (their `edit_of_<id>` link), read once and kept current.
     pub edited: Option<std::collections::HashSet<i64>>,
-    /// The Attribute column's filter list: None = "Select all"; else (Edited Tracks, No
-    /// Attribute) ticked.
-    pub attr_filter: Option<(bool, bool)>,
+    /// None when all local attributes are selected.
+    pub attr_filter: Option<AttributeFilter>,
     pub attr_popup: bool,
 }
 
@@ -925,8 +924,7 @@ fn poll_render(app: &mut App) {
 // execFilter` 0x1014d8380, opened from the column's header) has "Edited Tracks" beside
 // "Select all", the cloud items, "LINK file", "Karaoke file" and "No Attribute". The same cell
 // shows `sampler.svg` / `samplerLoop.svg` for a track whose Track Type is Oneshot / Loop.
-// recordbox lists the items that can apply to its library: Select all, Edited Tracks, No
-// Attribute (no cloud, no video LINK or karaoke files).
+// Only the local audio choices apply to this library.
 
 /// The rendered tracks (read from the settings the first time).
 pub fn edited_set(app: &mut App) -> &std::collections::HashSet<i64> {
@@ -947,20 +945,35 @@ pub fn edited_set(app: &mut App) -> &std::collections::HashSet<i64> {
     app.edit.edited.as_ref().unwrap()
 }
 
-/// The Attribute filter lets this track through (call `edited_set` once before filtering).
-pub fn attribute_pass(app: &App, id: i64) -> bool {
-    let Some((edited, none)) = app.edit.attr_filter else { return true };
-    let is_edited = app.edit.edited.as_ref().map(|s| s.contains(&id)).unwrap_or(false);
-    attr_ok(Some((edited, none)), is_edited, app.cue_tools.has_type(id))
+/// BrowseListHeader only enables the funnel on local collection and
+/// playlist views of the main browser. Never filter a list with no funnel.
+pub fn attributes_available(app: &App) -> bool {
+    use crate::app::View;
+    !app.ext.in_sub && matches!(app.view, View::Collection | View::Category { .. } | View::Playlist(_))
 }
 
-/// The filter list's rule: a ticked item lets its tracks through; "No Attribute" is a track
-/// with no attribute icon at all.
-pub fn attr_ok(filter: Option<(bool, bool)>, is_edited: bool, has_type: bool) -> bool {
-    match filter {
-        None => true,
-        Some((edited, none)) => (edited && is_edited) || (none && !is_edited && !has_type),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AttributeFilter {
+    sampler: bool,
+    edited: bool,
+    plain: bool,
+}
+
+impl AttributeFilter {
+    const ALL: Self = Self { sampler: true, edited: true, plain: true };
+    const NONE: Self = Self { sampler: false, edited: false, plain: false };
+
+    fn includes(self, is_edited: bool, is_sample: bool) -> bool {
+        (self.edited && is_edited) || (self.sampler && is_sample) || (self.plain && !is_edited && !is_sample)
     }
+}
+
+/// The caches are initialised once at the start of a filtered list build.
+pub fn attribute_pass(app: &App, id: i64) -> bool {
+    let Some(filter) = app.edit.attr_filter else { return true };
+    if !attributes_available(app) { return true; }
+    let edited = app.edit.edited.as_ref().is_some_and(|s| s.contains(&id));
+    filter.includes(edited, app.cue_tools.has_type(id))
 }
 
 /// rekordbox's `edit/attribute.svg` (19 x 16, grey 149) drawn with its top left at `o`,
@@ -982,7 +995,7 @@ pub fn attribute_icons(app: &mut App, p: &egui::Painter, cell: egui::Rect, id: i
     app.track_types_ready();
     let ty = app.cue_tools.cached_type(id);
     let col = crate::theme::hex(0x959595);
-    let mut x = cell.min.x + 4.0;
+    let mut x = if edited && ty.is_some() { cell.min.x + 0.5 } else if edited { cell.center().x - 7.0 } else { cell.center().x - 5.5 };
     let cy = cell.center().y;
     if edited {
         // (At 75 %: 14 x 12 pt in the 30 pt cell.)
@@ -992,12 +1005,14 @@ pub fn attribute_icons(app: &mut App, p: &egui::Painter, cell: egui::Rect, id: i
     }
     match ty {
         Some(1) => {
+            tips.push("Sampler (Oneshot)");
             // sampler.svg: an arrow, 10 x 9.
             let o = egui::pos2(x, cy - 4.5);
             p.add(egui::Shape::convex_polygon(vec![o + vec2(5.195, 0.0), o + vec2(9.996, 4.5), o + vec2(5.195, 8.996)], col, egui::Stroke::NONE));
             p.rect_filled(egui::Rect::from_min_max(o + vec2(0.0, 4.0), o + vec2(5.2, 5.0)), 0.0, col);
         }
         Some(2) => {
+            tips.push("Sampler (Loop)");
             // samplerLoop.svg: a loop with an arrow, 12 x 8.
             let o = egui::pos2(x, cy - 4.0);
             p.rect_stroke(egui::Rect::from_min_max(o + vec2(3.0, 1.5), o + vec2(10.8, 6.4)), 1.4, egui::Stroke::new(1.4, col), egui::StrokeKind::Middle);
@@ -1007,10 +1022,9 @@ pub fn attribute_icons(app: &mut App, p: &egui::Painter, cell: egui::Rect, id: i
     }
 }
 
-/// The Attribute cell of the list header: a click opens the filter list. Returns true when
-/// the click was taken. `cell`: the header's attribute cell.
-pub fn attribute_header(app: &mut App, ui: &mut egui::Ui, resp: &egui::Response, cell: egui::Rect) -> bool {
-    use egui::{vec2, Align2, RichText};
+/// The first header cell opens the Attribute list.
+pub fn attribute_header(app: &mut App, ui: &mut egui::Ui, resp: &egui::Response, cell: egui::Rect) {
+    use egui::{vec2, RichText};
     let on = app.edit.attr_filter.is_some();
     crate::icons_src::funnel(ui.painter(), egui::pos2(cell.center().x, cell.center().y - 1.0), if on { crate::theme::TILE_ON.c() } else { crate::theme::DIM.c() });
     let hit = resp.clicked() && resp.interact_pointer_pos().map(|pp| cell.contains(pp)).unwrap_or(false);
@@ -1023,30 +1037,28 @@ pub fn attribute_header(app: &mut App, ui: &mut egui::Ui, resp: &egui::Response,
         let area = egui::Area::new(egui::Id::new("attr_filter_list")).order(egui::Order::Foreground).fixed_pos(cell.left_bottom() + vec2(0.0, 2.0)).show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).fill(crate::theme::hex(0x202020)).show(ui, |ui| {
                 ui.set_min_width(170.0);
-                let (mut all, (mut ed, mut none)) = (app.edit.attr_filter.is_none(), app.edit.attr_filter.unwrap_or((true, true)));
-                let mut changed = false;
-                changed |= ui.checkbox(&mut all, RichText::new("Select all").size(11.5)).changed();
-                if changed {
-                    ed = all;
-                    none = all;
+                let mut all = app.edit.attr_filter.is_none();
+                let mut filter = app.edit.attr_filter.unwrap_or(AttributeFilter::ALL);
+                if ui.checkbox(&mut all, RichText::new("Select all").size(11.5)).changed() {
+                    filter = if all { AttributeFilter::ALL } else { AttributeFilter::NONE };
                 }
-                let c1 = ui.checkbox(&mut ed, RichText::new("Edited Tracks").size(11.5)).changed();
-                let c2 = ui.checkbox(&mut none, RichText::new("No Attribute").size(11.5)).changed();
-                if changed || c1 || c2 {
-                    app.edit.attr_filter = if ed && none { None } else { Some((ed, none)) };
+                ui.checkbox(&mut filter.sampler, RichText::new("Sampler").size(11.5));
+                ui.checkbox(&mut filter.edited, RichText::new("Edited Tracks").size(11.5));
+                ui.checkbox(&mut filter.plain, RichText::new("No Attribute").size(11.5));
+                let next = (filter != AttributeFilter::ALL).then_some(filter);
+                if next != app.edit.attr_filter {
+                    app.edit.attr_filter = next;
                     app.list_dirty = true;
                 }
             });
         });
-        let _ = Align2::LEFT_TOP;
-        if !hit && ui.input(|i| i.pointer.any_pressed()) && !area.response.rect.contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default())) {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) || !hit && ui.input(|i| i.pointer.any_pressed()) && !area.response.rect.contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default())) {
             close = true;
         }
         if close {
             app.edit.attr_popup = false;
         }
     }
-    hit
 }
 
 /// Key of the setting that links a rendered track to the track it was edited from.
@@ -1282,15 +1294,13 @@ fn sync_menu(app: &mut App) {
 mod tests {
     #[test]
     fn attribute_filter_lets_edited_tracks_and_plain_ones_through() {
-        assert!(attr_ok(None, false, false) && attr_ok(None, true, true));
-        // Edited Tracks only.
-        assert!(attr_ok(Some((true, false)), true, false));
-        assert!(!attr_ok(Some((true, false)), false, false));
-        // No Attribute only: neither edited nor a sampler type.
-        assert!(attr_ok(Some((false, true)), false, false));
-        assert!(!attr_ok(Some((false, true)), true, false) && !attr_ok(Some((false, true)), false, true));
-        // Nothing ticked: nothing passes.
-        assert!(!attr_ok(Some((false, false)), true, false));
+        for selection in 0..8 {
+            let f = AttributeFilter { sampler: selection & 1 != 0, edited: selection & 2 != 0, plain: selection & 4 != 0 };
+            assert_eq!(f.includes(false, true), f.sampler);
+            assert_eq!(f.includes(true, false), f.edited);
+            assert_eq!(f.includes(false, false), f.plain);
+            assert_eq!(f.includes(true, true), f.edited || f.sampler);
+        }
     }
 
     use super::*;

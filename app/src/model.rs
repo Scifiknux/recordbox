@@ -490,7 +490,7 @@ pub fn nearest_beat(beats: &[Beat], t: f64) -> Option<Beat> {
 }
 
 mod wave;
-pub use wave::{BandWave, MeasuredWave};
+pub use wave::{BandWave, MeasuredWave, WaveOverview};
 
 /// Waveform data per 1/150 s frame, linear levels of the full signal and three bands:
 /// bytes 0..4 = peak × 255 (full, low, mid, high), bytes 4..8 = RMS × 510.
@@ -569,9 +569,9 @@ impl Waveform {
         }
         o
     }
-    /// Display-level preview with `n` columns, 4 bytes each (stored for the track list).
-    pub fn preview_bytes(&self, n: usize) -> Vec<u8> {
-        self.columns(n).iter().flat_map(|c| Self::disp(c)).collect()
+    /// The library keeps 400 columns, including RMS for Related Tracks.
+    pub fn preview_bytes(&self) -> Vec<u8> {
+        self.columns(400).into_flattened()
     }
 }
 

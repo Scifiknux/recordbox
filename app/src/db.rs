@@ -494,11 +494,15 @@ impl Db {
         self.conn.execute("INSERT OR REPLACE INTO waves(track_id,data,preview) VALUES(?1,?2,?3)", params![track, w.to_bytes(), preview])?;
         Ok(())
     }
-    pub fn previews(&self) -> Result<std::collections::HashMap<i64, Vec<u8>>> {
+    pub fn wave_overview(&self, track: i64, bands: bool) -> Option<WaveOverview> {
+        let blob = self.conn.blob_open(rusqlite::MAIN_DB, "waves", "data", track, true).ok()?;
+        WaveOverview::load(blob.len(), bands, |offset, data| blob.read_at_exact(data, offset).ok())
+    }
+    pub fn previews(&self) -> Result<std::collections::HashMap<i64, std::sync::Arc<[u8]>>> {
         let mut st = self.conn.prepare("SELECT track_id, preview FROM waves")?;
         let mut m = std::collections::HashMap::new();
         for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?.flatten() {
-            m.insert(r.0, r.1);
+            m.insert(r.0, r.1.into());
         }
         Ok(m)
     }

@@ -1604,8 +1604,9 @@ fn device_list(app: &mut App, ui: &mut Ui, root: &str, node: Option<u32>, histor
 // ------------------------------------------------------------------------------------ track list
 pub fn col_width(app: &App, c: Col) -> f32 {
     if c == Col::Status {
-        // Fixed: three 30 pt cells (reference 10).
-        return 90.0;
+        // Local tracks have Attribute and Status. Cloud is optional in the
+        // original and absent from a local-only library (references 01-04).
+        return c.width();
     }
     app.prefs.widths.get(&c.key()).copied().unwrap_or(c.width())
 }
@@ -1864,50 +1865,24 @@ pub(crate) fn track_list(app: &mut App, ui: &mut Ui) {
             }
             let sorted = app.prefs.sort_col == *c;
             if *c == Col::Status {
-                // Skin brows_filter: 10 pt, #969696; the column is two 30 pt halves.
-                // Three 30 pt cells: the Track Filter funnel, the My Tag filter funnel, and the
-                // attribute icons' cell.
-                if !app.ext.in_sub {
-                    crate::icons_src::funnel(ui.painter(), pos2(cr.min.x + 15.0, cr.center().y - 1.0), if app.filter_open { TILE_ON.c() } else { DIM.c() });
-                    crate::icons_src::funnel(ui.painter(), pos2(cr.min.x + 45.0, cr.center().y - 1.0), if !app.filter_tags.is_empty() { TILE_ON.c() } else { DIM.c() });
-                }
                 ui.painter().rect_filled(Rect::from_min_max(pos2(cr.min.x + 29.0, cr.min.y), pos2(cr.min.x + 30.0, cr.max.y)), 0.0, BG);
-                ui.painter().rect_filled(Rect::from_min_max(pos2(cr.min.x + 59.0, cr.min.y), pos2(cr.min.x + 60.0, cr.max.y)), 0.0, BG);
+                ui.painter().rect_filled(Rect::from_min_max(pos2(cr.max.x - 1.0, cr.min.y), cr.max), 0.0, BG);
+                resp.context_menu(|ui| crate::ui_library_ext::header_menu(app, ui, Col::Status));
+                if crate::ui_edit::attributes_available(app) {
+                    let cell = Rect::from_min_size(cr.min, vec2(30.0, cr.height()));
+                    crate::ui_edit::attribute_header(app, ui, &resp, cell);
+                }
+                x += cw;
+                continue;
             }
-            let label = if *c == Col::Status { "" } else { c.label() };
+            let label = c.label();
             ui.painter().with_clip_rect(cr).text(pos2(cr.min.x + 7.0, cr.center().y), Align2::LEFT_CENTER, label, rb(TITLE_FONT), if sorted { TILE_ON.c() } else { WHITE.c() });
             if sorted {
                 // Skins sortUp / sortDown: the arrow sits 14 pt from the column's right edge.
-                let ac = if label.is_empty() { pos2(cr.min.x + 74.0, cr.center().y) } else { pos2(cr.max.x - 14.0, cr.center().y) };
+                let ac = pos2(cr.max.x - 14.0, cr.center().y);
                 crate::icons_src::sort_arrow(&ui.painter().with_clip_rect(cr), ac, app.prefs.sort_asc, TILE_ON.c());
             }
             ui.painter().rect_filled(Rect::from_min_max(pos2(cr.max.x - 1.0, cr.min.y), cr.max), 0.0, BG);
-            if *c == Col::Status && app.ext.in_sub {
-                x += cw;
-                continue;
-            }
-            if *c == Col::Status && resp.clicked() && resp.interact_pointer_pos().map(|pp| pp.x >= cr.min.x + 30.0 && pp.x < cr.min.x + 60.0).unwrap_or(false) {
-                // "Show/Hide My Tag filter": the My Tag window, where a tag is Alt-clicked to
-                // filter by it; with tags already chosen the funnel clears them.
-                if app.filter_tags.is_empty() {
-                    crate::ui_browser_ext::set_right_panel(app, if app.prefs.show_mytag { 0 } else { 1 });
-                } else {
-                    app.filter_tags.clear();
-                }
-                app.list_dirty = true;
-                x += cw;
-                continue;
-            }
-            if *c == Col::Status && crate::ui_edit::attribute_header(app, ui, &resp, Rect::from_min_max(pos2(cr.min.x + 60.0, cr.min.y), cr.max)) {
-                x += cw;
-                continue;
-            }
-            if *c == Col::Status && resp.clicked() {
-                app.filter_open = !app.filter_open;
-                app.list_dirty = true;
-                x += cw;
-                continue;
-            }
             if resp.clicked() {
                 if app.prefs.sort_col == *c {
                     app.prefs.sort_asc = !app.prefs.sort_asc;
@@ -2326,12 +2301,6 @@ pub fn list_font(app: &App) -> FontId {
     }
 }
 
-thread_local! {
-    /// Preview-cell bars by (track, columns, height, colour mode), each with a hash of the
-    /// preview data it was built from.
-    static PREVIEW_MESHES: std::cell::RefCell<HashMap<(i64, usize, u32, u8), (u64, egui::Mesh)>> = std::cell::RefCell::new(HashMap::new());
-}
-
 pub(crate) fn draw_cell(app: &mut App, ui: &mut Ui, c: Col, t: &Track, r: Rect, row: usize) {
     let p = ui.painter().with_clip_rect(r.shrink2(vec2(3.0, 0.0)));
     let text_pos = |right: bool| if right { pos2(r.max.x - 4.5, r.center().y) } else { pos2(r.min.x + 5.0, r.center().y) };
@@ -2352,84 +2321,18 @@ pub(crate) fn draw_cell(app: &mut App, ui: &mut Ui, c: Col, t: &Track, r: Rect, 
         Col::Preview => {
             // Reference 01: the cell is a darker box (black on the dark rows, #191919 on the
             // light ones) with 1 pt of the row above and below it; the waveform starts 30 pt
-            // in, ends 5 pt before the column's line and stands on a base 2.5 pt above the
-            // row's foot, at most 9 pt high.
+            // in and ends 5 pt before the column line. PreviewComponent::resized
+            // insets the image vertically by one fifth of the row, in whole points.
             let (x0, x1) = (r.min.x + 30.0, r.max.x - 5.0);
             if r.width() > 40.0 {
                 ui.painter().with_clip_rect(r).rect_filled(Rect::from_min_max(pos2(r.min.x + 1.0, r.min.y + 1.0), pos2(r.max.x - 1.0, r.max.y - 1.0)), 0.0, if row % 2 == 0 { BG.c() } else { gy(0x191919) });
             }
             if let Some(pv) = app.previews.get(&t.id) {
                 let n = (x1 - x0).max(1.0) as usize;
-                // The bars of one cell depend only on the stored preview, the cell's size and the
-                // colour mode, so they are built once (as a mesh at the origin) and moved into
-                // place each frame: rebuilding them for every visible row was most of the cost
-                // of drawing the track list.
-                let hh = (r.height() - 6.0).max(4.0);
-                let wave_color = app.prefs.wave_color;
-                let stamp = pv.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
-                let key = (t.id, n, hh.to_bits(), wave_color);
-                let mut mesh = PREVIEW_MESHES.with(|c| {
-                    let mut c = c.borrow_mut();
-                    if let Some((st, m)) = c.get(&key) {
-                        if *st == stamp {
-                            return m.clone();
-                        }
-                    }
-                    // Stored preview: 400 display-level columns of 4 bytes; resample to the cell width.
-                    let src: Vec<[u8; 4]> = pv.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
-                    let len = src.len().max(1);
-                    let cols: Vec<[u8; 4]> = (0..n)
-                        .map(|i| {
-                            let a = i * len / n;
-                            let b = ((i + 1) * len / n).max(a + 1).min(len);
-                            // Mostly the mean of the columns under each pixel, which keeps the
-                            // track's shape (the maximum alone flattens loud music into a solid
-                            // block), with some of the maximum so single hits still stand out.
-                            let part = src.get(a..b).unwrap_or(&[]);
-                            let mut m = [0u8; 4];
-                            for k in 0..4 {
-                                let mean = part.iter().map(|f| f[k] as f32).sum::<f32>() / part.len().max(1) as f32;
-                                let peak = part.iter().map(|f| f[k]).max().unwrap_or(0) as f32;
-                                m[k] = (0.6 * mean + 0.4 * peak) as u8;
-                            }
-                            m
-                        })
-                        .collect();
-                    let base = 0.0_f32;
-                    let mut bars = crate::ui_kit::Bars::new();
-                    for (k, v) in cols.iter().enumerate() {
-                        let x = k as f32 + 0.5;
-                        if wave_color == 2 {
-                            // 3Band, as rekordbox's preview stacks it (reference 02): the low band
-                            // stands on the base in blue, the mid band sits on top of it in orange
-                            // and the highs on top of that in white. Display levels carry the
-                            // gains 1 / 1.5 / 2.6, taken out again here.
-                            let f = |b: u8, g: f32| b as f32 / 255.0 / g;
-                            let mut y = base;
-                            for (h, cc) in [(f(v[1], 1.0) * 0.46, WAVE_LOW), (f(v[2], 1.5) * 0.40, WAVE_MID), (f(v[3], 2.6) * 0.75, WAVE_HIGH)] {
-                                let top = y - h * hh;
-                                if h > 0.0 {
-                                    bars.column(x, top, y, cc);
-                                }
-                                y = top;
-                            }
-                        } else {
-                            for (h, cc) in crate::ui_player::wave_bars(wave_color, *v) {
-                                bars.column(x, base, base - h * hh, cc);
-                            }
-                        }
-                    }
-                    let m = bars.into_mesh();
-                    if c.len() > 4096 {
-                        c.clear();
-                    }
-                    c.insert(key, (stamp, m.clone()));
-                    m
-                });
-                if !mesh.is_empty() {
-                    mesh.translate(vec2(x0, r.max.y - 2.5));
-                    p.add(egui::Shape::mesh(mesh));
-                }
+                let inset = (r.height() * 0.2).floor();
+                let hh = (r.height().floor() - 2.0 * inset).max(1.0);
+                let wave = Rect::from_min_size(pos2(x0, r.min.y + inset), vec2(n as f32, hh));
+                crate::ui_wave::preview::draw(&p, wave, &app.db, t.id, pv, app.prefs.wave_color);
                 // Hot cue letters at their positions (as the original's preview shows them).
                 if let Some(hc) = app.hot_positions.get(&t.id).filter(|_| app.prefs.cue_markers_on_preview) {
                     let dur = t.duration.max(0.001);

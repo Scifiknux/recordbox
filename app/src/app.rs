@@ -151,7 +151,7 @@ impl Col {
         match self {
             // Default widths measured on the original's Collection view (pt).
             Col::Num => 60.0,
-            Col::Status => 90.0,
+            Col::Status => 60.0,
             Col::Preview => 141.0,
             Col::Artwork => 80.0,
             Col::Title | Col::Artist | Col::Album | Col::Genre => 128.0,
@@ -1113,7 +1113,7 @@ pub struct App {
     pub prefs: Prefs,
     pub tracks: Vec<Track>,
     pub index: HashMap<i64, usize>,
-    pub previews: HashMap<i64, Vec<u8>>,
+    pub previews: HashMap<i64, Arc<[u8]>>,
     pub cue_counts: HashMap<i64, (usize, usize)>,
     pub hot_positions: HashMap<i64, Vec<(f64, i32, u8)>>,
     pub nodes: Vec<PlaylistNode>,
@@ -2091,6 +2091,10 @@ impl App {
     }
 
     pub fn rebuild_list(&mut self) {
+        if self.edit.attr_filter.is_some() && crate::ui_edit::attributes_available(self) {
+            crate::ui_edit::edited_set(self);
+            self.track_types_ready();
+        }
         self.related_built_for = self.related_source();
         let base = self.view_tracks();
         let order: HashMap<i64, usize> = base.iter().enumerate().map(|(i, t)| (*t, i)).collect();
@@ -2517,6 +2521,7 @@ impl App {
 
     pub fn set_view(&mut self, v: View) {
         if self.view != v {
+            self.edit.attr_popup = false;
             self.view = v;
             self.colbrowse = Default::default();
             let manual = matches!(self.view, View::History(_) | View::TagList | View::Suggest(_)) || matches!(self.view, View::Playlist(id) if self.node(id).map(|n| n.kind == NodeKind::Playlist).unwrap_or(false));
@@ -3357,9 +3362,9 @@ impl App {
                 if measured_peak > 0.0 {
                     let _ = self.db.set_peak(id, measured_peak);
                 }
-                let preview: Vec<u8> = res.wave.columns(400).iter().flat_map(|c| c.iter().copied()).collect();
+                let preview = res.wave.preview_bytes();
                 let _ = self.db.save_wave(id, &res.wave, &preview);
-                self.previews.insert(id, preview);
+                self.previews.insert(id, preview.into());
                 if let Some(v) = &res.vocal {
                     let _ = self.db.save_vocal(id, v);
                     if self.deck.track == Some(id) && self.deck.vocal.is_none() {

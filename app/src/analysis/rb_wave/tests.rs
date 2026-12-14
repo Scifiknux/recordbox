@@ -303,3 +303,53 @@ fn mp3_wave_tail_is_silent_and_never_changes_playable_audio() {
     dec.samples[cut..].fill(0.);
     assert_eq!(measure(&dec, false, true).unwrap(), padded);
 }
+
+#[test]
+fn browser_reads_only_the_overview_for_a_visible_row() {
+    use crate::{
+        db::Db,
+        model::{Track, WaveOverview},
+    };
+    let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+    let id = db
+        .insert_track(&Track {
+            path: "preview.wav".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let dec = decoded(
+        (0..100002).map(|i| (i as f32 * 0.019).sin()).collect(),
+        48000,
+    );
+    let mut wave = crate::analysis::waveform(&dec.mono(), 48000.);
+    let preview = wave.preview_bytes();
+    db.save_wave(id, &wave, &preview).unwrap();
+    assert_eq!(db.wave_overview(id, true), None);
+    let data = Arc::new(measure(&dec, false, false).unwrap());
+    wave.measured = Some(data.clone());
+    db.save_wave(id, &wave, &preview).unwrap();
+    assert_eq!(
+        db.wave_overview(id, true),
+        Some(WaveOverview::Bands(data.bands.1.clone()))
+    );
+    assert_eq!(
+        db.wave_overview(id, false),
+        Some(WaveOverview::Colour(data.rgb.clone()))
+    );
+    assert_eq!(&*db.previews().unwrap()[&id], preview);
+    let mut bytes = wave.to_bytes();
+    let mut read = 0;
+    let bands = WaveOverview::load(bytes.len(), true, |offset, target| {
+        read += target.len();
+        target.copy_from_slice(&bytes[offset..offset + target.len()]);
+        Some(())
+    });
+    assert_eq!(bands, db.wave_overview(id, true));
+    assert_eq!(read, 17 + 3600);
+    bytes[9..13].fill(255);
+    db.conn
+        .execute("UPDATE waves SET data=?1", [bytes])
+        .unwrap();
+    assert_eq!(db.wave_overview(id, true), None);
+    assert_eq!(db.wave_overview(id, false), None);
+}

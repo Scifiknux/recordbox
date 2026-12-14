@@ -2067,7 +2067,7 @@ impl App {
         let has = |f: &str| flags.iter().any(|x| x == f);
         let button = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
         // PREPDECK_SHOT_CLICK=x,y (window points, optional ",r" for a right click).
-        // A second point after "|" picks an item from the first click's menu.
+        // Additional points after "|" can pick a menu item or several filters.
         // ",hold" on the first point tests the one-second grid repeat with
         // a deterministic clock, including three timer ticks before release.
         if let Ok(v) = std::env::var("PREPDECK_SHOT_CLICK") {
@@ -2079,7 +2079,8 @@ impl App {
             let target = match frame {
                 98 | 100 => v.split('|').next(),
                 f if f == release => v.split('|').next(),
-                114 | 116 | 117 => v.split('|').nth(1),
+                f if f >= 114 && matches!((f - 114) % 16, 0 | 2 | 3) =>
+                    v.split('|').nth(1 + (f - 114) as usize / 16),
                 _ => None,
             };
             if let Some(target) = target {
@@ -2088,8 +2089,8 @@ impl App {
                     let pos = egui::pos2(x, y);
                     let b = if parts.next() == Some("r") { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
                     raw.events.push(match frame {
-                        98 | 114 => egui::Event::PointerMoved(pos),
-                        100 | 116 => button(pos, b, true),
+                        f if (f - 98) % 16 == 0 => egui::Event::PointerMoved(pos),
+                        f if (f - 98) % 16 == 2 => button(pos, b, true),
                         _ => button(pos, b, false),
                     });
                 }
