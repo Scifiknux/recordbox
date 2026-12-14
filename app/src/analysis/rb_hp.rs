@@ -517,10 +517,6 @@ pub fn grid_from_list(beats: &[(i32, i32, i32)], sr: u32) -> BeatGrid {
     BeatGrid::with_listed(anchors, listed)
 }
 
-/// The analysis mode the next analyses use: 0 = high precision off, 2 / 3 / 4 = Auto / Normal /
-/// Dynamic. Set from the preferences (`App::analysis_settings`); `PREPDECK_HP_MODE` overrides it.
-static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 /// rekordbox's setting `trackHiPrecisionBeatAnalysisMode` (the Analysis Mode while high precision
 /// is on; `AnalysisTrackAnalysisModeComponent2`, 0x100505568): 0 Normal, 1 Dynamic, 2 Auto. Its
 /// getter defaults to 2. Kept apart from the Analysis Mode used with high precision off, as
@@ -545,19 +541,29 @@ pub const MODE_ITEMS: [(&str, u8, i32); 3] = [("Normal", 0, 1), ("Dynamic", 1, 2
 /// The tooltip of "Track Analysis Mode" (built in `lookAndFeelChanged` 0x100505e04).
 pub const MODE_TOOLTIP: &str = "When selecting auto while using high precision BeatGrid analysis, \nautomatically switches to an optimal analysis mode based on the track.\nFor tracks with a constant tempo : Normal\nFor tracks that change tempo : Dynamic";
 
-/// Preferences -> mode (`CBeatAnalyzeThread::analyze` field +14544): high precision off 0, on
-/// 3 / 4 / 2 for its Analysis Mode Normal / Dynamic / Auto.
-pub fn set_mode(high_precision: bool, hp_mode: u8) {
-    let m = if !high_precision {
-        0
-    } else {
-        match hp_mode {
-            0 => MODE_NORMAL,
-            1 => MODE_DYNAMIC,
-            _ => MODE_AUTO,
-        }
+/// Resolve the preference and CLI override once, before submitting the
+/// request. Analysis workers and USB exports each own a settings snapshot.
+pub fn request_mode(high_precision: bool, hp_mode: u8) -> u8 {
+    let pref = match (high_precision, hp_mode) {
+        (false, _) => 0,
+        (true, 0) => MODE_NORMAL,
+        (true, 1) => MODE_DYNAMIC,
+        (true, _) => MODE_AUTO,
     };
-    MODE.store(m, std::sync::atomic::Ordering::Relaxed);
+    std::env::var("PREPDECK_HP_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(pref)
+}
+
+/// Offline callers without app preferences use the standard grid by default.
+pub fn current_mode() -> u8 {
+    request_mode(false, 0)
+}
+
+fn job_mode(s: &super::AnalysisSettings) -> u8 {
+    match (s.do_grid, s.hp_mode) {
+        (false, _) | (_, 0) => 0,
+        _ if s.dynamic => MODE_DYNAMIC,
+        (_, mode) => mode,
+    }
 }
 
 /// Reasons the high precision analysis fell back to the standard one since the last
@@ -589,28 +595,13 @@ pub fn take_notes() -> Vec<String> {
     out
 }
 
-pub fn current_mode() -> u8 {
-    if let Ok(v) = std::env::var("PREPDECK_HP_MODE") {
-        if let Ok(m) = v.parse::<u8>() {
-            return m;
-        }
-    }
-    // Unit tests build Apps with default preferences (switch on) in parallel: only the
-    // environment variable turns the high precision path on there, so analyses stay
-    // independent of test order.
-    if cfg!(test) {
-        return 0;
-    }
-    MODE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Hook of `analysis::analyze_decoded`: with high precision on, the standard estimate becomes the
 /// legacy input of rekordbox's high precision analysis and its grid replaces the standard one.
 /// Falls back to the standard grid (and says so on stderr) when rekordbox's models are missing
 /// or a part of the pipeline that is not ported is needed.
 pub fn dispatch(dec: &crate::audio::Decoded, s: &super::AnalysisSettings, bpm: f64, grid: Option<BeatGrid>) -> (f64, Option<BeatGrid>) {
-    let mode = current_mode();
-    if mode == 0 || !s.do_grid {
+    let mode = job_mode(s);
+    if mode == 0 {
         return (bpm, grid);
     }
     let Some((first, beat)) = grid.as_ref().and_then(|g| g.anchors.first()).map(|a| (a.time, a.beat)) else {
@@ -621,23 +612,15 @@ pub fn dispatch(dec: &crate::audio::Decoded, s: &super::AnalysisSettings, bpm: f
         note(NO_MODELS);
         return (bpm, grid);
     }
-    // "Analyze Track (Dynamic)" / the Dynamic analysis mode ask for the tempo-change path
-    let mode = if s.dynamic { MODE_DYNAMIC } else { mode };
     match analyze(dec, mode, (bpm, first, beat)) {
         Ok(o) => {
-            let mut g = o.grid;
-            let mut b = o.bpm;
-            // convertToMicrosec (0x102328b20): halve or double into the BPM range, only when the
-            // tempo-change path was not taken (Analyzer +48 clear)
-            let dur = dec.duration();
-            while !o.hendou && b < s.bpm_min && b > 0.0 {
-                g = g.doubled(dur);
-                b *= 2.0;
+            // Tempo-change analysis bypasses the selected BPM range.
+            if o.hendou {
+                return (o.bpm, Some(o.grid));
             }
-            while !o.hendou && b > s.bpm_max {
-                g = g.halved(dur);
-                b *= 0.5;
-            }
+            let duration = super::analysed_frames(dec.frames()) as f64 / dec.sr as f64;
+            let tempo = (o.bpm * 100.).round() as i32;
+            let (b, g) = super::rb_beat1::fold_tempo(o.grid, tempo, duration, s.bpm_min, s.bpm_max);
             (b, Some(g))
         }
         Err(why) => {
@@ -1213,6 +1196,41 @@ mod legacy_tests {
 
 #[cfg(test)]
 mod grid_tests {
+    use super::{job_mode, request_mode, MODE_AUTO, MODE_DYNAMIC, MODE_NORMAL};
+    use crate::analysis::AnalysisSettings;
+
+    #[test]
+    fn queued_analysis_keeps_its_mode_across_later_requests() {
+        // Delay the first worker until a second batch and an export have
+        // changed preferences. This reproduces the ordering without threads.
+        let request = |enabled, mode| AnalysisSettings {
+            hp_mode: request_mode(enabled, mode),
+            ..Default::default()
+        };
+        let initial = request(true, 2);
+        let queued = initial.clone();
+        let normal = request(true, 0);
+        let dynamic = request(true, 1);
+        let export = request(false, 2);
+        let cli = std::env::var("PREPDECK_HP_MODE").ok().and_then(|s| s.parse::<u8>().ok());
+        assert_eq!(job_mode(&export), cli.unwrap_or(0));
+        assert_eq!(job_mode(&dynamic), cli.unwrap_or(MODE_DYNAMIC));
+        assert_eq!(job_mode(&normal), cli.unwrap_or(MODE_NORMAL));
+        assert_eq!(job_mode(&queued), cli.unwrap_or(MODE_AUTO));
+        assert_eq!(job_mode(&AnalysisSettings::default()), cli.unwrap_or(0));
+    }
+
+    #[test]
+    fn dynamic_request_only_overrides_enabled_high_precision() {
+        let mut s = AnalysisSettings { hp_mode: MODE_AUTO, dynamic: true, ..Default::default() };
+        assert_eq!(job_mode(&s), MODE_DYNAMIC);
+        s.do_grid = false;
+        assert_eq!(job_mode(&s), 0);
+        s.do_grid = true;
+        s.hp_mode = 0;
+        assert_eq!(job_mode(&s), 0);
+    }
+
     #[test]
     fn grid_from_list_writes_every_listed_millisecond() {
         // 129.97 BPM at 44.1 kHz, positions rounded to whole samples as rekordbox's list

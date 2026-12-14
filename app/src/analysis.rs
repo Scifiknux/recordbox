@@ -16,6 +16,8 @@ pub struct AnalysisSettings {
     pub target_lufs: f64,
     /// Analysis Mode "Dynamic": the grid follows tempo changes (several anchors).
     pub dynamic: bool,
+    /// High precision mode at submission. A later request can use different preferences.
+    pub hp_mode: u8,
     /// Vocal detection (rekordbox's, `vocal_rb`), Preferences > Analysis > Vocal.
     pub vocal: bool,
     /// Enhanced (beta) key analysis (recordbox's own, `key_nn.rs`): the network's key as well.
@@ -34,7 +36,7 @@ mod quality;
 
 impl Default for AnalysisSettings {
     fn default() -> Self {
-        AnalysisSettings { bpm_min: 70.0, bpm_max: 180.0, do_grid: true, do_key: true, target_lufs: -10.0, dynamic: false, vocal: true, key_nn: false }
+        AnalysisSettings { bpm_min: 70.0, bpm_max: 180.0, do_grid: true, do_key: true, target_lufs: -10.0, dynamic: false, hp_mode: rb_hp::current_mode(), vocal: true, key_nn: false }
     }
 }
 
@@ -128,18 +130,8 @@ pub(crate) fn analyze_key_file(path: &str, s: &AnalysisSettings, supplied: Optio
 /// Key-only analysis uses the saved beat numbers and whole milliseconds.
 /// Without beats, the reference detector takes the whole-track result.
 fn saved_grid_key(dec: &Decoded, supplied: Option<(&BeatGrid, f64)>) -> i32 {
-    let Some((grid, bpm)) = supplied.filter(|(g, _)| !g.is_empty()) else {
-        return crate::key::detect_key_beats(&dec.samples, dec.sr, 0., &[]);
-    };
-    let bpm = if bpm > 0. { bpm } else { grid.first_bpm() };
-    let Some(list) = grid.current_list() else {
-        // A hand edit may have invalidated the original list. Use its new anchors.
-        return crate::key::detect_key_stereo(&dec.samples, dec.sr, bpm, Some(grid));
-    };
-    let beats: Vec<_> = list.iter().map(|&(time, _, beat)| crate::key::key_rb::GridBeat {
-        num: u16::from(beat), ms: crate::export::anlz::ms(time),
-    }).collect();
-    crate::key::detect_key_beats(&dec.samples, dec.sr, bpm, &beats)
+    let (grid, bpm) = supplied.map_or((None, 0.), |(g, bpm)| (Some(g), bpm));
+    crate::key::detect_key_stereo(&dec.samples, dec.sr, bpm, grid)
 }
 
 pub fn analyze_decoded(orig: &Decoded, s: &AnalysisSettings) -> AnalysisResult {

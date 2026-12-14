@@ -238,7 +238,21 @@ fn lowpass_decimate(block: &[f32], out: &mut [f32]) {
 /// more than 0xA4CB80 (as the original sizes its buffer); the tail the blocks do not reach stays
 /// zero.
 pub fn decimate(left: &[f32], right: Option<&[f32]>, sr: u32) -> Vec<f32> {
-    let total = left.len();
+    decimate_blocks(left.len(), sr, |done, mono, wl, wr| {
+        match right {
+            Some(r) => {
+                for (i, out) in mono.iter_mut().enumerate() {
+                    *out = r[done + i].mul_add(wr, left[done + i] * wl);
+                }
+            }
+            None => mono.copy_from_slice(&left[done..done + mono.len()]),
+        }
+    })
+}
+
+/// Share the exact block boundaries and filter state between the diagnostic
+/// planar inputs and the app's interleaved PCM reader.
+pub(super) fn decimate_blocks(total: usize, sr: u32, mut fill: impl FnMut(usize, &mut [f32], f32, f32)) -> Vec<f32> {
     let ndec = if total / 8 > 0xA4CB80 { 3_600_000 } else { total / 8 };
     let mut dec = vec![0f32; ndec];
     // PREPDECK_KEY_BLOCK=1: one-second blocks, as this port had them before (for comparisons).
@@ -252,14 +266,7 @@ pub fn decimate(left: &[f32], right: Option<&[f32]>, sr: u32) -> Vec<f32> {
     let (mut pos, mut done) = (0usize, 0usize);
     while done < total && pos < ndec {
         let n = (total - done).min(block);
-        match right {
-            Some(r) => {
-                for i in 0..n {
-                    mono[i] = r[done + i].mul_add(wr, left[done + i] * wl);
-                }
-            }
-            None => mono[..n].copy_from_slice(&left[done..done + n]),
-        }
+        fill(done, &mut mono[..n], wl, wr);
         let dn = (n / 8).min(ndec - pos);
         lowpass_decimate(&mono[..n], &mut dec[pos..pos + dn]);
         pos += n / 8;

@@ -320,22 +320,19 @@ fn to_base_rate(ch: Vec<f32>, sr: u32) -> (Vec<f32>, u32) {
 pub fn trace_key(left: Vec<f32>, right: Option<Vec<f32>>, sr: u32, bpm: f64, grid: Option<&BeatGrid>) -> key_rb::Trace {
     let frames = left.len();
     let duration = if sr > 0 { frames as f64 / sr as f64 } else { 0.0 };
-    // Nothing audible (digital silence, or noise far below any music): no key.
-    let peak = left.iter().chain(right.iter().flatten()).fold(0f32, |m, v| m.max(v.abs()));
-    if frames == 0 || sr == 0 || !(peak > 1e-5) {
-        return key_rb::Trace { key: -1, ..Default::default() };
-    }
-    let beats: Vec<key_rb::GridBeat> = match grid {
-        Some(g) if !g.is_empty() => g
-            .beats(duration)
-            .iter()
-            .filter(|b| b.time >= 0.0)
-            .map(|b| key_rb::GridBeat { num: b.beat as u16, ms: crate::export::anlz::ms(b.time) })
-            .collect(),
-        _ => vec![],
-    };
-    let bpm = if bpm > 0.0 { bpm } else { grid.map(|g| g.first_bpm()).unwrap_or(0.0) };
+    let (bpm, beats) = key_grid(bpm, grid, duration);
     trace_key_beats(left, right, sr, bpm, &beats)
+}
+
+pub(crate) fn key_grid(bpm: f64, grid: Option<&BeatGrid>, duration: f64) -> (f64, Vec<key_rb::GridBeat>) {
+    let Some(g) = grid.filter(|g| !g.is_empty()) else { return (bpm, vec![]) };
+    let beat = |time, n| key_rb::GridBeat { num: u16::from(n), ms: crate::export::anlz::ms(time) };
+    let beats = if let Some(list) = g.current_list() {
+        list.iter().map(|&(time, _, n)| beat(time, n)).collect()
+    } else {
+        g.beats(duration).into_iter().filter(|b| b.time >= 0.).map(|b| beat(b.time,b.beat)).collect()
+    };
+    (if bpm > 0.0 { bpm } else { g.first_bpm() }, beats)
 }
 
 /// `trace_key` with the beat list given as rekordbox stores it (beat number, whole ms).
@@ -350,54 +347,63 @@ pub fn trace_key_beats(left: Vec<f32>, right: Option<Vec<f32>>, sr: u32, bpm: f6
     key_rb::analyze(&left, right.as_deref(), base, bpm as f32, beats)
 }
 
-/// Key (Camelot-ordered index, or -1) of interleaved stereo audio with a beat list in
-/// rekordbox's form; the samples go through rekordbox's 16-bit reader first, as in
-/// `detect_key_stereo`.
-pub fn detect_key_beats(samples: &[f32], sr: u32, bpm: f64, beats: &[key_rb::GridBeat]) -> i32 {
-    // PREPDECK_KEY_INPUT=float: the decoder's floats and every frame, as this port had them
-    // before (for comparisons).
-    let (rd, samples): (fn(f32) -> f32, &[f32]) = if std::env::var("PREPDECK_KEY_INPUT").map(|v| v == "float").unwrap_or(false) {
-        (|x| x, samples)
-    } else {
-        // The track's length minus one frame, as rekordbox's analysis reads it.
-        (crate::analysis::rb_beat1::reader_sample, &samples[..2 * crate::analysis::analysed_frames(samples.len() / 2)])
-    };
-    let left: Vec<f32> = samples.chunks_exact(2).map(|c| rd(c[0])).collect();
-    let right: Vec<f32> = samples.chunks_exact(2).map(|c| rd(c[1])).collect();
+/// Read one block of stereo PCM at a time. Allocating two full-length
+/// channels here used more memory than the rest of key analysis combined.
+fn read_blocks(samples: &[f32], sr: u32) -> (Vec<f32>, bool) {
+    use crate::analysis::rb_beat1::reader_sample;
+    let mut audible = false;
+    let dec = key_rb::decimate_blocks(samples.len() / 2, sr, |done, mono, wl, wr| {
+        let source = &samples[done * 2..(done + mono.len()) * 2];
+        let mut nonzero = 0u32;
+        for (lr, out) in source.chunks_exact(2).zip(mono) {
+            let left = reader_sample(lr[0]);
+            let right = reader_sample(lr[1]);
+            *out = right.mul_add(wr, left * wl);
+            nonzero |= left.to_bits() | right.to_bits();
+        }
+        audible |= (nonzero & 0x7fff_ffff) != 0;
+    });
+    (dec, audible)
+}
+
+fn stereo_key(samples: &[f32], sr: u32, bpm: f64, beats: &[key_rb::GridBeat], floats: bool) -> i32 {
+    if samples.len() < 2 || sr == 0 { return -1; }
+    if !floats && matches!(sr, 44100 | 48000) {
+        let (dec, audible) = read_blocks(samples, sr);
+        if !audible { return -1; }
+        return from_traced(key_rb::analyze_decimated(&dec, samples.len()/2, sr, bpm as f32, beats).key);
+    }
+    // Only the diagnostic float input and unusual fallback sample rates need
+    // planar conversion. Production analysis normally converts rates upstream.
+    let rd = |x| if floats { x } else { crate::analysis::rb_beat1::reader_sample(x) };
+    let left = samples.chunks_exact(2).map(|lr| rd(lr[0])).collect();
+    let right = samples.chunks_exact(2).map(|lr| rd(lr[1])).collect();
     from_traced(trace_key_beats(left, Some(right), sr, bpm, beats).key)
 }
 
-/// Key of interleaved stereo audio with its analysed tempo and beat grid (estimated here when
-/// none is given)
-/// (Camelot-ordered index, see model::key_from_pitch, or -1).
-pub fn detect_key_stereo(samples: &[f32], sr: u32, bpm: f64, grid: Option<&BeatGrid>) -> i32 {
-    // What rekordbox's reader hands the key analysis (`CBeatAnalyzeThread::getStreamAt`): the
-    // 16-bit values (× 32768, clamped, truncated), as floats of that size.
-    // PREPDECK_KEY_INPUT=float: the decoder's floats and every frame, as this port had them
-    // before (for comparisons).
-    let (rd, samples): (fn(f32) -> f32, &[f32]) = if std::env::var("PREPDECK_KEY_INPUT").map(|v| v == "float").unwrap_or(false) {
-        (|x| x, samples)
+fn reader_input(samples: &[f32]) -> (&[f32], bool) {
+    // PREPDECK_KEY_INPUT=float preserves every frame for comparisons.
+    if std::env::var("PREPDECK_KEY_INPUT").as_deref() == Ok("float") {
+        (samples, true)
     } else {
-        // The track's length minus one frame, as rekordbox's analysis reads it.
-        (crate::analysis::rb_beat1::reader_sample, &samples[..2 * crate::analysis::analysed_frames(samples.len() / 2)])
-    };
-    let left: Vec<f32> = samples.chunks_exact(2).map(|c| rd(c[0])).collect();
-    let right: Vec<f32> = samples.chunks_exact(2).map(|c| rd(c[1])).collect();
-    let mono = || -> Vec<f32> { samples.chunks_exact(2).map(|c| 0.5 * (c[0] + c[1])).collect() };
-    // Without a grid (grid analysis switched off) one is estimated just for the segment vote.
-    let estimated = match grid {
-        Some(g) if !g.is_empty() => None,
-        _ => Some(crate::analysis::tempo_and_grid(&mono(), sr as f64, 70.0, 180.0)),
-    };
-    let (bpm, grid) = match &estimated {
-        Some((b, g)) => (*b, g.as_ref()),
-        None => (bpm, grid),
-    };
-    let k = from_traced(trace_key(left, Some(right), sr, bpm, grid).key);
-    if k >= 0 {
-        return k;
+        (&samples[..2 * crate::analysis::analysed_frames(samples.len() / 2)], false)
     }
-    legacy_detect_key(&mono(), sr as f64)
+}
+
+/// Stereo key with a beat list in the reference's format. An empty beat list
+/// selects a whole-track decision. The return value is a Camelot index or -1.
+pub fn detect_key_beats(samples: &[f32], sr: u32, bpm: f64, beats: &[key_rb::GridBeat]) -> i32 {
+    let (samples, floats) = reader_input(samples);
+    stereo_key(samples, sr, bpm, beats, floats)
+}
+
+/// Stereo key for a saved or newly measured grid, using its exact listed
+/// times until an edit switches it back to its anchors.
+pub fn detect_key_stereo(samples: &[f32], sr: u32, bpm: f64, grid: Option<&BeatGrid>) -> i32 {
+    if sr == 0 { return -1; }
+    let (samples, floats) = reader_input(samples);
+    let (bpm, beats) = key_grid(bpm, grid, (samples.len()/2) as f64 / sr as f64);
+    stereo_key(samples, sr, bpm, &beats, floats)
 }
 
 /// Key of mono audio; tempo and beat grid are estimated here for the vote over segments.
@@ -482,7 +488,41 @@ mod tests {
     }
 
     #[test]
-    fn very_short_audio_falls_back_without_panicking() {
+    fn streaming_reader_matches_both_channels_across_blocks_and_short_clip_threshold() {
+        use crate::analysis::rb_beat1::reader_sample;
+        for sr in [44100usize, 48000] {
+            for frames in [8, 2 * sr - 1, 2 * sr, 2 * sr + 17, 30 * sr - 1, 30 * sr] {
+                let mut n = 811u32;
+                let mut values: Vec<f32> = (0..frames*2).map(|_| {
+                    n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (n as i32 as f32) / 1.9e9
+                }).collect();
+                values[..6].copy_from_slice(&[f32::NAN, -0., f32::INFINITY, -1., 0., 1.]);
+                let left: Vec<_> = values.chunks_exact(2).map(|c| reader_sample(c[0])).collect();
+                let right: Vec<_> = values.chunks_exact(2).map(|c| reader_sample(c[1])).collect();
+                let expected = key_rb::decimate(&left, Some(&right), sr as u32);
+                let (got, audible) = read_blocks(&values, sr as u32);
+                assert!(audible);
+                assert_eq!(got.len(), expected.len());
+                assert!(got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+        assert!(!read_blocks(&[-0., 0., -1e-6, 1e-6, 0., 0., 0., 0.].repeat(8), 44100).1);
+    }
+
+    #[test]
+    fn short_samples_use_padded_pitch_analysis_without_segments() {
+        let audio = progression(9, true, 2.);
+        let x = key_rb::analyze(&audio, Some(&audio), 44100, 120., &[]);
+        let grid = vec![key_rb::GridBeat { num: 1, ms: 0 }, key_rb::GridBeat { num: 2, ms: 500 }];
+        let y = key_rb::analyze(&audio, Some(&audio), 44100, 120., &grid);
+        assert!((0..24).contains(&x.key));
+        assert_eq!((y.key, y.tune, y.whole), (x.key, x.tune, x.whole));
+        assert_eq!(x.key, x.whole.0);
+    }
+
+    #[test]
+    fn very_short_audio_and_silence_do_not_panic() {
         let mono = progression(9, true, 2.0);
         let stereo: Vec<f32> = mono.iter().flat_map(|v| [*v, *v]).collect();
         let _ = detect_key_stereo(&stereo, 44100, 0.0, None);

@@ -314,9 +314,9 @@ pub fn tempo_and_grid(samples: &[f32], sr: u32, dynamic: bool, bpm_min: f64, bpm
         let x = resample(samples, sr, to);
         return tempo_and_grid(&x, to, dynamic, bpm_min, bpm_max);
     }
-    let duration = samples.len() as f64 / 2.0 / sr as f64;
     // The analysis reads the track's length minus one frame (`analysis::analysed_frames`).
     let samples = &samples[..2 * crate::analysis::analysed_frames(samples.len() / 2)];
+    let duration = samples.len() as f64 / 2.0 / sr as f64;
     let st = pipeline(samples, 32768.0, true, sr, dynamic, false);
     Some(grid_from(&st, sr, dynamic, duration, bpm_min, bpm_max))
 }
@@ -385,18 +385,84 @@ fn grid_from(st: &Stages, sr: u32, dynamic: bool, duration: f64, bpm_min: f64, b
         })
         .collect();
     grid = BeatGrid::with_listed(grid.anchors, listed);
-    let (lo, hi) = ((bpm_min * 100.0).round() as i32, (bpm_max * 100.0).round() as i32);
-    if v19 < lo || v19 > hi {
-        while v19 < lo && v19 > 0 {
-            grid = grid.doubled(duration);
-            v19 *= 2;
+    let (tempo, grid) = fold_tempo(grid, v19, duration, bpm_min, bpm_max);
+    (tempo, Some(grid))
+}
+
+/// Convert the analysed beat list to the selected tempo range before the
+/// key pass. Keep the usual editable anchors but do the arithmetic on integer
+/// microseconds and hundredths of a BPM, just as in convertToMicrosec.
+pub(super) fn fold_tempo(mut grid: BeatGrid, mut tempo: i32, duration: f64, min: f64, max: f64) -> (f64, BeatGrid) {
+    let (lo, hi) = ((min * 100.).round() as i32, (max * 100.).round() as i32);
+    if tempo > 0 && hi > 0 && lo <= hi {
+        while tempo < lo {
+            let next = tempo.saturating_mul(2);
+            // There may be no valid octave (e.g. 87.74 BPM in 88–175).
+            // Keep a single chronological list instead of appending a second
+            // pass whose beats run backwards into the first one.
+            if next > hi {
+                break;
+            }
+            grid = scale_list(grid, duration, true);
+            tempo = next;
         }
-        while v19 > hi {
-            grid = grid.halved(duration);
-            v19 = (if v19 >= 0 { v19 } else { v19 + 1 }) >> 1;
+        while tempo > hi {
+            grid = scale_list(grid, duration, false);
+            tempo /= 2;
         }
     }
-    (v19 as f64 / 100.0, Some(grid))
+    (tempo as f64 / 100., grid)
+}
+
+fn scale_list(grid: BeatGrid, duration: f64, double: bool) -> BeatGrid {
+    let edited = if double { grid.doubled(duration) } else { grid.halved(duration) };
+    let Some(list) = grid.current_list() else { return edited };
+    let end = (duration * 1e6) as i64;
+    let us = |i: usize| (list[i].0 * 1e6).round() as i64;
+    let mut number = match (double, list[0].2) {
+        (true, 2 | 4) => 3u8,
+        (false, 2 | 3) => 4,
+        _ => 1,
+    };
+    let mut points = Vec::with_capacity(if double { 2 * list.len() + 2 } else { list.len() / 2 + 3 });
+    for i in (0..list.len()).step_by(if double { 1 } else { 2 }) {
+        let t = us(i);
+        let bpm = (list[i].1 * 100.).round() as i32;
+        if double {
+            let gap = if i + 1 < list.len() { us(i + 1) - t } else if i > 0 { t - us(i - 1) } else { end - t };
+            points.push((t, bpm * 2));
+            // A single last beat at EOF has no room for a second point.
+            if gap >= 2 {
+                points.push((t + gap / 2, bpm * 2));
+            }
+        } else {
+            points.push((t, bpm / 2));
+        }
+    }
+    // bpmToDouble discards a midpoint outside the recording. renumberBeat
+    // extends each end at most once, using its adjacent interval.
+    while points.last().is_some_and(|b| b.0 > end) {
+        points.pop();
+    }
+    let n = points.len();
+    if n >= 2 {
+        let (first, last) = (points[0], points[n - 1]);
+        let before = 2 * first.0 - points[1].0;
+        let after = 2 * last.0 - points[n - 2].0;
+        if before >= 0 && before < first.0 {
+            points.insert(0, (before, first.1));
+            number = (number + 2) % 4 + 1;
+        }
+        if after > last.0 && after <= end {
+            points.push((after, last.1));
+        }
+    }
+    let listed = points.into_iter().map(|(t, b)| {
+        let beat = number;
+        number = number % 4 + 1;
+        (t as f64 / 1e6, b as f64 / 100., beat)
+    }).collect();
+    BeatGrid::with_listed(edited.anchors, listed)
 }
 
 #[cfg(test)]
@@ -932,6 +998,69 @@ mod tests {
                 assert_eq!((n.bpm * 100.0).round() as i32, beat_bpm100(b.iv), "program {k} at {t}");
             }
         }
+    }
+
+    #[test]
+    fn grid_retains_the_floored_times_through_storage_until_an_edit() {
+        let fin: Vec<_> = (0..32).map(|i| BeatInfo {
+            pos: 4410 + 22050 * i - (i % 2), iv: 500., stat: i % 4 + 1, ..Default::default()
+        }).collect();
+        let stages = Stages { fin, bpm: 120., ..Default::default() };
+        for dynamic in [false, true] {
+            let grid = grid_from(&stages, 44100, dynamic, 16., 70., 180.).1.unwrap();
+            let serialized = serde_json::to_string(&grid).unwrap();
+            let mut g: BeatGrid = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(g.current_list().unwrap().len(),32);
+            let beats = g.beats(16.);
+            assert_eq!(crate::export::anlz::ms(beats[1].time),599);
+            assert_eq!((beats[1].time * 1e6).round() as i64,599_977);
+            assert_eq!(beats[1].beat,2);
+            g.anchors[0].time += 0.010;
+            assert!(g.current_list().is_none());
+            assert_eq!(crate::export::anlz::ms(g.beats(16.)[1].time),610);
+        }
+    }
+
+    #[test]
+    fn folding_a_single_last_beat_never_repeats_its_timestamp() {
+        let end = 1.0;
+        let g = BeatGrid::with_listed(BeatGrid::constant(end, 60., 1).anchors, vec![(end, 60., 1)]);
+        let (tempo, g) = fold_tempo(g, 6000, end, 70., 180.);
+        assert_eq!(tempo, 120.);
+        assert_eq!(g.current_list().unwrap(), &[(1., 120., 1)]);
+    }
+
+    #[test]
+    fn range_folds_keep_reader_positions_until_an_edit() {
+        let times = [272108, 752108, 1232154, 1712244, 2192380, 2672562, 3152789, 3633061];
+        let make = || {
+            let list = times.iter().enumerate().map(|(i, &t)| {
+                (t as f64 / 1e6, (12501 + 2 * i) as f64 / 100., ((i + 2) % 4 + 1) as u8)
+            }).collect();
+            BeatGrid::with_listed(BeatGrid::constant(0.272108, 125.01, 3).anchors, list)
+        };
+        let rows = |g: &BeatGrid| {
+            g.current_list().unwrap().iter().map(|&(t, b, n)| {
+                ((t * 1e6).round() as i64, (b * 100.).round() as i32, n)
+            }).collect::<Vec<_>>()
+        };
+        let end = 201000. / 44100.;
+        let (slow, mut half) = fold_tempo(make(), 12501, end, 48., 95.);
+        assert_eq!(slow, 62.5);
+        assert_eq!(rows(&half), [(272108, 6250, 4), (1232154, 6252, 1), (2192380, 6254, 2), (3152789, 6256, 3), (4113198, 6256, 4)]);
+        let (fast, double) = fold_tempo(make(), 12501, end, 128., 255.);
+        assert_eq!(fast, 250.02);
+        let d = rows(&double);
+        assert_eq!(d.len(), 18);
+        assert_eq!(d[0], (32108, 25002, 4));
+        assert_eq!(d[12], (2912675, 25022, 4));
+        assert_eq!(d[17], (4113333, 25030, 1));
+        half.anchors[0].time += 0.05;
+        assert!(half.current_list().is_none());
+        assert!((half.beats(end)[0].time - 0.322108).abs() < 1e-9);
+        let (bpm, original) = fold_tempo(make(), 12501, end, 126., 249.);
+        assert_eq!(bpm, 125.01);
+        assert_eq!(rows(&original), rows(&make()));
     }
 
     #[test]

@@ -1844,14 +1844,14 @@ impl App {
         self.toasts.push(Toast { text: s.into(), until: Instant::now() + std::time::Duration::from_secs(8), error: true });
     }
 
-    /// Tracks queued with "Analyze Track (Normal)" / "(Dynamic)" override the preference once.
+    /// Standard and high precision analysis have separate mode preferences.
     pub fn analysis_dynamic(&self) -> bool {
         if self.prefs.high_precision_grid { self.prefs.hp.mode == 1 } else { self.prefs.analysis_mode == 1 }
     }
     pub fn analysis_settings(&self) -> AnalysisSettings {
         let (lo, hi) = BPM_RANGES[self.prefs.bpm_range.min(BPM_RANGES.len() - 1)];
-        crate::analysis::rb_hp::set_mode(self.prefs.high_precision_grid, self.prefs.hp.mode);
-        AnalysisSettings { bpm_min: lo, bpm_max: hi, do_grid: self.prefs.analyze_grid, do_key: self.prefs.analyze_key, target_lufs: self.prefs.target_lufs, dynamic: self.analysis_dynamic(), vocal: self.prefs.vocal_analysis, key_nn: crate::key_nn_app::analysis_flag(self) }
+        let hp_mode = crate::analysis::rb_hp::request_mode(self.prefs.high_precision_grid, self.prefs.hp.mode);
+        AnalysisSettings { bpm_min: lo, bpm_max: hi, do_grid: self.prefs.analyze_grid, do_key: self.prefs.analyze_key, target_lufs: self.prefs.target_lufs, dynamic: self.analysis_dynamic(), hp_mode, vocal: self.prefs.vocal_analysis, key_nn: crate::key_nn_app::analysis_flag(self) }
     }
 
     // ------------------------------------------------------------------ loading
@@ -3353,7 +3353,10 @@ impl App {
                 let mut save_grid = None;
                 if !keep_grid {
                     if let Some(g) = res.grid {
-                        t.bpm = g.first_bpm();
+                        // On changing tempos the first beat can be in a
+                        // different range from the track as a whole. Keep
+                        // the tempo used by the fresh key decision on reload.
+                        t.bpm = key_analysis::track_tempo(res.bpm, &g);
                         save_grid = Some(g);
                     }
                 } else if let Some(g) = &existing_grid {

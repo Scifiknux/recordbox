@@ -1,12 +1,16 @@
 //! A key-only request can replace a manual or imported key. That permission
 //! belongs to that request, and expires if the DJ edits the track meanwhile.
-use super::{grids_match, App};
+use super::App;
 use crate::analysis::AnalysisSettings;
 use crate::db::Db;
 use crate::jobs::{AnalysisJob, AnalysisKind};
 use crate::key_nn::NnKey;
 use crate::key_nn_app::{self, Stored};
 use crate::model::{BeatGrid, Track};
+
+pub(super) fn track_tempo(measured: f64, grid: &BeatGrid) -> f64 {
+    if measured.is_finite() && measured > 0.0 { measured } else { grid.first_bpm() }
+}
 
 impl AnalysisJob {
     pub(super) fn for_track(t: &Track, settings: AnalysisSettings, kind: AnalysisKind, db: &Db) -> Self {
@@ -29,7 +33,15 @@ impl AnalysisJob {
     pub(super) fn same_grid(&self, current: Option<&BeatGrid>) -> bool {
         match (self.previous_grid.as_ref(), current) {
             (None, None) => true,
-            (Some(before), Some(now)) => grids_match(before, now),
+            // Both snapshots come from our own DB. Unlike an import comparison
+            // even a sub-millisecond nudge here is a deliberate edit.
+            (Some(before), Some(now)) => {
+                before.bar_origin == now.bar_origin && before.current_list() == now.current_list()
+                    && before.anchors.len() == now.anchors.len()
+                    && before.anchors.iter().zip(&now.anchors).all(|(a,b)| {
+                        a.time == b.time && a.bpm == b.bpm && a.beat == b.beat
+                    })
+            }
             _ => false,
         }
     }
@@ -120,6 +132,7 @@ pub(super) fn preserve_on_sync(incoming: &mut Track, current: &Track, old_label:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::grids_match;
     use crate::demo::{synth, write_wav, DemoSpec};
     use crate::jobs::AnalysisReply;
 
@@ -223,6 +236,10 @@ mod tests {
         assert_eq!(detect(None), "8B");
         assert_eq!(detect(Some((&saved, 120.))), "5A");
         assert_eq!(detect(Some((&saved, 145.))), "8A");
+        assert_eq!(detect(Some((&saved, track_tempo(145., &saved)))), "8A");
+        for unknown in [0., f64::NAN, f64::INFINITY, -1.] {
+            assert_eq!(track_tempo(unknown, &saved), 120.);
+        }
         let s = AnalysisSettings { do_grid: false, ..settings() };
         assert_eq!(crate::model::key_alnum(crate::analysis::analyze_file(path, &s).unwrap().key), "8B");
     }
@@ -249,6 +266,21 @@ mod tests {
         assert_eq!((t.key, t.key_text.as_str()), (4, "5A"));
         assert!(job.apply_key_only(&mut t, None, 12));
         assert_eq!((t.key, t.key_text.as_str()), (12, ""));
+    }
+
+    #[test]
+    fn even_a_small_timing_edit_invalidates_a_queued_analysis() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let mut t = track();
+        let mut grid = BeatGrid::constant(0.0, 130., 1);
+        let mut job = AnalysisJob::for_track(&t, settings(), AnalysisKind::KeyOnly, &db);
+        job.previous_grid = Some(grid.clone());
+        assert!(job.same_grid(Some(&grid)));
+        grid.anchors[0].time += 0.0005;
+        assert!(!job.apply_key_only(&mut t, Some(&grid), 12));
+        grid.anchors[0].time = 0.;
+        grid.anchors[0].bpm += 0.005;
+        assert!(!job.apply_key_only(&mut t, Some(&grid), 12));
     }
 
     #[test]

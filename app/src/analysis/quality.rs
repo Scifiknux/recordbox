@@ -108,6 +108,8 @@ fn collection_predictions() -> Result<()> {
     let inputs = BufReader::new(std::fs::File::open(argument("PREPDECK_QUALITY_LIST")?)?);
     let settings = AnalysisSettings {
         key_nn: std::env::var("PREPDECK_QUALITY_NN").as_deref() == Ok("1"),
+        dynamic: rb_hp::current_mode() == rb_hp::MODE_DYNAMIC
+            || std::env::var("PREPDECK_QUALITY_DYNAMIC").as_deref() == Ok("1"),
         vocal: false,
         ..Default::default()
     };
