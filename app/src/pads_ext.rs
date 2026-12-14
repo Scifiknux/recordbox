@@ -603,11 +603,10 @@ impl App {
             if f1 <= f0 + 1 {
                 continue;
             }
-            let path = crate::sampler_ext::capture_name(&dir, &title, &format!("_capture_s{}", i + 1));
-            if crate::player_ext::write_wav16(&path, audio.sr, 2, &audio.samples[f0 * 2..f1 * 2]).is_err() {
+            let Ok(path) = crate::sampler_ext::write_capture(&dir, &title, &format!("_capture_s{}", i + 1), audio.sr, &audio.samples[f0 * 2..f1 * 2]) else {
                 self.toast_err("The captured slices could not be written.");
                 return false;
-            }
+            };
             let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             self.sampler_load_file(slots[i], path.to_string_lossy().to_string(), name, bpm);
             made += 1;

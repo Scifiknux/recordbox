@@ -245,6 +245,10 @@ pub fn row(app: &mut App, ui: &mut Ui, decks: &[Rect]) {
         child.set_clip_rect(r.intersect(ui.clip_rect()));
         panel(app, &mut child, r, n);
     }
+    // No slot accepted the release. A later click must not replay that drag.
+    if !ui.input(|i| i.pointer.primary_down()) {
+        app.gc.drag_capture = None;
+    }
     capture_area(app, ui);
     dropped_files(app, ui);
     dialogs(app, ui.ctx());
@@ -388,10 +392,9 @@ fn slot(app: &mut App, ui: &mut Ui, r: Rect, deck: usize, idx: usize, st: groove
     if cap_a > 0.0 {
         p.rect_stroke(r, 0.0, egui::Stroke::new(2.0_f32, crate::motion::fade(hex(0x8214EB), cap_a)), egui::StrokeKind::Inside);
     }
-    if app.gc.drag_capture.is_some() && ui.rect_contains_pointer(r) {
-        if ui.input(|i| i.pointer.any_released()) {
-            app.gc.drag_capture = None;
-            app.groove_capture(deck, idx);
+    if ui.rect_contains_pointer(r) && ui.input(|i| i.pointer.primary_released()) {
+        if let Some(clip) = app.gc.drag_capture.take() {
+            app.capture_clip(deck, idx, clip);
         }
     }
     let over = ui.rect_contains_pointer(r) && app.drag.is_none();
@@ -659,7 +662,8 @@ fn dropped_files(app: &mut App, ui: &mut Ui) {
 /// CAPTURE is on: #8214EB at 40 %, from the playing position.
 fn capture_area(app: &mut App, ui: &mut Ui) {
     let Some(deck) = app.gc.capture_on else { return };
-    let Some((a, b)) = app.groove_capture_span(deck) else { return };
+    let Some(selection) = app.groove_selection(deck) else { return };
+    let (a, b) = (selection.start, selection.end);
     let Some((r, pos, pps)) = app.deck_of(deck).detail_map else { return };
     let x = |t: f64| r.center().x + ((t - pos) * pps) as f32;
     let clip = Rect::from_min_max(pos2(r.min.x + 28.0, r.min.y), r.max);
@@ -670,7 +674,10 @@ fn capture_area(app: &mut App, ui: &mut Ui) {
         // (`DrumSwapSlot::itemDroppedFromWave`).
         let resp = ui.interact(area, ui.id().with(("gc_capture_drag", deck)), Sense::drag());
         if resp.drag_started() {
-            app.gc.drag_capture = Some(deck);
+            if std::env::var_os("PREPDECK_SHOT_PLAYER").is_some() {
+                eprintln!("gctest: picked range {a:.9}..{b:.9}");
+            }
+            app.gc.drag_capture = Some(selection);
         }
     }
     if app.gc.drag_capture.is_some() {
@@ -840,7 +847,8 @@ pub fn frame_hook(app: &mut App, raw: &mut egui::RawInput) {
 
 /// The middle of deck 1's DRUM CAPTURE area on its waveform (for the scripted run).
 fn cap_c(app: &App) -> Pos2 {
-    let Some((a, b)) = app.groove_capture_span(0) else { return Pos2::ZERO };
+    let Some(clip) = app.groove_selection(0) else { return Pos2::ZERO };
+    let (a, b) = (clip.start, clip.end);
     let Some((r, pos, pps)) = app.deck_of(0).detail_map else { return Pos2::ZERO };
     let x = |t: f64| r.center().x + ((t - pos) * pps) as f32;
     let xa = x(a).max(r.min.x + 30.0);
@@ -897,7 +905,24 @@ fn shot_events(app: &mut App, frame: u32, raw: &mut egui::RawInput) {
     const START: u32 = 150;
     const SPAN: u32 = 36;
     if frame == 130 {
-        fake_stems(app, 0);
+        if has("gcreal") {
+            // Offline only. Fail visibly if the explicitly requested test model is absent.
+            let audio = app.player.decks[0].lock().audio.clone();
+            let model = crate::stems::spec("htdemucs").filter(|m| crate::stems::model_ready(m));
+            if let (Some(audio), Some(m)) = (audio, model) {
+                match crate::stems::separate(m, &audio.samples, audio.sr, &mut |_| true) {
+                    Ok(st) => {
+                        eprintln!("gctest: separated {} frames with {}", st.len, m.id);
+                        app.player.decks[0].lock().stems = Some(std::sync::Arc::new(st));
+                    }
+                    Err(e) => eprintln!("gctest: separation failed: {e}"),
+                }
+            } else {
+                eprintln!("gctest: missing local model or audio");
+            }
+        } else {
+            fake_stems(app, 0);
+        }
     }
     if frame < START {
         return;
@@ -914,8 +939,6 @@ fn shot_events(app: &mut App, frame: u32, raw: &mut egui::RawInput) {
         let r = app.gc.slot_rects[0][row];
         pos2(r.min.x + 46.0 + ((r.width() - 100.0) / 2.0).floor() + 9.0, r.min.y + 9.0)
     };
-    let cap_y = 28.0 + ((143.0f32 / 2.0).floor() - 14.0) / 2.0;
-    let _ = cap_y;
     let wy = 28.0;
     // (kind, name, from, to). Kinds: 'c' click (press on frame 3, release on 12), 'h' the same
     // with the state printed while it is held, 'd' drag, 'x' a call, 'w' wait, 'f' file drop.
@@ -948,7 +971,7 @@ fn shot_events(app: &mut App, frame: u32, raw: &mut egui::RawInput) {
         ('d', "DRUM SWAP GAIN knob up", pp(v9 + 174.0, 39.0), pp(v9 + 174.0, 39.0 - 30.0)),
         ('d', "slot A1 GAIN knob down", slot_knob(app, 0), slot_knob(app, 0) + vec2(0.0, 30.0)),
         ('c', "BANK B", pp(39.0, 13.0), Pos2::ZERO),
-        ('c', "waveform column: page arrow (to DRUM CAPTURE)", pos2(11.0, wy + 143.0 - 7.0), Pos2::ZERO),
+        ('c', "waveform column: previous page (zoom to DRUM CAPTURE)", pos2(11.0, wy + 7.0), Pos2::ZERO),
         ('c', "DRUM CAPTURE length (4 -> 8)", pos2(11.0, wy + 71.0), Pos2::ZERO),
         ('c', "DRUM CAPTURE length (8 -> 16)", pos2(11.0, wy + 71.0), Pos2::ZERO),
         ('c', "DRUM CAPTURE length (16 -> 32)", pos2(11.0, wy + 71.0), Pos2::ZERO),
@@ -960,7 +983,7 @@ fn shot_events(app: &mut App, frame: u32, raw: &mut egui::RawInput) {
         ('c', "slot B1: Eject while it plays (Eject Lock)", eject(app, 0), Pos2::ZERO),
         ('c', "slot B1: Play again (stops it)", play(app, 0), Pos2::ZERO),
         ('c', "slot B1: Eject", eject(app, 0), Pos2::ZERO),
-        ('x', "CALL capture on: DRUM CAPTURE on for deck 1 (for the drag)", Pos2::ZERO, Pos2::ZERO),
+        ('c', "DRUM CAPTURE on for deck 1 (for the drag)", pos2(11.0, wy + 35.0), Pos2::ZERO),
         ('d', "drag the DRUM CAPTURE area from deck 1's waveform onto slot B3 (it captures there)", cap_c(app), slot_c(app, 2)),
         ('w', "wait (the captured file is read)", Pos2::ZERO, Pos2::ZERO),
         ('x', "CALL capture: Original track, 8 beats, into slot B2", Pos2::ZERO, Pos2::ZERO),
@@ -996,8 +1019,6 @@ fn shot_events(app: &mut App, frame: u32, raw: &mut egui::RawInput) {
                     if let Some(id) = app.deck_of(0).track {
                         app.groove_load_track(0, 3, id);
                     }
-                } else if name.starts_with("CALL capture on") {
-                    app.gc.capture_on = Some(0);
                 } else if name.starts_with("CALL capture") {
                     app.prefs.groove.capture_stem = 2;
                     app.gc.capture_len = 8;

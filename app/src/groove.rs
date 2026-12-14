@@ -23,6 +23,9 @@
 
 use crate::app::*;
 use crate::audio::{ClipReader, Decoded};
+use crate::model::Beat;
+mod capture;
+use capture::{Capture, CaptureWait};
 use eframe::egui;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -101,15 +104,15 @@ pub fn loop_beats(frames: usize, sr: u32, bpm: f32) -> u32 {
 /// grid take, measured from the first beat after `start`; when the grid ends before that, to
 /// the end of the track. Without a grid: `len` beats at 120 BPM. Returns (start, end, BPM of
 /// the grid at the start, seconds from `start` to the first beat inside the range).
-pub fn capture_range(beats: &[(f64, f64)], start: f64, len: usize, duration: f64) -> (f64, f64, f64, f64) {
-    let i = beats.partition_point(|b| b.0 <= start);
+pub fn capture_range(beats: &[Beat], start: f64, len: usize, duration: f64) -> (f64, f64, f64, f64) {
+    let i = beats.partition_point(|b| b.time <= start);
     if beats.is_empty() || i >= beats.len() {
         let end = if beats.is_empty() { (start + len as f64 * 0.5).min(duration.max(start)) } else { duration.max(start) };
-        return (start, end, beats.last().map(|b| b.1).filter(|b| *b > 0.0).unwrap_or(120.0), 0.0);
+        return (start, end, beats.last().map(|b| b.bpm).filter(|b| *b > 0.0).unwrap_or(120.0), 0.0);
     }
-    let end = if i + len < beats.len() { start + (beats[i + len].0 - beats[i].0) } else { duration.max(start) };
-    let bpm = if beats[i].1 > 0.0 { beats[i].1 } else { 120.0 };
-    (start, end.min(duration.max(start)), bpm, beats[i].0 - start)
+    let end = if i + len < beats.len() { start + (beats[i + len].time - beats[i].time) } else { duration.max(start) };
+    let bpm = if beats[i].bpm > 0.0 { beats[i].bpm } else { 120.0 };
+    (start, end.min(duration.max(start)), bpm, beats[i].time - start)
 }
 
 /// Frames of a capture at sample rate `sr`.
@@ -1045,20 +1048,9 @@ pub struct GrooveUi {
     pub textures: std::collections::HashMap<&'static str, Option<egui::TextureHandle>>,
     /// The DRUM CAPTURE area is being dragged from this deck's waveform onto a slot
     /// (`DrumSwapSlot::itemDroppedFromWave` 0x1008508c8: the slot captures that range).
-    pub drag_capture: Option<u8>,
-    /// A capture waiting for its DRUMS stretch to be separated.
-    pub capture_wait: Option<CaptureWait>,
-}
-
-/// A DRUM CAPTURE pressed where the deck's DRUMS part is not separated yet.
-pub struct CaptureWait {
-    pub view_deck: usize,
-    pub idx: usize,
-    pub src: u8,
-    /// Where the capture starts (seconds of the track), as when it was pressed.
-    pub start: f64,
-    pub live: Arc<crate::stems::Live>,
-    pub since: std::time::Instant,
+    pub(crate) drag_capture: Option<Capture>,
+    /// Requested clips waiting for a stretch of DRUMS, at most one per slot.
+    capture_wait: Vec<CaptureWait>,
 }
 
 impl Default for GrooveUi {
@@ -1083,7 +1075,7 @@ impl Default for GrooveUi {
             dropped: None,
             slot_rects: [[egui::Rect::NOTHING; ROWS]; DECKS],
             drag_capture: None,
-            capture_wait: None,
+            capture_wait: Vec::new(),
             panel_rects: [egui::Rect::NOTHING; DECKS],
             frames: 0,
             was_visible: false,
@@ -1166,6 +1158,7 @@ impl App {
 
     fn groove_put(&mut self, deck: usize, idx: usize, info: SlotInfo) {
         let (deck, idx) = (deck.min(DECKS - 1), idx.min(SLOTS - 1));
+        self.cancel_capture_target(deck, idx);
         let path = info.url.clone();
         *self.groove_slot_mut(deck, idx) = Some(info);
         self.groove_decode(deck, idx, path);
@@ -1221,6 +1214,7 @@ impl App {
             }
             e.set_clip(idx % ROWS, idx / ROWS, None)
         });
+        self.cancel_capture_target(deck, idx);
         *self.groove_slot_mut(deck, idx) = None;
         self.gc.wave[deck][idx] = None;
         self.gc.loading.retain(|(d, i, _)| !(*d == deck && *i == idx));
@@ -1229,7 +1223,7 @@ impl App {
     }
 
     /// A slot's Play button (or its key): stop when it plays, else start on the deck's next
-    /// beat. A deck that is not playing starts nothing: its clips stop when it leaves PLAY.
+    /// beat. A stopped deck starts the clip immediately. Leaving PLAY stops existing clips.
     pub fn groove_slot_play(&mut self, deck: usize, idx: usize) {
         let (deck, idx) = (deck.min(DECKS - 1), idx.min(SLOTS - 1));
         if !self.groove_visible() || !self.groove_ready(deck, idx) {
@@ -1308,9 +1302,10 @@ impl App {
     pub fn groove_capture_toggle(&mut self, deck: u8) {
         if self.gc.capture_on == Some(deck) {
             self.gc.capture_on = None;
-        } else if self.groove_visible() && deck < self.deck_count() {
+        } else if self.groove_visible() && !crate::app_hooks::mpl_shown(self) && deck < self.deck_count() {
             self.gc.capture_on = Some(deck);
         }
+        self.gc.drag_capture = None;
     }
 
     /// DRUM CAPTURE Length: 4, 8, 16, 32 and round again.
@@ -1320,104 +1315,6 @@ impl App {
         }
         let i = CAPTURE_LENGTHS.iter().position(|l| *l == self.gc.capture_len).unwrap_or(0);
         self.gc.capture_len = CAPTURE_LENGTHS[(i + 1) % CAPTURE_LENGTHS.len()];
-    }
-
-    /// The seconds a capture on `deck` would take from where it plays now: (start, end).
-    pub fn groove_capture_span(&self, deck: u8) -> Option<(f64, f64)> {
-        let d = self.deck_of(deck);
-        d.track?;
-        let beats: Vec<(f64, f64)> = d.beats.iter().map(|b| (b.time, b.bpm)).collect();
-        let (pos, sr) = {
-            let s = self.player.decks[(deck as usize).min(3)].lock();
-            (s.pos, s.audio.as_ref().map(|a| a.sr)?)
-        };
-        let (a, b, _, _) = capture_range(&beats, pos / sr.max(1) as f64, self.gc.capture_len as usize, d.duration);
-        Some((a, b))
-    }
-
-    /// A slot pressed while DRUM CAPTURE is on: the deck it is on gives the next 4 / 8 / 16 /
-    /// 32 beats of its DRUMS part (or of the whole track, as Preferences says) to this slot
-    /// (`DrumSwapSlot::doCapture` 0x100854300). The file is a 16-bit stereo WAV.
-    pub fn groove_capture(&mut self, view_deck: usize, idx: usize) -> bool {
-        let Some(src) = self.gc.capture_on else { return false };
-        self.groove_capture_from(view_deck, idx, src, None)
-    }
-
-    /// A capture into slot `idx` of `view_deck` from deck `src`, starting where the deck plays
-    /// or at `start` (seconds). When its DRUMS stretch is still being separated, the stretch is
-    /// asked for first and the capture is made once it is ready (`groove_poll`), so it never
-    /// takes the silence of a part not made yet.
-    fn groove_capture_from(&mut self, view_deck: usize, idx: usize, src: u8, start: Option<f64>) -> bool {
-        let (view_deck, idx) = (view_deck.min(DECKS - 1), idx.min(SLOTS - 1));
-        let (track, beats, duration) = {
-            let d = self.deck_of(src);
-            (d.track.and_then(|id| self.track(id)).cloned(), d.beats.iter().map(|b| (b.time, b.bpm)).collect::<Vec<(f64, f64)>>(), d.duration)
-        };
-        let Some(track) = track else { return false };
-        let (pos, audio, stems, live) = {
-            let s = self.player.decks[(src as usize).min(3)].lock();
-            (s.pos, s.audio.clone(), s.stems.clone(), s.stems_ready.clone())
-        };
-        let Some(audio) = audio else { return false };
-        if self.groove_locked(view_deck, idx, false) {
-            return false;
-        }
-        let from_stem = self.prefs.groove.capture_stem != 2;
-        if from_stem && stems.is_none() {
-            self.toast_err("Invalid operation. The STEMS function analysis is not complete.");
-            return false;
-        }
-        let start = start.unwrap_or(pos / audio.sr.max(1) as f64);
-        let (a, b, bpm, first) = capture_range(&beats, start, self.gc.capture_len as usize, duration.min(audio.duration()));
-        if let (true, Some(live)) = (from_stem, live.filter(|l| !l.complete())) {
-            let sr = crate::stems::htdemucs::SAMPLE_RATE;
-            let f0 = (a * sr as f64).round() as usize;
-            let f1 = f0 + capture_frames(a, b, sr);
-            if !live.ready_span(f0, f1.saturating_sub(1).max(f0)) {
-                live.request(f0, f1);
-                self.gc.capture_wait = Some(CaptureWait { view_deck, idx, src, start, live, since: std::time::Instant::now() });
-                return true;
-            }
-        }
-        // The DRUMS part is kept at 44.1 kHz; the whole track at its own rate.
-        let (sr, samples): (u32, Vec<f32>) = match stems.filter(|_| from_stem) {
-            Some(st) => {
-                let sr = crate::stems::htdemucs::SAMPLE_RATE;
-                let f0 = ((a * sr as f64).round() as usize).min(st.len);
-                let f1 = (f0 + capture_frames(a, b, sr)).min(st.len);
-                (sr, (f0..f1).flat_map(|i| [st.data[i], st.data[st.len + i]]).collect())
-            }
-            None => {
-                let frames = audio.frames();
-                let f0 = ((a * audio.sr as f64).round() as usize).min(frames);
-                let f1 = (f0 + capture_frames(a, b, audio.sr)).min(frames);
-                (audio.sr, audio.samples[f0 * 2..f1 * 2].to_vec())
-            }
-        };
-        if samples.len() < 4 {
-            return false;
-        }
-        let dir = crate::sampler_ext::capture_dir(&self.prefs.groove.capture_dir);
-        let path = crate::sampler_ext::capture_name(&dir, &track.display_title(), if from_stem { "_drum_capture" } else { "_capture" });
-        if std::fs::create_dir_all(&dir).and_then(|_| crate::player_ext::write_wav16(&path, sr, 2, &samples)).is_err() {
-            self.toast_err("Error while saving");
-            return false;
-        }
-        // Loaded from what was written (16 bit), without reading the file back.
-        let q: Vec<f32> = samples.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() / 32768.0).collect();
-        let frames = q.len() / 2;
-        let decoded = Arc::new(Decoded { sr, samples: q, raw_frames: frames, damaged: 0, truncated: false });
-        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let info = SlotInfo { id: 0, name, url: path.to_string_lossy().to_string(), length: frames as i64, samplingrate: sr, gain: 50.0, bpm: bpm as f32, first_beat: first.max(0.0) as f32 };
-        self.gc.loading.retain(|(d, i, _)| !(*d == view_deck && *i == idx));
-        self.groove_set_decoded(view_deck, idx, &info, decoded);
-        *self.groove_slot_mut(view_deck, idx) = Some(info);
-        self.groove_save();
-        // (rekordbox switches the flag of the panel's own deck off after a capture.)
-        if self.gc.capture_on == Some(view_deck as u8) {
-            self.gc.capture_on = None;
-        }
-        true
     }
 
     fn groove_set_decoded(&mut self, deck: usize, idx: usize, info: &SlotInfo, a: Arc<Decoded>) {
@@ -1556,27 +1453,13 @@ impl App {
     /// shown, take in files that have been read, keep the engines' settings current, apply
     /// the DRUMS mute rule, and stop everything when the panel goes away.
     pub fn groove_poll(&mut self) {
-        // A DRUM CAPTURE waiting for its stretch to be separated.
-        if let Some(w) = self.gc.capture_wait.take() {
-            let still = self.player.decks[(w.src as usize).min(3)].lock().stems_ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, &w.live));
-            let (sr, len) = (crate::stems::htdemucs::SAMPLE_RATE as f64, self.gc.capture_len as usize);
-            let beats: Vec<(f64, f64)> = self.deck_of(w.src).beats.iter().map(|b| (b.time, b.bpm)).collect();
-            let (a, b, _, _) = capture_range(&beats, w.start, len, self.deck_of(w.src).duration);
-            let (f0, f1) = ((a * sr).round() as usize, (a * sr).round() as usize + capture_frames(a, b, sr as u32));
-            let ready = w.live.complete() || w.live.ready_span(f0, f1.saturating_sub(1).max(f0));
-            if !still && !w.live.complete() {
-                // The track left the deck before its stretch was made: nothing to capture.
-            } else if ready {
-                self.groove_capture_from(w.view_deck, w.idx, w.src, Some(w.start));
-            } else if w.since.elapsed() > std::time::Duration::from_secs(180) {
-                self.toast_err("Invalid operation. The STEMS function analysis is not complete.");
-            } else {
-                self.gc.capture_wait = Some(w);
-                self.ctx.request_repaint_after(std::time::Duration::from_millis(30));
-            }
-        }
         let visible = self.groove_visible();
         let count = self.deck_count() as usize;
+        if !visible || crate::app_hooks::mpl_shown(self) || self.gc.capture_on.is_some_and(|n| n as usize >= count) {
+            self.gc.capture_on = None;
+            self.gc.drag_capture = None;
+        }
+        self.poll_captures(visible);
         if !visible {
             if !self.gc.was_visible && !self.gc.winding {
                 return;
@@ -2102,7 +1985,7 @@ mod tests {
     #[test]
     fn capture_length_in_frames_for_each_beat_count() {
         for bpm in [87.5f64, 120.0, 128.0, 140.03, 174.0] {
-            let beats: Vec<(f64, f64)> = (0..2000).map(|i| (0.123 + i as f64 * 60.0 / bpm, bpm)).collect();
+            let beats: Vec<_> = (0..2000).map(|i| Beat { time: 0.123 + i as f64 * 60.0 / bpm, bpm, beat: 1, index: i }).collect();
             for sr in [44100u32, 48000] {
                 for len in CAPTURE_LENGTHS {
                     // From a place between two beats: the start is not moved onto a beat.
@@ -2119,7 +2002,7 @@ mod tests {
             }
         }
         // The grid ends before the range does: to the end of the track.
-        let beats: Vec<(f64, f64)> = (0..40).map(|i| (i as f64 * 0.5, 120.0)).collect();
+        let beats: Vec<_> = (0..40).map(|i| Beat { time: i as f64 * 0.5, bpm: 120.0, beat: 1, index: i }).collect();
         let (a, b, _, _) = capture_range(&beats, 15.0, 16, 21.0);
         assert_eq!((a, b), (15.0, 21.0));
         // No grid: 120 BPM.

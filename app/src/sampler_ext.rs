@@ -137,18 +137,31 @@ pub fn capture_dir(chosen: &str) -> std::path::PathBuf {
     if chosen.trim().is_empty() { crate::db::data_dir().join("Sampler").join("Capture") } else { std::path::PathBuf::from(chosen.trim()) }
 }
 
-/// rekordbox's file name for a capture: the first 48 characters of the title, a suffix,
-/// ".wav"; a name that exists gets "(n)".
-pub fn capture_name(dir: &std::path::Path, title: &str, suffix: &str) -> std::path::PathBuf {
+/// Write the whole capture before publishing it. Never follow a symlink or
+/// replace an existing take, even if another capture wins the same name.
+pub(crate) fn write_capture(
+    dir: &std::path::Path, title: &str, suffix: &str, sr: u32, samples: &[f32],
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&crate::player_ext::wav16_bytes(sr, 2, samples))?;
+    // rekordbox uses up to 48 characters of the title, then a suffix and an optional "(n)".
     let clean: String = title.chars().take(48).map(|c| if matches!(c, '/' | ':' | '\\' | '\0') { '_' } else { c }).collect();
     let base = format!("{}{}", if clean.trim().is_empty() { "sample" } else { clean.trim() }, suffix);
-    let mut p = dir.join(format!("{base}.wav"));
-    let mut n = 1;
-    while p.exists() {
-        p = dir.join(format!("{base}({n}).wav"));
-        n += 1;
+    let mut n = 0_u64;
+    loop {
+        let file = if n == 0 { format!("{base}.wav") } else { format!("{base}({n}).wav") };
+        let path = dir.join(file);
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                tmp = e.file;
+                n += 1;
+            }
+            Err(e) => return Err(e.error),
+        }
     }
-    p
 }
 
 impl App {
@@ -305,11 +318,10 @@ impl App {
             return false;
         }
         let dir = capture_dir(&self.prefs.sampler.capture_dir);
-        let path = capture_name(&dir, &title, "_capture");
-        if std::fs::create_dir_all(&dir).and_then(|_| crate::player_ext::write_wav16(&path, audio.sr, 2, &audio.samples[f0 * 2..f1 * 2])).is_err() {
+        let Ok(path) = write_capture(&dir, &title, "_capture", audio.sr, &audio.samples[f0 * 2..f1 * 2]) else {
             self.toast_err("The captured loop could not be written.");
             return false;
-        }
+        };
         // The loop's own tempo: its beats over its length when it sits on the grid.
         let n = beats.iter().filter(|x| **x >= a - 0.0015 && **x < b - 0.0015).count();
         let bpm = if n >= 1 && b > a { (n as f64 * 60.0 / (b - a)) as f32 } else { bpm as f32 };
@@ -339,11 +351,10 @@ impl App {
         }
         let dir = capture_dir(&self.prefs.sampler.capture_dir);
         let name = self.prefs.sampler.seq.name(cur);
-        let path = capture_name(&dir, &name, "");
-        if std::fs::create_dir_all(&dir).and_then(|_| crate::player_ext::write_wav16(&path, rate, 2, &audio)).is_err() {
+        let Ok(path) = write_capture(&dir, &name, "", rate, &audio) else {
             self.toast_err("The sequence could not be written.");
             return;
-        }
+        };
         // Into the collection with the sampler's tempo and a grid from its first frame, then
         // onto the deck.
         let mut t = crate::importer::read_track(&path);
@@ -584,16 +595,45 @@ mod tests {
 
     #[test]
     fn capture_names_follow_rekordboxs_rule() {
-        let dir = std::env::temp_dir().join(format!("recordbox-capname-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let long = "A".repeat(60);
-        let p = capture_name(&dir, &long, "_capture");
+        let save = |title: &str| write_capture(dir, title, "_capture", 44100, &[0.0; 8]).unwrap();
+        let p = save(&long);
         assert_eq!(p.file_name().unwrap().to_string_lossy(), format!("{}_capture.wav", "A".repeat(48)));
         std::fs::write(&p, b"x").unwrap();
-        let p2 = capture_name(&dir, &long, "_capture");
+        let p2 = save(&long);
+        assert_eq!(std::fs::read(&p).unwrap(), b"x");
         assert_eq!(p2.file_name().unwrap().to_string_lossy(), format!("{}_capture(1).wav", "A".repeat(48)));
-        assert_eq!(capture_name(&dir, "a/b:c", "_capture").file_name().unwrap().to_string_lossy(), "a_b_c_capture.wav");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(save("a/b:c").file_name().unwrap().to_string_lossy(), "a_b_c_capture.wav");
+    }
+
+    #[test]
+    fn concurrent_captures_keep_each_take() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::thread::scope(|scope| {
+            let writes: Vec<_> = (1..=8).map(|i| scope.spawn(move || {
+                let samples = [i as f32 / 8.0; 100];
+                let p = write_capture(dir, "take", "", 48000, &samples).unwrap();
+                (p, crate::player_ext::wav16_bytes(48000, 2, &samples))
+            })).collect();
+            let files: Vec<_> = writes.into_iter().map(|t| t.join().unwrap()).collect();
+            for (p, expected) in files {
+                assert_eq!(std::fs::read(p).unwrap(), expected);
+            }
+        });
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_names_skip_dangling_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let missing = dir.join("missing.wav");
+        std::os::unix::fs::symlink(&missing, dir.join("source_capture.wav")).unwrap();
+        assert_eq!(write_capture(dir, "source", "_capture", 44100, &[0.0; 8]).unwrap(), dir.join("source_capture(1).wav"));
+        assert!(!missing.exists());
     }
 }

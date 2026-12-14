@@ -398,6 +398,11 @@ fn steps(m: &str) -> Vec<(&'static str, Act)> {
             ("cancelled drop did not add the OSC sample to the collection", Call(|a| {
                 let imported = a.mixx.lib.rows.get(1).and_then(|s| a.db.track_by_path(&s.path));
                 eprintln!("mixtest:   cancelled drop imported {imported:?}");
+                // Stand in for a folder import which has not yet returned the next file.
+                if a.importing.is_none() {
+                    a.importing = Some(crossbeam_channel::never());
+                    a.import_count = 77;
+                }
             })),
             ("quick drop an OSC sample on deck 2", QuickDrop(
                 |a| a.mixx.lib.ui.iter().find(|x| x.0 == "row2").map(|x| x.1.center()),
@@ -411,6 +416,44 @@ fn steps(m: &str) -> Vec<(&'static str, Act)> {
             ("confirm the target deck", Call(|a| {
                 let id = a.mixx.lib.rows.get(2).and_then(|s| a.db.track_by_path(&s.path));
                 eprintln!("mixtest:   dropped {id:?} deck 1 {:?} deck 2 {:?} audio {}", a.deck_of(0).track, a.deck_of(1).track, a.deck_of(1).audio.is_some());
+                eprintln!("mixtest:   folder import retained {}", a.importing.is_some() && a.import_count == 77);
+                if a.import_count == 77 {
+                    a.importing = None;
+                    a.import_count = 0;
+                }
+                a.prefs.rb.library_protection = true;
+            })),
+            ("long drag onto deck 2 with Library Protection on", Drag(
+                |a| a.mixx.lib.ui.iter().find(|x| x.0 == "row1").map(|x| x.1.center()),
+                |a| Some(a.px.sampler.deck_rects[1].center()),
+            )),
+            ("verify Library Protection and enable Load Lock on deck 1", Call(|a| {
+                let imported = a.mixx.lib.rows.get(1).and_then(|s| a.db.track_by_path(&s.path));
+                eprintln!("mixtest:   protected import {imported:?} deck 2 {:?} warned {}", a.deck_of(1).track, a.toasts.iter().any(|t| t.text.contains("Library Protection")));
+                a.prefs.rb.library_protection = false;
+                a.prefs.deck_load_lock = true;
+                a.with_deck(0, |x| x.set_playing(true));
+            })),
+            ("drop a different sample onto a playing deck with Load Lock", QuickDrop(
+                |a| a.mixx.lib.ui.iter().find(|x| x.0 == "row0").map(|x| x.1.center()),
+                |a| Some(a.px.sampler.deck_rects[0].center()),
+            )),
+            ("verify Load Lock on deck 1", Call(|a| {
+                let imported = a.mixx.lib.rows.first().and_then(|s| a.db.track_by_path(&s.path));
+                eprintln!("mixtest:   locked import {imported:?} deck 1 {:?} warned {}", a.deck_of(0).track, a.toasts.iter().any(|t| t.text.contains("Load Lock")));
+                a.prefs.deck_load_lock = false;
+                a.with_deck(0, |x| x.set_playing(false));
+            })),
+            ("drag the imported sample onto deck 1", Drag(
+                |a| a.mixx.lib.ui.iter().find(|x| x.0 == "row2").map(|x| x.1.center()),
+                |a| Some(a.px.sampler.deck_rects[0].center()),
+            )),
+            ("wait for the same sample on both decks", Until(|a| {
+                let id = a.mixx.lib.rows.get(2).and_then(|s| a.db.track_by_path(&s.path));
+                id.is_some() && (0..2).all(|d| a.deck_of(d).track == id && a.deck_of(d).audio.is_some())
+            }, 3.0)),
+            ("reuse collection row", Call(|a| {
+                eprintln!("mixtest:   reused deck 1 {:?} deck 2 {:?} tracks {}", a.deck_of(0).track, a.deck_of(1).track, a.tracks.len());
             })),
         ],
         _ => vec![],
