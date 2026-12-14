@@ -733,7 +733,7 @@ pub fn run(app: &mut App, ka: Ka, unit: u8, press: bool) {
             Hot(_) => on_deck(app, unit, |a| a.hot_cue_up()),
             Bend(_) => on_deck(app, unit, |a| a.pitch_bend(0)),
             Pad(i) => pad(app, unit, i, false),
-            FxReleaseOn => app.px.fx[unit as usize % 2].params.release = None,
+            FxReleaseOn => crate::ui_fx::release::current_mut(app, unit).shortcut(unit, false),
             Midi(n) => midi(app, n, unit, false),
             Action(a) => {
                 if let Some(n) = a.strip_prefix("smp_play").and_then(|n| n.parse::<usize>().ok()) {
@@ -1053,14 +1053,7 @@ pub fn run(app: &mut App, ka: Ka, unit: u8, press: bool) {
             // (As the panel's buttons: M lit clears the others, another lit clears M.)
             let ch = ch.min(crate::fx::CHANNELS - 1);
             let a = &mut app.px.fx[unit as usize % 2].params.assign;
-            a[ch] = !a[ch];
-            if a[ch] {
-                for (i, d) in a.iter_mut().enumerate() {
-                    if (ch == crate::fx::MASTER) != (i == crate::fx::MASTER) {
-                        *d = false;
-                    }
-                }
-            }
+            crate::midi::fx_assign_set(a, ch, !a[ch]);
         }
         FxMode => midi(app, if unit == 0 { "FX1FXMode" } else { "FX2FXMode" }, 0, true),
         FxSelect(s) => midi(app, &format!("FX{}-{}Select", unit % 2 + 1, s + 1), 0, true),
@@ -1079,12 +1072,9 @@ pub fn run(app: &mut App, ka: Ka, unit: u8, press: bool) {
                 sl.level = (sl.level + step).clamp(0.0, 1.0);
             }
         }
-        FxReleaseSelect => {
-            let fx = &mut app.px.fx[unit as usize % 2];
-            fx.release_kind = (fx.release_kind + 1) % 3;
-        }
-        FxReleaseOn => midi(app, if unit == 0 { "FX1ReleaseFXOn" } else { "FX2ReleaseFXOn" }, 0, true),
-        FxReleaseBeat(d) => midi(app, &format!("FX{}ReleaseFXBeat{}", unit % 2 + 1, if d > 0 { "Up" } else { "Down" }), 0, true),
+        FxReleaseSelect => crate::ui_fx::release::current_mut(app, unit).next(1),
+        FxReleaseOn => crate::ui_fx::release::current_mut(app, unit).shortcut(unit, true),
+        FxReleaseBeat(d) => crate::ui_fx::release::current_mut(app, unit).step(d as i32),
         FxSlotBeat(s, d) => midi(app, &format!("FX{}-{}Beat{}", unit % 2 + 1, s + 1, if d > 0 { "Up" } else { "Down" }), 0, true),
         FxSingleBeat(d) => midi(app, &format!("FX{}Beat{}", unit % 2 + 1, if d > 0 { "Up" } else { "Down" }), 0, true),
         Cfx(i) => {

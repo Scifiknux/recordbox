@@ -756,7 +756,7 @@ pub fn apply(app: &mut App, hub: &Arc<Hub>, device: &str, m: M, deck: u8, n: u8,
         M::FxBpmMode(tap) => {
             if press {
                 for u in 0..2 {
-                    app.px.fx[u].auto = !tap;
+                    app.px.fx[u].tempo.auto = !tap;
                 }
             }
         }
@@ -1003,8 +1003,8 @@ pub fn led(app: &App, hub: &Hub, device: &str, m: M, n: u8) -> Option<Led> {
                 let fx = &app.px.fx[(u as usize).min(1)];
                 Some(Led::Value(if fx.params.single { fx.one_idx } else { fx.idx[0] }.min(127) as u8))
             }
-            Out::ReleaseOn(u) => on(app.px.fx[(u as usize).min(1)].params.release.is_some()),
-            Out::ReleaseType(u, k) => on(app.px.fx[(u as usize).min(1)].release_kind == k),
+            Out::ReleaseOn(u) => on(crate::ui_fx::release::current(app, u).held()),
+            Out::ReleaseType(u, k) => on(crate::ui_fx::release::current(app, u).kind() == k),
             Out::MfxIllumi(u, p) => {
                 let u = (u as usize).min(1);
                 if p == 0 {

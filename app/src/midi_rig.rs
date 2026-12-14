@@ -241,8 +241,8 @@ fn snap(app: &App) -> St {
             slot_level: p.slots[0].level,
             slot_idx: f.idx,
             assign: p.assign.to_vec(),
-            auto: f.auto,
-            tap_bpm: f.tap_bpm,
+            auto: f.tempo.auto,
+            tap_bpm: f.tempo.tap_bpm,
         }
     });
     St {

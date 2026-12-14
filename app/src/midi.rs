@@ -2755,7 +2755,7 @@ pub fn poll(app: &mut App) {
     for u in 0..2 {
         if app.midi.tap_held[u].map(|t| t.elapsed() >= Duration::from_millis(1000)).unwrap_or(false) {
             app.midi.tap_held[u] = None;
-            app.px.fx[u].auto = true;
+            app.px.fx[u].tempo.auto = true;
         }
     }
     if have {
@@ -2807,6 +2807,7 @@ fn connected_notice(app: &mut App, device: &str, summary: &str, connected: bool)
         let _ = summary;
     } else {
         app.toast(format!("{name} is disconnected."));
+        crate::ui_fx::release::disconnect(app, device);
         // What the device held is let go (its releases will never come): a pitch bend or
         // search button held here; the platter and the pads in `Hub::release_device`.
         for n in 0..4u8 {
@@ -2860,7 +2861,7 @@ pub fn ui_state(app: &App, deck: u8) -> String {
             let f = &app.px.fx[u];
             let p = &f.params;
             if p.single {
-                format!("FX{} {:?} on {} level {:.2} beat {} assign {:?} {}", u + 1, p.one.kind, p.one.on, p.one.level, f.one_idx, p.assign, if f.auto { "AUTO" } else { "TAP" })
+                format!("FX{} {:?} on {} level {:.2} beat {} assign {:?} {}", u + 1, p.one.kind, p.one.on, p.one.level, f.one_idx, p.assign, if f.tempo.auto { "AUTO" } else { "TAP" })
             } else {
                 format!("FX{} multi {:?} on {:?} level {:.2} assign {:?}", u + 1, p.slots.iter().map(|s| s.kind).collect::<Vec<_>>(), p.slots.iter().map(|s| s.on).collect::<Vec<_>>(), p.slots[0].level, p.assign)
             }
@@ -3443,30 +3444,24 @@ pub fn apply(app: &mut App, hub: &Arc<Hub>, device: &str, f: &Func, deck: u8, va
         }
         Act::FxAuto(u) => {
             if press {
-                app.px.fx[u as usize % 2].auto = true;
+                app.px.fx[u as usize % 2].tempo.auto = true;
             }
         }
         Act::FxTap(u) => {
             if press {
                 let now = app.ctx.input(|i| i.time);
                 let fx = &mut app.px.fx[u as usize % 2];
-                fx.auto = false;
-                if let Some(bpm) = fx.tap.tap(now) {
-                    fx.tap_bpm = bpm;
-                }
+                fx.tempo.tap(now);
             }
         }
         Act::FxReleaseType(u) => {
             if rel != 0 {
-                let fx = &mut app.px.fx[u as usize % 2];
-                fx.release_kind = (fx.release_kind as i32 + rel.signum()).rem_euclid(3) as u8;
+                crate::ui_fx::release::current_mut(app, u).next(rel);
             }
         }
         Act::FxReleaseBeat(u, dir) => {
             if press {
-                let fx = &mut app.px.fx[u as usize % 2];
-                let k = fx.release_kind as usize % 3;
-                fx.release_idx[k] = (fx.release_idx[k] as i32 + dir).clamp(0, crate::fx::RELEASE_BEATS.len() as i32 - 1) as usize;
+                crate::ui_fx::release::current_mut(app, u).step(dir);
             }
         }
         Act::FxReleaseOn(u) => {
@@ -3475,15 +3470,14 @@ pub fn apply(app: &mut App, hub: &Arc<Hub>, device: &str, f: &Func, deck: u8, va
                 _ => (press, release),
             };
             if press || release {
-                let fx = &mut app.px.fx[u as usize % 2];
-                let k = fx.release_kind as usize % 3;
-                fx.params.release = press.then_some((k as u8, crate::fx::RELEASE_BEATS[fx.release_idx[k].min(crate::fx::RELEASE_BEATS.len() - 1)]));
+                crate::ui_fx::release::current_mut(app, u).device(device, u, press);
             }
         }
         Act::FxAssign(u, ch) => {
             if press {
-                let a = &mut app.px.fx[u as usize % 2].params.assign[(ch as usize).min(crate::fx::CHANNELS - 1)];
-                *a = !*a;
+                let a = &mut app.px.fx[u as usize % 2].params.assign;
+                let c = (ch as usize).min(crate::fx::CHANNELS - 1);
+                fx_assign_set(a, c, !a[c]);
             }
         }
         Act::CfxColor(ch) => {
@@ -3799,10 +3793,7 @@ pub fn apply(app: &mut App, hub: &Arc<Hub>, device: &str, f: &Func, deck: u8, va
             if press {
                 let now = app.ctx.input(|i| i.time);
                 let fx = &mut app.px.fx[u];
-                fx.auto = false;
-                if let Some(bpm) = fx.tap.tap(now) {
-                    fx.tap_bpm = bpm;
-                }
+                fx.tempo.tap(now);
                 app.midi.tap_held[u] = Some(Instant::now());
             } else if release {
                 app.midi.tap_held[u] = None;
@@ -4227,9 +4218,9 @@ fn leds(app: &mut App, hub: &Arc<Hub>) {
                     let lv = if p.single { if s == 0 { p.one.level } else { 0.0 } } else { p.slots[s as usize % 3].level };
                     Led::Value((lv.clamp(0.0, 1.0) * 127.0).round() as u8)
                 }
-                Act::FxAuto(u) => on(app.px.fx[u as usize % 2].auto),
-                Act::FxTap(u) => on(!app.px.fx[u as usize % 2].auto),
-                Act::FxReleaseOn(u) => on(app.px.fx[u as usize % 2].params.release.is_some()),
+                Act::FxAuto(u) => on(app.px.fx[u as usize % 2].tempo.auto),
+                Act::FxTap(u) => on(!app.px.fx[u as usize % 2].tempo.auto),
+                Act::FxReleaseOn(u) => on(crate::ui_fx::release::current(app, u).held()),
                 Act::FxAssign(u, ch) => on(app.px.fx[u as usize % 2].params.assign[(ch as usize).min(crate::fx::CHANNELS - 1)]),
                 Act::SamplerPad(pad, _) | Act::SamplerPadStop(pad) => {
                     let p = pad as usize + if n % 2 == 1 && app.sampler_pads() > 8 { 8 } else { 0 };

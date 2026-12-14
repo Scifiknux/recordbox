@@ -1217,7 +1217,7 @@ impl App {
             "deck 1 playing {} pos {:.2} s cue {:.2} loop {:?} bend {:+.4} search {:+.1} reverse {} memory {:?} | panels fx {} sampler {} mixer {} rec {} browse {} | vinyl brake {:?} start {:?} | FX1 auto {} assign {:?} | jog vinyl deck 1 {}",
             s.playing, s.pos / sr, d.cue_point, s.loop_range.map(|(a, b)| (format!("{a:.2}"), format!("{b:.2}"))), s.bend, s.search, s.dk.reverse, mem,
             self.prefs.perf_fx, self.prefs.perf_sampler, crate::ui_perf_layouts::mixer_shown(self), self.prefs.rec.panel, self.prefs.perf_lay.browse,
-            self.prefs.rb.brake, self.prefs.rb.start, fx.auto, fx.params.assign,
+            self.prefs.rb.brake, self.prefs.rb.start, fx.tempo.auto, fx.params.assign,
             self.midi.hub.as_ref().map(|h| h.vinyl[0].load(Relaxed)).unwrap_or(true)
         )
     }

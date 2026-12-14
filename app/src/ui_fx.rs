@@ -4,11 +4,14 @@
 //! (press and hold) and the FX tempo (AUTO / TAP); under it the CFX row in single or multi
 //! mode. Positions measured on rekordbox 7.2.19 at 1512 pt
 //! (`rekordbox-reference/performance/06-fx.jpg`): the row is 52 pt tall, a unit 756 pt wide.
-//! That reference shows multi mode and CFX single mode; the single-mode slot and the CFX
-//! multi-mode row are laid out here without a reference.
+//! The photo covers multi mode with CFX single. The single-mode slot,
+//! expanded rows, master and MERGE FX use the native layout rectangles.
 //!
 //! The panel's choices are kept between sessions (`FxSaved`, in recordbox's own settings),
 //! holding what rekordbox keeps in its FxUnitSettings file.
+
+mod layout;
+pub(crate) mod release;
 
 use crate::app::*;
 use crate::fx::{self, Kind, UnitParams};
@@ -44,13 +47,8 @@ pub struct FxUi {
     pub beats: [[u8; 36]; 4],
     /// Single mode's snapshot of each effect.
     pub snaps: [Option<Snap>; 36],
-    pub release_kind: u8,
-    /// Index into the RELEASE FX beat table, kept per RELEASE FX.
-    pub release_idx: [usize; 3],
-    /// FX tempo: AUTO (the decks' own) or TAP.
-    pub auto: bool,
-    pub tap: fx::Tap,
-    pub tap_bpm: f32,
+    pub release: release::Control,
+    pub tempo: release::Tempo,
 }
 
 fn pos(k: Kind) -> usize {
@@ -62,7 +60,7 @@ impl FxUi {
         let params = UnitParams::new();
         let defaults: [u8; 36] = std::array::from_fn(|i| fx::INFO[i].def as u8);
         let idx = [fx::beat_table(params.slots[0].kind).1, fx::beat_table(params.slots[1].kind).1, fx::beat_table(params.slots[2].kind).1];
-        FxUi { params, idx, one_idx: fx::beat_table(params.one.kind).1, beats: [defaults; 4], snaps: [None; 36], release_kind: 0, release_idx: [fx::RELEASE[0].1, fx::RELEASE[1].1, fx::RELEASE[2].1], auto: true, tap: fx::Tap::new(), tap_bpm: 120.0 }
+        FxUi { params, idx, one_idx: fx::beat_table(params.one.kind).1, beats: [defaults; 4], snaps: [None; 36], release: Default::default(), tempo: Default::default() }
     }
 
     /// Put effect `k` in slot `s` (0..2 = the multi slots, 3 = single mode): switched off,
@@ -112,8 +110,8 @@ impl FxUi {
             single_beat: by_id(3, true, 34),
             multi_fx: std::array::from_fn(|s| fx::info_of(self.params.slots[s].kind).multi_id),
             multi_beat: std::array::from_fn(|s| by_id(s, false, 35)),
-            release_fx: self.release_kind,
-            release_beat: std::array::from_fn(|i| self.release_idx[i] as u8),
+            release_fx: self.release.kind(),
+            release_beat: self.release.beats(),
             snapshots: (0..34).map(|id| fx::from_id(id, true).and_then(|k| self.snaps[pos(k)])).collect(),
         }
     }
@@ -138,10 +136,7 @@ impl FxUi {
         }
         self.set_kind(3, fx::from_id(s.single_fx as i64, true).unwrap_or(self.params.one.kind));
         self.params.single = s.single_shown;
-        self.release_kind = s.release_fx.min(2);
-        for i in 0..3 {
-            self.release_idx[i] = (s.release_beat[i] as usize).min(fx::RELEASE_BEATS.len() - 1);
-        }
+        self.release.load(s.release_fx, s.release_beat);
     }
 }
 
@@ -190,6 +185,7 @@ impl Default for CfxSaved {
 #[serde(default)]
 pub struct FxSaved {
     pub units: [UnitSaved; 2],
+    master_release: release::Selection,
     pub cfx: CfxSaved,
     /// The PAD FX pads, the MERGE FX settings and Preferences > Controller > Effect.
     pub padfx: crate::ui_padfx::PadFxPrefs,
@@ -214,6 +210,8 @@ impl Default for EffectPrefs {
 
 /// The FX panel's state outside the two units.
 pub struct FxExtra {
+    master_release: release::Control,
+    master_tempo: release::Tempo,
     /// The kept choices have been put in place (once, at the first frame).
     pub loaded: bool,
     /// A change waits to be written.
@@ -231,7 +229,7 @@ pub struct FxExtra {
 
 impl Default for FxExtra {
     fn default() -> Self {
-        FxExtra { loaded: false, pending: None, cfx_multi: false, cfx_multi_kind: [0; 6], cfx_multi_on: [true; 6], cfx_params: [0.5; 9], pad: Default::default(), mfx: Default::default() }
+        FxExtra { master_release: Default::default(), master_tempo: Default::default(), loaded: false, pending: None, cfx_multi: false, cfx_multi_kind: [0; 6], cfx_multi_on: [true; 6], cfx_params: [0.5; 9], pad: Default::default(), mfx: Default::default() }
     }
 }
 
@@ -242,7 +240,7 @@ fn cfx_ok(k: u8) -> u8 {
 /// The kept choices as they stand now.
 pub fn snapshot(app: &App) -> FxSaved {
     let x = &app.px.fxx;
-    FxSaved { units: [app.px.fx[0].saved(), app.px.fx[1].saved()], cfx: CfxSaved { multi_shown: x.cfx_multi, user: app.px.cfx_user, user_fx: app.px.cfx_kind, params: x.cfx_params, multi_fx: x.cfx_multi_kind }, padfx: app.prefs.fx.padfx.clone(), mfx: app.prefs.fx.mfx.clone(), effect: app.prefs.fx.effect.clone() }
+    FxSaved { master_release: x.master_release.saved(), units: [app.px.fx[0].saved(), app.px.fx[1].saved()], cfx: CfxSaved { multi_shown: x.cfx_multi, user: app.px.cfx_user, user_fx: app.px.cfx_kind, params: x.cfx_params, multi_fx: x.cfx_multi_kind }, padfx: app.prefs.fx.padfx.clone(), mfx: app.prefs.fx.mfx.clone(), effect: app.prefs.fx.effect.clone() }
 }
 
 /// Put kept choices in place.
@@ -251,6 +249,7 @@ pub fn restore(app: &mut App, s: &FxSaved) {
         u.load(saved);
     }
     let x = &mut app.px.fxx;
+    x.master_release.restore(&s.master_release);
     x.cfx_multi = s.cfx.multi_shown;
     x.cfx_multi_kind = s.cfx.multi_fx.map(cfx_ok);
     x.cfx_params = s.cfx.params.map(|p| if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.5 });
@@ -266,7 +265,13 @@ pub fn cfx_for(app: &App, ch: usize) -> (u8, f32, f32) {
     let x = &app.px.fxx;
     let mut color = if ch == fx::SAMPLER { app.px.sampler.cfx_color } else { app.px.cfx_color[ch.min(4)] };
     // "Apply RELEASE FX on CFX": a held RELEASE FX switches the channel's CFX off too.
-    if app.prefs.fx.effect.release_on_cfx && app.px.fx.iter().any(|f| f.params.release.is_some() && f.params.assign[ch.min(5)]) {
+    if app.prefs.fx.effect.release_on_cfx && app.prefs.perf_fx && app.performance()
+        && if app.prefs.fx.effect.release_units == 1 {
+            x.master_release.held()
+        } else {
+            app.px.fx.iter().any(|f| f.release.held() && f.params.assign[ch.min(5)])
+        }
+    {
         color = 0.5;
     }
     if x.cfx_multi {
@@ -311,6 +316,21 @@ pub fn sync(app: &mut App) {
     }
     let perf = app.performance();
     let on = perf && app.prefs.perf_fx;
+    let master_release = app.prefs.fx.effect.release_units == 1;
+    // A hidden or replaced pointer target will no longer see its up event.
+    let visible = on && app.prefs.rb.fx_rows().0;
+    for u in &mut app.px.fx {
+        if !on || master_release {
+            u.release.clear();
+        } else if !visible {
+            u.release.pointer(false);
+        }
+    }
+    if !on || !master_release {
+        app.px.fxx.master_release.clear();
+    } else if !visible {
+        app.px.fxx.master_release.pointer(false);
+    }
     // A deck that left PAD FX (or Performance mode) lets go of everything its pads held.
     for d in 0..4usize {
         let p = &app.px.fxx.pad.decks[d];
@@ -334,6 +354,10 @@ pub fn sync(app: &mut App) {
         if let Some(mut g) = fx::RACK.try_lock() {
             if let Some(r) = g.as_mut() {
                 r.enabled = false;
+                r.master_release = None;
+                for u in &mut r.units {
+                    u.params.release = None;
+                }
             }
         }
         return;
@@ -360,8 +384,6 @@ pub fn sync(app: &mut App) {
             app.px.fxx.mfx.playing[n as usize] = app.with_deck(n, |a| a.player.state.lock().playing);
         }
     }
-    // With RELEASE FX > Unit Number 1 the one RELEASE FX is the master's (FX1's panel).
-    let master_release = app.prefs.fx.effect.release_units == 1;
     // (The rack's delay lines are made before its lock is taken: the audio thread waits only a
     // quarter of a millisecond for that lock, and gives its buffer up after that.)
     if fx::RACK.lock().is_none() {
@@ -391,19 +413,18 @@ pub fn sync(app: &mut App) {
         rack.master_cfx_set = master_cfx;
         for (u, ui) in rack.units.iter_mut().zip(app.px.fx.iter()) {
             let mut p = ui.params;
-            p.bpm = if ui.auto { bpm } else { [ui.tap_bpm; fx::CHANNELS] };
+            p.bpm = if ui.tempo.auto { bpm } else { [ui.tempo.tap_bpm; fx::CHANNELS] };
             p.quantize = quantize;
-            if master_release {
-                p.release = None;
-            }
+            p.release = ui.release.playing();
             u.prepare(&p.assign);
             u.params = p;
         }
         if master_release && on {
             rack.prepare_master_release();
         }
-        rack.master_release = if master_release && on { app.px.fx[0].params.release } else { None };
-        rack.master_bpm = if app.px.fx[0].auto { bpm[fx::MASTER] } else { app.px.fx[0].tap_bpm };
+        rack.master_release = app.px.fxx.master_release.playing();
+        let tempo = &app.px.fxx.master_tempo;
+        rack.master_bpm = if tempo.auto { bpm[fx::MASTER] } else { tempo.tap_bpm };
         for d in 0..4 {
             if pad_wanted[d] {
                 rack.prepare_pad(d);
@@ -561,15 +582,12 @@ pub fn knob_text(label: &str, v: f32) -> String {
 
 /// The effect's name (on/off), its list, LEVEL/DEPTH and `<` value `>`: a multi slot
 /// (`s` 0..2, `dx` its offset in design units) or single mode's effect (`s` 3).
-fn slot(app: &mut App, ui: &mut Ui, u: usize, s: usize, l: Lay, dx: f32) {
+fn slot(app: &mut App, ui: &mut Ui, u: usize, s: usize, l: Lay, tall: bool) {
     let p = ui.painter().clone();
-    // (The slots are laid out inside the unit's effect panel, 283 wide from 157.)
-    let l = l.sub(157.0, 283.0);
-    let l = Lay { x0: l.x0 - 157.0 * l.k, ..l };
+    let slot = layout::Slot::new(l, s, tall);
     let single = s == 3;
     let sp = if single { app.px.fx[u].params.one } else { app.px.fx[u].params.slots[s] };
-    let mut name_r = l.r(163.0 + dx, 2.0, 70.0, 18.0);
-    name_r.max.x -= 2.0;
+    let name_r = slot.name;
     let nresp = ui.interact(name_r, ui.id().with(("fxname", u, s)), Sense::click());
     p.rect_filled(name_r, 2.0, if sp.on { BLUE.c() } else { crate::ui_feel::hl(&nresp, BTN.c(), lighten(BTN.c())) });
     p.text(name_r.center(), Align2::CENTER_CENTER, fx::name(sp.kind), caps(8.75), WHITE.c());
@@ -577,7 +595,7 @@ fn slot(app: &mut App, ui: &mut Ui, u: usize, s: usize, l: Lay, dx: f32) {
         let f = &mut app.px.fx[u].params;
         if single { f.one.on = !sp.on } else { f.slots[s].on = !sp.on }
     }
-    let list_r = l.r(233.0 + dx, 2.0, 16.0, 18.0);
+    let list_r = slot.list;
     let lresp = ui.interact(list_r, ui.id().with(("fxlist", u, s)), Sense::click());
     p.rect_filled(list_r, 2.0, crate::ui_feel::hl(&lresp, BTN.c(), lighten(BTN.c())));
     crate::icons_player::chevron_down(&p, list_r.center() + vec2(0.0, 0.0), 0.85, WHITE.c());
@@ -597,20 +615,25 @@ fn slot(app: &mut App, ui: &mut Ui, u: usize, s: usize, l: Lay, dx: f32) {
         });
     });
     // LEVEL/DEPTH, then `<` value `>`.
-    if let Some(v) = fx_knob(ui, l.r(167.0 + dx, 25.0, 20.0, 20.0).center(), ("fxlevel", u, s), sp.level, 0.5, false) {
+    if let Some(v) = fx_knob(ui, slot.level.center(), ("fxlevel", u, s), sp.level, 0.5, false) {
         let f = &mut app.px.fx[u].params;
         if single { f.one.level = v } else { f.slots[s].level = v }
     }
-    let table = fx::beat_table(sp.kind).0;
+    let (table, _, percent) = fx::beat_table(sp.kind);
+    if let Some((level, beat)) = slot.captions {
+        let text = if table.is_empty() { "" } else if percent { "%" } else { "BEAT" };
+        p.text(level.center(), Align2::CENTER_CENTER, "L/D", caps(8.0), WHITE.c());
+        p.text(beat.center(), Align2::CENTER_CENTER, text, caps(8.0), WHITE.c());
+    }
     let idx = if single { app.px.fx[u].one_idx } else { app.px.fx[u].idx[s] }.min(table.len().saturating_sub(1));
     let (can_down, can_up) = (idx > 0, idx + 1 < table.len());
-    let down = ui.interact(l.r(190.0 + dx, 29.0, 15.0, 16.0), ui.id().with(("fxdown", u, s)), Sense::click());
+    let down = ui.interact(slot.down, ui.id().with(("fxdown", u, s)), Sense::click());
     crate::icons_player::chevron_left(&p, pos2(down.rect.min.x + 8.5, down.rect.center().y), 1.15, if can_down { ARROW } else { ARROW_OFF });
     if down.clicked() && can_down {
         app.px.fx[u].set_index(s, idx - 1);
     }
-    p.text(l.r(192.0 + dx, 29.0, 56.0, 16.0).center(), Align2::CENTER_CENTER, fx::value_text(sp.kind, sp.value), bold(9.0), if table.is_empty() { OFF.c() } else { WHITE.c() });
-    let up = ui.interact(l.r(235.0 + dx, 29.0, 15.0, 16.0), ui.id().with(("fxup", u, s)), Sense::click());
+    p.text(slot.value.center(), Align2::CENTER_CENTER, fx::value_text(sp.kind, sp.value), bold(9.0), if table.is_empty() { OFF.c() } else { WHITE.c() });
+    let up = ui.interact(slot.up, ui.id().with(("fxup", u, s)), Sense::click());
     crate::icons_player::chevron_right(&p, pos2(up.rect.min.x + 6.0, up.rect.center().y), 1.15, if can_up { ARROW } else { ARROW_OFF });
     if up.clicked() && can_up {
         app.px.fx[u].set_index(s, idx + 1);
@@ -620,17 +643,20 @@ fn slot(app: &mut App, ui: &mut Ui, u: usize, s: usize, l: Lay, dx: f32) {
 /// Single mode's own controls at rekordbox's places: for each of the two parameters a label,
 /// a small knob under it and its button beside the knob; the snapshot button at the right.
 /// While a knob is under the pointer its label shows the value.
-fn single_controls(app: &mut App, ui: &mut Ui, u: usize, l: Lay) {
+fn single_controls(app: &mut App, ui: &mut Ui, u: usize, l: Lay, tall: bool) {
     let p = ui.painter().clone();
-    let l = l.sub(157.0, 283.0);
-    let l = Lay { x0: l.x0 - 157.0 * l.k, ..l };
+    let l = l.section(157.0, 283.0);
     let sp = app.px.fx[u].params.one;
     let labels = fx::info_of(sp.kind).labels;
     for k in 0..2usize {
         let dx = k as f32 * 88.0;
         let label = labels[k];
-        let kc = l.r(267.0 + dx, 29.0, 16.0, 16.0).center();
-        let lr = l.r(249.0 + dx, 14.0, 56.0, 11.0);
+        let kc = if tall {
+            l.r([266.0, 355.0][k], 49.0 + k as f32, 16.0, 16.0)
+        } else {
+            l.r(267.0 + dx, 29.0, 16.0, 16.0)
+        }.center();
+        let lr = l.r(249.0 + dx, if tall { 36.0 } else { 14.0 }, 56.0, 11.0);
         if label.is_empty() {
             p.circle_stroke(kc, 6.0, Stroke::new(2.4_f32, gy(0x282828)));
         } else {
@@ -647,7 +673,11 @@ fn single_controls(app: &mut App, ui: &mut Ui, u: usize, l: Lay) {
         if label.is_empty() {
             continue;
         }
-        let mut r = l.r(287.0 + dx + if k == 1 { 5.0 } else { 0.0 }, 28.0 - k as f32, 50.0, 18.0);
+        let mut r = if tall {
+            l.r([288.0, 381.0][k], 48.0, 51.0, 18.0)
+        } else {
+            l.r([287.0, 380.0][k], 28.0 - k as f32, 50.0, 18.0)
+        };
         r.max.x -= 2.0;
         let resp = ui.interact(r, ui.id().with(("fxbtn", u, k)), Sense::click());
         p.rect_filled(r, 2.0, if sp.btn[k] { BLUE.c() } else { crate::ui_feel::hl(&resp, BTN.c(), lighten(BTN.c())) });
@@ -658,7 +688,7 @@ fn single_controls(app: &mut App, ui: &mut Ui, u: usize, l: Lay) {
     }
     // Snapshot: keeps the two knobs and the two buttons for this effect (LEVEL/DEPTH is not
     // kept, as in rekordbox). Lit while the controls are as saved.
-    let r = l.r(415.0, 2.0, 20.0, 18.0);
+    let r = if tall { l.r(385.0, 5.0, 46.0, 18.0) } else { l.r(415.0, 2.0, 20.0, 18.0) };
     let now: Snap = (sp.knob[0], sp.knob[1], sp.btn[0], sp.btn[1]);
     let saved = app.px.fx[u].snaps[pos(sp.kind)] == Some(now);
     let resp = ui.interact(r, ui.id().with(("fxsnap", u)), Sense::click());
@@ -695,36 +725,27 @@ pub fn panel(app: &mut App, ui: &mut Ui, r: Rect) {
     }
     let r = if color_row { content.with_max_y(content.min.y + 49.0) } else { content };
     p.rect_filled(r, 0.0, gy(0x1E1E1E));
-    let whole = Lay { x0: full.min.x, y0: r.center().y - 24.5, k: full.width() / 1280.0 };
-    p.rect_filled(Rect::from_min_max(pos2(whole.r(0.0, 0.0, 639.0, 0.0).max.x, r.min.y), pos2(whole.r(641.0, 0.0, 1.0, 0.0).min.x, r.max.y)), 0.0, BG);
-    let master_release = app.prefs.fx.effect.release_units == 1;
-    for u in 0..2usize {
-        let l = whole.sub(if u == 0 { 0.0 } else { 641.0 }, 639.0);
-        p.text(pos2(l.x0 + 10.5, l.y0 + 12.0), Align2::LEFT_CENTER, format!("FX{}", u + 1), bold(12.5), gy(0x8C8C8C));
+    let tall = !color_row;
+    let row = layout::BeatRow::new(r, tall, app.prefs.fx.effect.release_units == 1);
+    for gutter in row.gutters.into_iter().flatten() {
+        p.rect_filled(gutter, 0.0, BG);
+    }
+    for (u, l) in row.units.into_iter().enumerate() {
+        let title_y = if tall { 38.0 } else { 12.0 };
+        p.text(pos2(l.x0 + 10.5, l.y0 + title_y), Align2::LEFT_CENTER, format!("FX{}", u + 1), bold(12.5), gy(0x8C8C8C));
         // Assign: decks, the sampler (S) and the master (M alone, as in rekordbox: lighting M
         // clears the others, lighting another clears M). Decks 3 and 4 exist in the 4-deck
         // layout.
         let four = app.deck_count() == 4;
         let labels = [("1", Some(0usize)), ("2", Some(1)), ("S", Some(fx::SAMPLER)), ("3", if four { Some(2) } else { None }), ("4", if four { Some(3) } else { None }), ("M", Some(fx::MASTER))];
         for (i, (label, ch)) in labels.iter().enumerate() {
-            let br = l.r(65.0 + (i % 3) as f32 * 18.0, 8.0 + (i / 3) as f32 * 18.0, 17.0, 17.0);
+            let br = l.r(65.0 + (i % 3) as f32 * 18.0, (if tall { 20.0 } else { 8.0 }) + (i / 3) as f32 * 18.0, 17.0, 17.0);
             let lit = ch.map(|c| app.px.fx[u].params.assign[c]).unwrap_or(false);
             let resp = small(ui, br, ("fxassign", u, i), label, lit, ch.is_some());
             if let Some(c) = ch {
                 if resp.clicked() {
                     let a = &mut app.px.fx[u].params.assign;
-                    a[*c] = !a[*c];
-                    if a[*c] {
-                        if *c == fx::MASTER {
-                            for (i, d) in a.iter_mut().enumerate() {
-                                if i != fx::MASTER {
-                                    *d = false;
-                                }
-                            }
-                        } else {
-                            a[fx::MASTER] = false;
-                        }
-                    }
+                    crate::midi::fx_assign_set(a, *c, !a[*c]);
                 }
             } else {
                 let _ = resp.on_hover_text("Decks 3 and 4 are in the 4Deck layout.");
@@ -732,96 +753,94 @@ pub fn panel(app: &mut App, ui: &mut Ui, r: Rect) {
         }
         // Mode: multi (three effects) or single (one effect with five parameters).
         let single = app.px.fx[u].params.single;
-        if mode_button(ui, l.r(134.0, 5.0, 20.0, 20.0).shrink(0.75), ("fxmulti", u), 3, !single, "Beat FX multi-mode:\nThis mode allows to use up to three effects simultaneously.") {
+        if mode_button(ui, l.r(134.0, if tall { 15.0 } else { 5.0 }, 20.0, 20.0).shrink(0.75), ("fxmulti", u), 3, !single, "Beat FX multi-mode:\nThis mode allows to use up to three effects simultaneously.") {
             app.px.fx[u].params.single = false;
         }
-        if mode_button(ui, l.r(134.0, 25.0, 20.0, 20.0).shrink(0.75), ("fxsingle", u), 1, single, "Beat FX single-mode:\nThis mode allows to use one effect with five parameters.") {
+        if mode_button(ui, l.r(134.0, if tall { 39.0 } else { 25.0 }, 20.0, 20.0).shrink(0.75), ("fxsingle", u), 1, single, "Beat FX single-mode:\nThis mode allows to use one effect with five parameters.") {
             app.px.fx[u].params.single = true;
         }
         if single {
-            slot(app, ui, u, 3, l, 0.0);
-            single_controls(app, ui, u, l);
+            slot(app, ui, u, 3, l, tall);
+            single_controls(app, ui, u, l, tall);
         } else {
-            for (s, dx) in [0.0, 95.0, 188.0].into_iter().enumerate() {
-                slot(app, ui, u, s, l, dx);
+            for s in 0..3 {
+                slot(app, ui, u, s, l, tall);
             }
         }
 
-        // RELEASE FX: held while the name is pressed. With Unit Number 1 there is one, the
-        // master's, in FX1.
-        let rl = l.sub(441.0, 99.0);
-        if master_release && u == 1 {
-            app.px.fx[u].params.release = None;
-        } else {
-            let rk = app.px.fx[u].release_kind.min(2) as usize;
-            let rel_r = rl.r(15.0, 4.0, 66.0, 18.0).shrink2(vec2(0.5, 0.0));
-            let rresp = ui.interact(rel_r, ui.id().with(("fxrel", u)), Sense::click_and_drag());
-            let held = rresp.is_pointer_button_down_on();
-            p.rect_filled(rel_r, 2.0, gy(0x1E1E1E));
-            let pa = crate::ui_feel::press(&rresp);
-            p.rect_stroke(rel_r, 2.0, Stroke::new(1.0_f32, crate::motion::mix(OUTLINE.into(), BLUE.c(), pa)), egui::StrokeKind::Inside);
-            p.text(rel_r.center(), Align2::CENTER_CENTER, fx::RELEASE[rk].0, caps(8.75), crate::motion::mix(WHITE.c(), hex(0x3C8CFF), pa));
-            let ridx = app.px.fx[u].release_idx[rk].min(fx::RELEASE_BEATS.len() - 1);
-            app.px.fx[u].params.release = if held { Some((rk as u8, fx::RELEASE_BEATS[ridx])) } else { None };
-            if held {
-                ui.ctx().request_repaint();
-            }
-            let _ = rresp.on_hover_text(if master_release { "MASTER RELEASE FX: on while the button is held." } else { "RELEASE FX: on while the button is held." });
-            let mut lr = rl.r(81.0, 4.0, 16.0, 18.0).shrink2(vec2(0.0, 0.5));
-            lr.min.x += 1.5;
-            let rlresp = ui.interact(lr, ui.id().with(("fxrellist", u)), Sense::click());
-            p.rect_filled(lr, 2.0, crate::ui_feel::hl(&rlresp, BTN.c(), lighten(BTN.c())));
-            crate::icons_player::chevron_down(&p, lr.center(), 0.85, WHITE.c());
-            crate::ui_browser::dropdown(ui, &rlresp, &format!("fxrelpop{u}"), |ui| {
-                for (i, (name, _)) in fx::RELEASE.iter().enumerate() {
-                    if ui.selectable_label(rk == i, *name).clicked() {
-                        app.px.fx[u].release_kind = i as u8;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                }
-            });
-            let rd = ui.interact(rl.r(20.0, 26.0, 15.0, 16.0), ui.id().with(("fxreldown", u)), Sense::click());
-            crate::icons_player::chevron_left(&p, pos2(rd.rect.min.x + 8.5, rd.rect.center().y), 1.15, if ridx > 0 { ARROW } else { ARROW_OFF });
-            if rd.clicked() && ridx > 0 {
-                app.px.fx[u].release_idx[rk] = ridx - 1;
-            }
-            p.text(rl.r(22.0, 26.0, 56.0, 16.0).center() - vec2(0.0, 0.5), Align2::CENTER_CENTER, fx::beat_text(fx::RELEASE_BEATS[ridx], false), bold(8.5), WHITE.c());
-            let ru = ui.interact(rl.r(65.0, 26.0, 15.0, 16.0), ui.id().with(("fxrelup", u)), Sense::click());
-            crate::icons_player::chevron_right(&p, pos2(ru.rect.min.x + 6.0, ru.rect.center().y), 1.15, if ridx + 1 < fx::RELEASE_BEATS.len() { ARROW } else { ARROW_OFF });
-            if ru.clicked() && ridx + 1 < fx::RELEASE_BEATS.len() {
-                app.px.fx[u].release_idx[rk] = ridx + 1;
-            }
+        if let Some(rl) = row.releases[u] {
+            release_controls(ui, &mut app.px.fx[u].release, u, rl, tall);
         }
+        tempo_controls(ui, &mut app.px.fx[u].tempo, u, row.tempos[u], tall);
+    }
+    if let Some((rl, bl)) = row.master {
+        release_controls(ui, &mut app.px.fxx.master_release, 2, rl, tall);
+        tempo_controls(ui, &mut app.px.fxx.master_tempo, 2, bl, tall);
+    }
+}
 
-        // FX tempo: AUTO (each channel's own tempo) or TAP.
-        let bl = l.sub(540.0, 99.0);
-        let auto = app.px.fx[u].auto;
-        let mut ar = bl.r(6.0, 3.5, 88.0, 18.0).shrink2(vec2(0.5, 1.0));
-        ar.max.x -= 0.75;
-        if choice(ui, ar, ("fxauto", u), "AUTO", auto).clicked() {
-            app.px.fx[u].auto = true;
-        }
-        let label = if auto { "TAP".to_string() } else { format!("TAP  {:.1}", app.px.fx[u].tap_bpm) };
-        let mut tr = bl.r(6.0, 25.0, 88.0, 18.0).shrink2(vec2(0.5, 1.0));
-        tr.max.x -= 0.75;
-        let tresp = choice(ui, tr, ("fxtap", u), &label, !auto);
-        if crate::ui_player::press_fired(ui, &tresp) {
-            let now = ui.input(|i| i.time);
-            let f = &mut app.px.fx[u];
-            if f.auto {
-                f.auto = false;
+fn release_controls(ui: &mut Ui, control: &mut release::Control, u: usize, rl: Lay, tall: bool) {
+    let p = ui.painter().clone();
+    let master_release = u == 2;
+    let (top, beat) = if tall { (7.0, 31.0) } else { (4.0, 26.0) };
+    let rk = control.kind() as usize;
+    let rel_r = rl.r(15.0, top, 66.0, 18.0).shrink2(vec2(0.5, 0.0));
+    let rresp = ui.interact(rel_r, ui.id().with(("fxrel", u)), Sense::click_and_drag());
+    control.pointer(rresp.is_pointer_button_down_on());
+    let held = control.held();
+    p.rect_filled(rel_r, 2.0, gy(0x1E1E1E));
+    let pa = if held { 1.0 } else { crate::ui_feel::press(&rresp) };
+    p.rect_stroke(rel_r, 2.0, Stroke::new(1.0_f32, crate::motion::mix(OUTLINE.into(), BLUE.c(), pa)), egui::StrokeKind::Inside);
+    p.text(rel_r.center(), Align2::CENTER_CENTER, fx::RELEASE[rk].0, caps(8.75), crate::motion::mix(WHITE.c(), hex(0x3C8CFF), pa));
+    let ridx = control.index();
+    let _ = rresp.on_hover_text(if master_release { "MASTER RELEASE FX: on while the button is held." } else { "RELEASE FX: on while the button is held." });
+    let mut lr = rl.r(81.0, top, 16.0, 18.0).shrink2(vec2(0.0, 0.5));
+    lr.min.x += 1.5;
+    let rlresp = ui.interact(lr, ui.id().with(("fxrellist", u)), if held { Sense::hover() } else { Sense::click() });
+    p.rect_filled(lr, 2.0, crate::ui_feel::hl(&rlresp, BTN.c(), lighten(BTN.c())));
+    crate::icons_player::chevron_down(&p, lr.center(), 0.85, if held { OFF.c() } else { WHITE.c() });
+    crate::ui_browser::dropdown(ui, &rlresp, &format!("fxrelpop{u}"), |ui| {
+        for (i, (name, _)) in fx::RELEASE.iter().enumerate() {
+            if ui.selectable_label(rk == i, *name).clicked() {
+                control.select(i as u8);
+                ui.memory_mut(|m| m.close_popup());
             }
-            if let Some(b) = f.tap.tap(now) {
-                f.tap_bpm = b;
-            }
         }
+    });
+    let rd = ui.interact(rl.r(20.0, beat, 15.0, 16.0), ui.id().with(("fxreldown", u)), Sense::click());
+    crate::icons_player::chevron_left(&p, pos2(rd.rect.min.x + 8.5, rd.rect.center().y), 1.15, if ridx > 0 { ARROW } else { ARROW_OFF });
+    if rd.clicked() && ridx > 0 {
+        control.step(-1);
+    }
+    p.text(rl.r(22.0, beat, 56.0, 16.0).center() - vec2(0.0, 0.5), Align2::CENTER_CENTER, fx::beat_text(fx::RELEASE_BEATS[ridx], false), bold(8.5), WHITE.c());
+    let ru = ui.interact(rl.r(65.0, beat, 15.0, 16.0), ui.id().with(("fxrelup", u)), Sense::click());
+    crate::icons_player::chevron_right(&p, pos2(ru.rect.min.x + 6.0, ru.rect.center().y), 1.15, if ridx + 1 < fx::RELEASE_BEATS.len() { ARROW } else { ARROW_OFF });
+    if ru.clicked() && ridx + 1 < fx::RELEASE_BEATS.len() {
+        control.step(1);
+    }
+}
+
+fn tempo_controls(ui: &mut Ui, tempo: &mut release::Tempo, u: usize, bl: Lay, tall: bool) {
+    let (top, bottom, height) = if tall { (6.0, 30.0, 20.0) } else { (3.5, 25.0, 18.0) };
+    let auto = tempo.auto;
+    let mut ar = bl.r(6.0, top, 88.0, height).shrink2(vec2(0.5, 1.0));
+    ar.max.x -= 0.75;
+    if choice(ui, ar, ("fxauto", u), "AUTO", auto).clicked() {
+        tempo.auto = true;
+    }
+    let label = if auto { "TAP".to_string() } else { format!("TAP  {:.1}", tempo.tap_bpm) };
+    let mut tr = bl.r(6.0, bottom, 88.0, height).shrink2(vec2(0.5, 1.0));
+    tr.max.x -= 0.75;
+    let tresp = choice(ui, tr, ("fxtap", u), &label, !auto);
+    if crate::ui_player::press_fired(ui, &tresp) {
+        tempo.tap(ui.input(|i| i.time));
     }
 }
 
 /// A COLOR knob (centre = off, with a small catch so it comes to rest there).
-fn color_knob(app: &mut App, ui: &mut Ui, kc: egui::Pos2, c: usize) {
+fn color_knob(app: &mut App, ui: &mut Ui, kc: egui::Pos2, c: usize, rad: f32) {
     let v = if c == fx::SAMPLER { app.px.sampler.cfx_color } else { app.px.cfx_color[c] };
-    if let Some(nv) = fx_knob(ui, kc, ("cfxcolor", c), v, 0.5, true) {
+    if let Some(nv) = fx_knob_r(ui, kc, rad, ("cfxcolor", c), v, 0.5, true).0 {
         let nv = if (nv - 0.5).abs() < 0.015 { 0.5 } else { nv };
         if c == fx::SAMPLER {
             app.px.sampler.cfx_color = nv;
@@ -837,13 +856,13 @@ fn color_knob(app: &mut App, ui: &mut Ui, kc: egui::Pos2, c: usize) {
 fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, gy(0x1E1E1E));
-    let l = Lay { x0: r.min.x, y0: r.center().y - 12.0, k: r.width() / 1280.0 };
+    let row = layout::ColourRow::new(r, app.px.fxx.cfx_multi);
     let cy = r.center().y;
     p.text(pos2(r.min.x + 10.5, cy - 0.5), Align2::LEFT_CENTER, "CFX", bold(12.5), gy(0x8C8C8C));
-    let multi = app.px.fxx.cfx_multi;
-    // (rekordbox's multi layout has the two mode buttons 26 x 24 at 70 and 101; the single
-    // layout 18 x 18 at 70 and 90.)
-    let (m1, m2) = if multi { (l.r(70.0, 3.0, 26.0, 18.0), l.r(101.0, 3.0, 26.0, 18.0)) } else { (l.r(70.0, 3.0, 18.0, 18.0), l.r(90.0, 3.0, 18.0, 18.0)) };
+    let multi = row.multi;
+    let [m1, m2] = row.modes();
+    let (label_rect, param, param_rad) = row.param();
+    let rad = if row.tall { 12.6 } else { 7.6 };
     if mode_button(ui, m1.shrink2(vec2(0.5, 0.0)), "cfxmulti", 3, multi, "CFX multi-mode: an effect for each channel.") {
         app.px.fxx.cfx_multi = true;
     }
@@ -855,25 +874,25 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
     let four = app.deck_count() == 4;
     let smp = if app.prefs.sampler.cfx_on_sampler { Some(fx::SAMPLER) } else { None };
     let channels = [("S", smp), ("3", if four { Some(2usize) } else { None }), ("1", Some(0)), ("2", Some(1)), ("4", if four { Some(3) } else { None }), ("M", Some(4))];
+    p.text(label_rect.center(), Align2::CENTER_CENTER, "PARAM", caps(9.0), WHITE.c());
     if multi {
         // PARAM is the shown effect's... each effect keeps its own; the knob here sets the
         // one of the effect last touched (FILTER until then).
         let pk = app.px.cfx_kind as usize % 9;
-        p.text(l.r(143.0, 1.0, 42.0, 22.0).center(), Align2::CENTER_CENTER, "PARAM", caps(9.0), WHITE.c());
-        if let Some(v) = fx_knob(ui, l.r(185.0, 1.0, 22.0, 22.0).center(), "cfxparam", app.px.fxx.cfx_params[pk], 0.5, false) {
+        if let Some(v) = fx_knob_r(ui, param.center(), param_rad, "cfxparam", app.px.fxx.cfx_params[pk], 0.5, false).0 {
             app.px.fxx.cfx_params[pk] = v;
         }
         for (i, (label, ch)) in channels.into_iter().enumerate() {
-            let c = Lay { x0: l.x0 + [227.0, 366.0, 505.0, 644.0, 783.0, 922.0][i] * l.k, ..l };
-            p.text(c.r(0.0, 0.0, 20.0, 24.0).center(), Align2::CENTER_CENTER, label, caps(10.0), if ch.is_some() { WHITE.c() } else { OFF.c() });
-            let kc = c.r(110.0, 1.0, 22.0, 22.0).center();
+            let c = row.channel(i);
+            p.text(c.title.center(), Align2::CENTER_CENTER, label, caps(10.0), if ch.is_some() { WHITE.c() } else { OFF.c() });
+            let kc = c.knob.center();
             let Some(ch) = ch else {
-                p.circle_stroke(kc, 7.6, Stroke::new(2.4_f32, gy(0x282828)));
+                p.circle_stroke(kc, rad, Stroke::new(2.4_f32, gy(0x282828)));
                 continue;
             };
             let kind = app.px.fxx.cfx_multi_kind[ch];
             let on = app.px.fxx.cfx_multi_on[ch];
-            let er = c.r(21.0, 3.0, 68.0, 18.0).shrink2(vec2(0.5, 0.0));
+            let er = c.name.shrink2(vec2(0.5, 0.0));
             let eresp = ui.interact(er, ui.id().with(("cfxmname", ch)), Sense::click());
             p.rect_filled(er, 2.0, if on { BLUE.c() } else { crate::ui_feel::hl(&eresp, BTN.c(), lighten(BTN.c())) });
             p.text(er.center(), Align2::CENTER_CENTER, crate::cfx::name(kind), caps(9.0), WHITE.c());
@@ -882,7 +901,7 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
                 app.px.cfx_kind = kind;
             }
             let _ = eresp.on_hover_text("Turns the effect on/off.");
-            let lr = c.r(89.0, 3.0, 18.0, 18.0).shrink2(vec2(0.5, 0.0));
+            let lr = c.list.shrink2(vec2(0.5, 0.0));
             let lresp = ui.interact(lr, ui.id().with(("cfxmlist", ch)), Sense::click());
             p.rect_filled(lr, 2.0, crate::ui_feel::hl(&lresp, BTN.c(), lighten(BTN.c())));
             crate::icons_player::chevron_down(&p, lr.center() + vec2(0.0, 0.5), 1.0, WHITE.c());
@@ -896,32 +915,31 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
                     }
                 }
             });
-            color_knob(app, ui, kc, ch);
+            color_knob(app, ui, kc, ch, rad);
         }
         return;
     }
     // DEFAULT (the mixer's effects: FILTER without hardware) / USER (the chosen effect).
     let user = app.px.cfx_user;
-    if choice(ui, l.r(152.0, 3.5, 66.0, 16.0).shrink2(vec2(0.5, 0.0)), "cfxdefault", "DEFAULT", !user).clicked() {
+    let [default_r, user_r] = row.choices();
+    if choice(ui, default_r.shrink2(vec2(0.5, 0.0)), "cfxdefault", "DEFAULT", !user).clicked() {
         app.px.cfx_user = false;
         app.px.cfx_param = app.px.fxx.cfx_params[crate::cfx::DEFAULT_LIST[0] as usize];
     }
-    if choice(ui, l.r(220.0, 3.5, 66.0, 16.0).shrink2(vec2(0.5, 0.0)), "cfxuser", "USER", user).clicked() {
+    if choice(ui, user_r.shrink2(vec2(0.5, 0.0)), "cfxuser", "USER", user).clicked() {
         app.px.cfx_user = true;
         app.px.cfx_param = app.px.fxx.cfx_params[app.px.cfx_kind as usize % 9];
     }
     // The effect: FILTER in DEFAULT; in USER a click lists the nine types.
     let kind = if user { app.px.cfx_kind } else { crate::cfx::DEFAULT_LIST[0] };
-    let mut er = l.r(323.0, 4.0, 58.0, 16.0);
-    er.min.x += 1.0;
-    er.max.x -= 4.0;
+    let (er, list) = row.selector();
     let eresp = ui.interact(er, ui.id().with("cfxeffect"), Sense::click());
     p.rect_filled(er, 2.0, gy(0x1E1E1E));
     p.rect_stroke(er, 2.0, Stroke::new(0.75_f32, BLUE), egui::StrokeKind::Inside);
     p.text(er.center(), Align2::CENTER_CENTER, crate::cfx::name(kind), caps(9.0), WHITE.c());
     if user {
-        crate::icons_player::chevron_down(&p, l.r(381.0, 4.0, 16.0, 16.0).center() + vec2(0.0, 0.5), 1.0, WHITE.c());
-        let aresp = ui.interact(l.r(381.0, 4.0, 16.0, 16.0), ui.id().with("cfxeffectlist"), Sense::click());
+        crate::icons_player::chevron_down(&p, list.center() + vec2(0.0, 0.5), 1.0, WHITE.c());
+        let aresp = ui.interact(list, ui.id().with("cfxeffectlist"), Sense::click());
         let resp = eresp.union(aresp);
         crate::ui_browser::dropdown(ui, &resp, "cfxpop", |ui| {
             for (name, kd) in crate::cfx::LIST {
@@ -935,18 +953,18 @@ fn cfx_row(app: &mut App, ui: &mut Ui, r: Rect) {
             }
         });
     }
-    p.text(l.r(439.0, 1.0, 42.0, 22.0).center(), Align2::CENTER_CENTER, "PARAM", caps(9.0), WHITE.c());
-    if let Some(v) = fx_knob(ui, l.r(481.0, 1.0, 22.0, 22.0).center(), "cfxparam", app.px.cfx_param, 0.5, false) {
+    if let Some(v) = fx_knob_r(ui, param.center(), param_rad, "cfxparam", app.px.cfx_param, 0.5, false).0 {
         app.px.cfx_param = v;
         app.px.fxx.cfx_params[kind as usize % 9] = v;
     }
     for (i, (label, ch)) in channels.into_iter().enumerate() {
-        p.text(l.r([538.0, 618.0, 698.0, 777.0, 857.0, 937.0][i], 0.0, 21.0, 24.0).center(), Align2::CENTER_CENTER, label, caps(10.0), if ch.is_some() { WHITE.c() } else { OFF.c() });
-        let kc = l.r([560.0, 640.0, 720.0, 799.0, 879.0, 959.0][i], 1.0, 22.0, 22.0).center();
+        let (title, knob) = row.single(i);
+        p.text(title.center(), Align2::CENTER_CENTER, label, caps(10.0), if ch.is_some() { WHITE.c() } else { OFF.c() });
+        let kc = knob.center();
         match ch {
-            Some(c) => color_knob(app, ui, kc, c),
+            Some(c) => color_knob(app, ui, kc, c, rad),
             None => {
-                p.circle_stroke(kc, 7.6, Stroke::new(2.4_f32, gy(0x282828)));
+                p.circle_stroke(kc, rad, Stroke::new(2.4_f32, gy(0x282828)));
             }
         }
     }
@@ -1361,8 +1379,7 @@ mod tests {
         u.params.one.btn = [true, false];
         u.snaps[pos(Kind::PitchEcho)] = Some((0.2, 0.9, true, false));
         u.params.single = true;
-        u.release_kind = 2;
-        u.release_idx = [1, 2, 9];
+        u.release.load(2, [1, 2, 9]);
         // Going to another effect and back keeps the first one's beat value.
         u.set_kind(0, Kind::Trans);
         u.set_kind(0, Kind::Helix);
@@ -1379,7 +1396,7 @@ mod tests {
         assert!(v.params.single);
         assert_eq!((v.params.one.kind, v.one_idx, v.params.one.value), (Kind::PitchEcho, 8, 8.0));
         assert_eq!((v.params.one.knob, v.params.one.btn), ([0.2, 0.9], [true, false]));
-        assert_eq!((v.release_kind, v.release_idx), (2, [1, 2, 9]));
+        assert_eq!((v.release.kind(), v.release.beats()), (2, [1, 2, 9]));
         assert_eq!(v.saved(), all.units[0]);
         // Nothing switched on by loading.
         assert!(!v.params.one.on && v.params.slots.iter().all(|s| !s.on));

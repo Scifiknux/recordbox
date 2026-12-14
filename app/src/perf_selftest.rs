@@ -13,6 +13,10 @@ impl App {
         if !std::env::var("PREPDECK_SHOT_PLAYER").map(|v| v.split(',').any(|x| x.trim() == "perftest")).unwrap_or(false) {
             return;
         }
+        if std::env::var("PREPDECK_SHOT_FX").is_ok_and(|v| v.split(',').any(|x| x.trim() == "releasecheck")) {
+            self.shot_release_fx(frame, raw);
+            return;
+        }
         let fxh = if self.prefs.perf_fx { crate::ui_fx::fx_h(self) } else { 0.0 };
         let t = 28.0 + fxh;
         let extra = if self.prefs.show_stems { 21.0 } else { 0.0 } + if self.prefs.show_phrase_bar { crate::ui_perf::PHRASE_ROW } else { 0.0 };
@@ -381,6 +385,45 @@ impl App {
             30 if smp => eprintln!("perftest: {name}: {}", self.perf_state_sampler()),
             30 if four => eprintln!("perftest: {name}: {} | {}", self.perf_state4(), crate::deck::state_line(self, 2)),
             30 => eprintln!("perftest: {name}: {} | {}", self.perf_state(), crate::deck::state_line(self, 0)),
+            _ => {}
+        }
+    }
+
+    /// Exercise the controller dispatcher without creating ports or starting a MIDI service.
+    /// Check the rack several frames after each edge so an intervening repaint is observable.
+    fn shot_release_fx(&mut self, frame: u32, raw: &mut egui::RawInput) {
+        use crate::keycmd::{self, Ka};
+        let send = |app: &mut App, name: &str, down: bool| {
+            let (hub, _) = crate::midi::Hub::new(app.player.decks.clone(), crate::db::data_dir().join("MidiMappings"));
+            let f = crate::midi::registry().by_name(name).unwrap();
+            let val = crate::midi_map::Val::On(down, if down { 127 } else { 0 });
+            crate::midi::apply(app, &hub, "rbxtest-release", f, 0, val, false, 0);
+        };
+        let pos = pos2(576.0, 42.0);
+        match frame {
+            140 => send(self, "FX1Assign1", true),
+            150 => send(self, "FX1ReleaseFXOn", true),
+            160 => keycmd::run(self, Ka::FxReleaseOn, 0, true),
+            170 => send(self, "FX1ReleaseFXOn", false),
+            179 | 219 => raw.events.push(egui::Event::PointerMoved(pos)),
+            180 | 200 | 220 | 240 => raw.events.push(egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: frame == 180 || frame == 220,
+                modifiers: egui::Modifiers::default(),
+            }),
+            190 => keycmd::run(self, Ka::FxReleaseOn, 0, false),
+            210 => keycmd::run(self, Ka::FxReleaseOn, 0, true),
+            230 => send(self, "FX1ReleaseFXOn", true),
+            250 => keycmd::run(self, Ka::FxReleaseOn, 0, false),
+            260 => send(self, "FX1ReleaseFXOn", false),
+            270 => send(self, "FX1AssignMaster", true),
+            280 => send(self, "FX1Assign2", true),
+            140..=299 if frame % 10 == 7 => {
+                if let Some(rack) = crate::fx::RACK.lock().as_ref() {
+                    let p = &rack.units[0].params;
+                    eprintln!("releasecheck: {frame} held={} master={} ch1={} ch2={}", p.release.is_some(),
+                        p.assign[crate::fx::MASTER], p.assign[0], p.assign[1]);
+                }
+            }
             _ => {}
         }
     }
