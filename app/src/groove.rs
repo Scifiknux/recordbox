@@ -982,68 +982,12 @@ impl Settings {
 
 // ------------------------------------------------------------------------------- factory kit
 
-/// One sample of rekordbox's factory pack: (name, where it was unpacked, its tempo).
-pub type FactorySample = (String, std::path::PathBuf, f32);
+pub(crate) mod kits;
 
 /// Where the factory kit is unpacked (rekordbox: `Music/rekordbox/Sampler/GROOVE CIRCUIT/
 /// PRESET`; here the same folders under recordbox's data folder).
 pub fn factory_dir() -> std::path::PathBuf {
     crate::db::data_dir().join("Sampler").join("GROOVE CIRCUIT").join("PRESET")
-}
-
-/// The `TRACK` rows of the pack's `sampler_pack.xml`, in order: (location, BPM).
-pub fn parse_pack_xml(xml: &str) -> Vec<(String, f32)> {
-    use quick_xml::events::Event;
-    let mut rd = quick_xml::Reader::from_str(xml);
-    let mut out = Vec::new();
-    loop {
-        match rd.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref() == b"TRACK" => {
-                let attr = |key: &str| e.attributes().flatten().find(|a| a.key.as_ref() == key.as_bytes()).and_then(|a| a.unescape_value().ok().map(|v| v.to_string()));
-                if let Some(loc) = attr("location") {
-                    out.push((loc, attr("bpm").and_then(|b| b.parse().ok()).unwrap_or(0.0)));
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Unpack rekordbox's factory pack (a plain zip archive) from the installed rekordbox into
-/// `dir`, unless it is there already, and list its samples in the kit's order. The archive's
-/// entries are deflated, which the app's own zip reader is not built to read, so macOS's
-/// `unzip` does it.
-pub fn import_factory(pack: &std::path::Path, dir: &std::path::Path) -> Result<Vec<FactorySample>, String> {
-    if !pack.is_file() {
-        return Err("rekordbox's GROOVE CIRCUIT factory samples were not found (rekordbox 7 is not installed in Applications).".into());
-    }
-    let run = |args: &[&std::ffi::OsStr]| std::process::Command::new("/usr/bin/unzip").args(args).output().map_err(|e| format!("unzip could not be started: {e}"));
-    let os = std::ffi::OsStr::new;
-    let listing = run(&[os("-p"), pack.as_os_str(), os("sampler_pack.xml")])?;
-    let rows = parse_pack_xml(&String::from_utf8_lossy(&listing.stdout));
-    if rows.is_empty() {
-        return Err("The factory pack holds no sample list.".into());
-    }
-    // (Paths that would leave the folder are not taken.)
-    let safe = |loc: &str| !loc.starts_with('/') && !loc.split('/').any(|p| p == "..") && loc.to_ascii_lowercase().ends_with(".wav");
-    let missing = rows.iter().any(|(loc, _)| safe(loc) && !dir.join(loc).is_file());
-    if missing {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let out = run(&[os("-o"), os("-q"), pack.as_os_str(), os("*.wav"), os("-d"), dir.as_os_str()])?;
-        if !out.status.success() {
-            return Err(format!("The factory pack could not be unpacked: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-    }
-    Ok(rows
-        .into_iter()
-        .filter(|(loc, _)| safe(loc) && dir.join(loc).is_file())
-        .map(|(loc, bpm)| {
-            let p = dir.join(&loc);
-            (p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), p, bpm)
-        })
-        .collect())
 }
 
 // ------------------------------------------------------------------------------- the interface's state
@@ -1083,7 +1027,7 @@ pub struct GrooveUi {
     pub rfx_held: [bool; DECKS],
     /// Slot level meters (dB).
     pub meter: [[f32; ROWS]; DECKS],
-    factory: Option<std::sync::mpsc::Receiver<Result<Vec<FactorySample>, String>>>,
+    factory: Option<std::sync::mpsc::Receiver<kits::Installed>>,
     /// What to do with the factory kit once it is unpacked: load it on these decks.
     factory_for: Vec<usize>,
     /// The name window of the presets: (preset to rename or None for a new one, deck, text).
@@ -1567,7 +1511,7 @@ impl App {
             let (tx, rx) = std::sync::mpsc::channel();
             let dir = factory_dir();
             std::thread::spawn(move || {
-                let _ = tx.send(import_factory(std::path::Path::new(FACTORY_PACK), &dir));
+                let _ = tx.send(kits::factory(std::path::Path::new(FACTORY_PACK), dir));
             });
             self.gc.factory = Some(rx);
         }
@@ -1602,7 +1546,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let dir = factory_dir();
         std::thread::spawn(move || {
-            let _ = tx.send(import_factory(&pack, &dir));
+            let _ = tx.send(crate::sampler_lib::unpack(&pack, &dir));
         });
         self.gc.factory = Some(rx);
     }
@@ -1709,8 +1653,15 @@ impl App {
             self.gc.factory = None;
             let decks = std::mem::take(&mut self.gc.factory_for);
             match r {
-                Ok(samples) => {
-                    let tracks: [Option<PresetTrack>; SLOTS] = std::array::from_fn(|i| samples.get(i).map(|(name, p, bpm)| PresetTrack { id: 0, name: name.clone(), url: p.to_string_lossy().to_string(), bpm: *bpm, first_beat: 0.0 }));
+                Ok((dir, pack)) => {
+                    let tracks = kits::first_kit(&dir, &pack);
+                    match crate::sampler_lib::register_pack(&self.db.conn, &dir, &pack) {
+                        Ok(_) => {
+                            self.mixx.lib.measured_all = false;
+                            self.smplib_reload();
+                        }
+                        Err(e) => self.toast_err(format!("The sampler list could not be saved ({e}).")),
+                    }
                     for d in decks {
                         self.groove_load_slots(d, &tracks);
                     }
@@ -2236,7 +2187,11 @@ mod tests {
     #[test]
     fn the_factory_pack_list_is_read_in_the_kits_order() {
         let xml = "<?xml version=\"1.0\"?><GROOVE_CIRCUIT_FACTORY_SAMPLES Version=\"1.0.0\"><TRACKS num=\"2\"><TRACK id=\"1\" location=\"Kit/One.wav\" mode=\"1\" bpm=\"123.00\" /><TRACK id=\"2\" location=\"Kit/Two.wav\" mode=\"1\" bpm=\"125.00\" /></TRACKS><LISTS><LIST id=\"1\" name=\"x\"><TRACK key=\"1\" /></LIST></LISTS></GROOVE_CIRCUIT_FACTORY_SAMPLES>";
-        assert_eq!(parse_pack_xml(xml), vec![("Kit/One.wav".to_string(), 123.0), ("Kit/Two.wav".to_string(), 125.0)]);
+        let parsed = crate::sampler_lib::parse_pack_xml(xml);
+        assert_eq!(parsed.tracks.iter().map(|s| (s.location.as_str(), s.bpm.unwrap())).collect::<Vec<_>>(), [("Kit/One.wav", 123.0), ("Kit/Two.wav", 125.0)]);
+        let got = kits::first_kit(std::path::Path::new(""), &parsed);
+        assert_eq!(got[0].as_ref().unwrap().url, "Kit/One.wav");
+        assert!(got[1..].iter().all(Option::is_none));
     }
 
     /// `cargo test --release factory_pack -- --ignored --nocapture`: unpack the installed
@@ -2244,17 +2199,18 @@ mod tests {
     #[test]
     #[ignore]
     fn factory_pack_unpacks_from_the_installed_rekordbox() {
-        let dir = std::env::temp_dir().join(format!("recordbox-gcpack-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let got = import_factory(std::path::Path::new(FACTORY_PACK), &dir).unwrap();
-        eprintln!("{got:?}");
-        assert_eq!(got.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["House1", "House2", "Techno1", "Breaks1", "House3", "House4", "Breaks2", "Breaks3"]);
-        assert_eq!(got.iter().map(|g| g.2).collect::<Vec<_>>(), [123.0, 125.0, 136.0, 130.0, 140.0, 150.0, 140.0, 121.0]);
-        for (name, p, bpm) in &got {
-            let a = crate::audio::decode_file(&p.to_string_lossy()).unwrap();
-            eprintln!("{name}: {} frames at {} Hz, {} beats at {bpm}", a.frames(), a.sr, loop_beats(a.frames(), a.sr, *bpm));
-            assert!([4, 16, 32].contains(&loop_beats(a.frames(), a.sr, *bpm)));
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, pack) = kits::factory(std::path::Path::new(FACTORY_PACK), tmp.path().join("PRESET")).unwrap();
+        let slots = kits::first_kit(&dir, &pack);
+        let got: Vec<_> = slots.iter().flatten().collect();
+        assert_eq!(got.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["House1", "House2", "Techno1", "Breaks1", "House3", "House4", "Breaks2", "Breaks3"]);
+        assert_eq!(got.iter().map(|g| g.bpm).collect::<Vec<_>>(), [123.0, 125.0, 136.0, 130.0, 140.0, 150.0, 140.0, 121.0]);
+        for g in got {
+            let a = crate::audio::decode_file(&g.url).unwrap();
+            let n = loop_beats(a.frames(), a.sr, g.bpm);
+            eprintln!("{}: {} frames at {} Hz, {} beats at {}", g.name, a.frames(), a.sr, n, g.bpm);
+            assert!([4, 16, 32].contains(&n));
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(pack.grids.len(), SLOTS);
     }
 }

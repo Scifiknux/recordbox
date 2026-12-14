@@ -647,6 +647,7 @@ impl App {
             self.px.master = 0;
         }
         for n in count..4 {
+            self.px.parked[n as usize].sample_drop = None;
             let mut o = self.player.decks[n as usize].lock();
             o.playing = false;
             o.search = 0.0;
@@ -656,7 +657,7 @@ impl App {
                 continue;
             }
             let o = &self.px.parked[n as usize];
-            if o.loading.is_some() || o.phrases_rx.is_some() || o.vocal_rx.is_some() {
+            if o.loading.is_some() || o.sample_drop.is_some() || o.phrases_rx.is_some() || o.vocal_rx.is_some() {
                 self.with_deck(n, |a| {
                     a.poll_load();
                     a.poll_phrases();

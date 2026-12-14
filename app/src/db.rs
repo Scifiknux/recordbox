@@ -121,6 +121,7 @@ impl Db {
             if conn.prepare("SELECT key_text FROM tracks LIMIT 0").is_err() {
                 conn.execute_batch("ALTER TABLE tracks ADD COLUMN key_text TEXT DEFAULT '';")?;
             }
+            crate::sampler_lib::ensure(&conn)?;
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             Ok(())
         })();

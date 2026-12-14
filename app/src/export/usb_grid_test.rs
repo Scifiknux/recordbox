@@ -323,3 +323,54 @@ fn bar_origin_survives_the_library_and_device_without_moving_beats() {
     assert_eq!(read.fractions, vec![523; 16]);
     assert_eq!(read.entries[8], (1, 12000, 4010));
 }
+
+#[test]
+fn sampler_end_marker_within_the_last_millisecond_survives_export() {
+    let g = BeatGrid::from_timed_beats(vec![
+        (0., 120., 1),
+        (0.5, 120., 2),
+        (1., 120., 3),
+        (1.5, 120., 4),
+        (2., 120., 1),
+    ]);
+    // A supplied grid can have its final entry rounded up from the last
+    // partial millisecond. Don't extend a grid synthesised from anchors.
+    let out = export_grid(&g, 44_100, 88_168);
+    assert_eq!(out.entries.last(), Some(&(1, 12000, 2000)));
+    let truncated = export_grid(&g, 44_100, 88_000);
+    assert_eq!(truncated.entries.last(), Some(&(4, 12000, 1500)));
+}
+
+#[test]
+#[ignore = "requires the installed Groove Circuit pack"]
+fn factory_grid_endpoints_through_usb() {
+    use std::path::Path;
+    let dir = tempfile::tempdir().unwrap();
+    let pack =
+        crate::sampler_lib::archive::factory(Path::new(crate::groove::FACTORY_PACK), dir.path())
+            .unwrap();
+    assert_eq!(pack.tracks.len(), 8);
+    let mut beats = 0;
+    for t in pack.tracks {
+        let audio =
+            crate::audio::decode_file(&dir.path().join(&t.location).to_string_lossy()).unwrap();
+        let g = crate::db::grid::decode(&pack.grids[&t.id]).unwrap();
+        let out = export_grid(&g, audio.sr, audio.frames());
+        let expected: Vec<Entry> = g
+            .current_list()
+            .unwrap()
+            .iter()
+            .map(|&(time, bpm, number)| {
+                (
+                    u16::from(number),
+                    (bpm * 100.).round() as u16,
+                    anlz::ms(time),
+                )
+            })
+            .collect();
+        assert_eq!(out.entries, expected, "sample {}", t.id);
+        beats += expected.len();
+    }
+    eprintln!("8 factory samples with {beats} beats exported and read back");
+    assert_eq!(beats, 148);
+}

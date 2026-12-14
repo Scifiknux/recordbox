@@ -969,6 +969,8 @@ pub struct Deck {
     pub track: Option<i64>,
     pub audio: Option<Arc<Decoded>>,
     pub loading: Option<Receiver<(i64, Result<Arc<Decoded>, String>)>>,
+    /// Only the deck under the pointer on release can accept this sample.
+    pub sample_drop: Option<Receiver<Option<Track>>>,
     pub wave: Option<Waveform>,
     pub grid: BeatGrid,
     pub beats: Vec<Beat>,
@@ -1009,6 +1011,7 @@ impl Default for Deck {
             track: None,
             audio: None,
             loading: None,
+            sample_drop: None,
             wave: None,
             grid: BeatGrid::default(),
             beats: vec![],
@@ -2542,20 +2545,23 @@ impl App {
         self.importing = Some(spawn_import(paths, self.ctx.clone()));
     }
 
+    pub(crate) fn import_new_track(&self, mut t: Track) -> anyhow::Result<i64> {
+        t.autoload_hotcue = self.prefs.hot_cue_auto_load_on_import;
+        crate::sampler_lib::pack_grid::insert_imported(&self.db, t)
+    }
+
     pub fn poll_import(&mut self) {
         let Some(rx) = self.importing.clone() else { return };
         let mut added = vec![];
         let mut finished = false;
         while let Ok(m) = rx.try_recv() {
             match m {
-                Some(mut t) => {
+                Some(t) => {
                     if let Some(id) = self.db.track_by_path(&t.path) {
                         added.push(id);
                         continue;
                     }
-                    // Preferences > DJ System > Others: Hot Cue Auto Load for imported tracks.
-                    t.autoload_hotcue = self.prefs.hot_cue_auto_load_on_import;
-                    if let Ok(id) = self.db.insert_track(&t) {
+                    if let Ok(id) = self.import_new_track(t) {
                         added.push(id);
                         self.import_count += 1;
                     }
@@ -3446,11 +3452,18 @@ impl App {
         self.load_track_to(self.load_target, id);
     }
 
-    /// Load a track into the active deck.
-    pub fn load_track_here(&mut self, id: i64) {
+    pub(crate) fn can_load_here(&mut self) -> bool {
         // Eject/Load Lock (Performance): not while the deck plays, unless it stands at the end.
         if self.performance() && self.prefs.deck_load_lock && self.playing() && self.pos() < self.deck.duration - 0.05 {
             self.toast_err("Load Lock. Not available during playback.");
+            return false;
+        }
+        true
+    }
+
+    /// Load a track into the active deck.
+    pub fn load_track_here(&mut self, id: i64) {
+        if !self.can_load_here() {
             return;
         }
         let Some(t) = self.track(id).cloned() else { return };
@@ -3484,6 +3497,8 @@ impl App {
         let panel = self.deck.panel_tab;
         let metronome = self.deck.metronome;
         let x = self.deck.x.carried();
+        // An old sample drop must not come back if this load fails and we restore the backup.
+        self.deck.sample_drop = None;
         let old = std::mem::replace(&mut self.deck, Deck { ctrl_tab: ctrl, panel_tab: panel, metronome, x, ..Deck::default() });
         // Keep the last successfully loaded deck (not a deck that is itself still loading).
         if old.audio.is_some() {
@@ -3518,6 +3533,9 @@ impl App {
     }
 
     pub fn poll_load(&mut self) {
+        if self.deck.sample_drop.is_some() {
+            self.poll_sample_drop();
+        }
         let Some(rx) = &self.deck.loading else { return };
         if let Ok((id, r)) = rx.try_recv() {
             self.deck.loading = None;

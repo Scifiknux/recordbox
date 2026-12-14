@@ -13,6 +13,10 @@
 //! installed rekordbox's own `OSC_SAMPLER.zip`, read from there and unpacked once into
 //! recordbox's data folder; nothing of it is in this repository.
 
+pub(crate) mod archive;
+mod deck_drop;
+pub(crate) mod pack_grid;
+
 use crate::app::*;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -95,8 +99,6 @@ pub struct LibState {
     pub slots_ui: Vec<(usize, eframe::egui::Rect)>,
     /// Sampler list rows being dragged (to a sampler slot, a deck or a playlist).
     pub drag: Option<Vec<Sample>>,
-    /// A dragged sample that is not in the collection: imported first for a deck or playlist.
-    pub drag_import: Option<String>,
     /// Where the tree's rows were drawn (for the scripted run).
     pub ui: Vec<(String, eframe::egui::Rect)>,
 }
@@ -162,7 +164,12 @@ pub fn ensure(conn: &Connection) -> rusqlite::Result<()> {
             track_id INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE IF NOT EXISTS sampler_list_tracks(id INTEGER PRIMARY KEY, sampler_id INTEGER NOT NULL,
             content_id INTEGER NOT NULL, track_no INTEGER NOT NULL);
-         CREATE INDEX IF NOT EXISTS slt_list ON sampler_list_tracks(sampler_id, track_no);",
+         CREATE INDEX IF NOT EXISTS slt_list ON sampler_list_tracks(sampler_id, track_no);
+         CREATE TABLE IF NOT EXISTS sampler_pack_grids(
+            sample_id INTEGER PRIMARY KEY REFERENCES sampler_samples(id) ON DELETE CASCADE,
+            bytes INTEGER NOT NULL, modified_ns INTEGER NOT NULL, json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS sampler_pack_roots(
+            dir TEXT PRIMARY KEY, list_id INTEGER NOT NULL REFERENCES sampler_lists(id) ON DELETE CASCADE);",
     )
 }
 
@@ -313,6 +320,8 @@ pub struct PackList {
 pub struct Pack {
     pub tracks: Vec<PackTrack>,
     pub lists: Vec<PackList>,
+    /// Reference beat grids from the pack, keyed by the XML track id.
+    pub grids: std::collections::HashMap<i64, String>,
 }
 
 /// The value of attribute `name` in the text of one element (`NAME a="1" b="2"`).
@@ -375,230 +384,32 @@ pub fn parse_pack_xml(xml: &str) -> Pack {
     pack
 }
 
-/// Raw DEFLATE (RFC 1951). The zip reader of this app is built for stored entries only (its
-/// own backups), and sample packs are deflated.
-pub fn inflate(data: &[u8], size_hint: usize) -> Option<Vec<u8>> {
-    struct Bits<'a> {
-        d: &'a [u8],
-        pos: usize,
-        buf: u32,
-        n: u32,
-    }
-    impl Bits<'_> {
-        fn get(&mut self, n: u32) -> Option<u32> {
-            while self.n < n {
-                self.buf |= (*self.d.get(self.pos)? as u32) << self.n;
-                self.pos += 1;
-                self.n += 8;
-            }
-            let v = self.buf & ((1u32 << n) - 1);
-            self.buf >>= n;
-            self.n -= n;
-            Some(v)
-        }
-    }
-    struct Huff {
-        count: [u16; 16],
-        symbol: Vec<u16>,
-    }
-    fn build(lengths: &[u8]) -> Huff {
-        let mut count = [0u16; 16];
-        for l in lengths {
-            count[*l as usize] += 1;
-        }
-        count[0] = 0;
-        let mut offs = [0u16; 16];
-        for i in 1..16 {
-            offs[i] = offs[i - 1] + count[i - 1];
-        }
-        let mut symbol = vec![0u16; lengths.len()];
-        for (s, l) in lengths.iter().enumerate() {
-            if *l != 0 {
-                symbol[offs[*l as usize] as usize] = s as u16;
-                offs[*l as usize] += 1;
-            }
-        }
-        Huff { count, symbol }
-    }
-    fn decode(b: &mut Bits, h: &Huff) -> Option<u16> {
-        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
-        for len in 1..16 {
-            code |= b.get(1)? as i32;
-            let count = h.count[len] as i32;
-            if code - count < first {
-                return h.symbol.get((index + (code - first)) as usize).copied();
-            }
-            index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
-        }
-        None
-    }
-    const LBASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-    const LEXT: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-    const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
-    const DEXT: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
-    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
-    let mut b = Bits { d: data, pos: 0, buf: 0, n: 0 };
-    let mut out: Vec<u8> = Vec::with_capacity(size_hint);
-    loop {
-        let last = b.get(1)?;
-        let (lencode, distcode) = match b.get(2)? {
-            0 => {
-                b.buf = 0;
-                b.n = 0;
-                let len = *b.d.get(b.pos)? as usize | (*b.d.get(b.pos + 1)? as usize) << 8;
-                let nlen = *b.d.get(b.pos + 2)? as usize | (*b.d.get(b.pos + 3)? as usize) << 8;
-                if len != (!nlen & 0xFFFF) {
-                    return None;
-                }
-                out.extend_from_slice(b.d.get(b.pos + 4..b.pos + 4 + len)?);
-                b.pos += 4 + len;
-                if last == 1 {
-                    return Some(out);
-                }
-                continue;
-            }
-            1 => {
-                let mut l = [8u8; 288];
-                l[144..256].fill(9);
-                l[256..280].fill(7);
-                (build(&l), build(&[5u8; 30]))
-            }
-            2 => {
-                let (nlen, ndist, ncode) = (b.get(5)? as usize + 257, b.get(5)? as usize + 1, b.get(4)? as usize + 4);
-                if nlen > 286 || ndist > 30 {
-                    return None;
-                }
-                let mut cl = [0u8; 19];
-                for o in ORDER.iter().take(ncode) {
-                    cl[*o] = b.get(3)? as u8;
-                }
-                let clh = build(&cl);
-                let mut l = [0u8; 316];
-                let mut i = 0;
-                while i < nlen + ndist {
-                    let s = decode(&mut b, &clh)?;
-                    let (v, n) = match s {
-                        0..=15 => (s as u8, 1),
-                        16 => (*l.get(i.checked_sub(1)?)?, 3 + b.get(2)? as usize),
-                        17 => (0, 3 + b.get(3)? as usize),
-                        _ => (0, 11 + b.get(7)? as usize),
-                    };
-                    if i + n > nlen + ndist {
-                        return None;
-                    }
-                    l[i..i + n].fill(v);
-                    i += n;
-                }
-                (build(&l[..nlen]), build(&l[nlen..nlen + ndist]))
-            }
-            _ => return None,
-        };
-        loop {
-            let s = decode(&mut b, &lencode)? as usize;
-            if s < 256 {
-                out.push(s as u8);
-            } else if s == 256 {
-                break;
-            } else {
-                let k = s - 257;
-                let len = *LBASE.get(k)? as usize + b.get(*LEXT.get(k)? as u32)? as usize;
-                let ds = decode(&mut b, &distcode)? as usize;
-                let dist = *DBASE.get(ds)? as usize + b.get(*DEXT.get(ds)? as u32)? as usize;
-                if dist > out.len() {
-                    return None;
-                }
-                let from = out.len() - dist;
-                for j in 0..len {
-                    let v = out[from + j];
-                    out.push(v);
-                }
-            }
-        }
-        if last == 1 {
-            return Some(out);
-        }
-    }
-}
-
-/// A folder that does not exist yet: `base`, else `base(1)`, `base(2)`...
-fn free_dir(parent: &Path, base: &str) -> PathBuf {
-    let first = parent.join(base);
-    if !first.exists() {
-        return first;
-    }
-    (1..).map(|k| parent.join(format!("{base}({k})"))).find(|p| !p.exists()).unwrap()
-}
-
-/// Unpack a sample pack into `<dest>/<zip name>` and read its `sampler_pack.xml` (which is
-/// not kept, like the pack's `Anlz` folder). Returns the folder and the pack.
+/// Import listed sample audio into a fresh folder, keeping the pack's
+/// lists and beat grids in memory for registration.
 pub fn unpack(zip_path: &Path, dest: &Path) -> Result<(PathBuf, Pack), String> {
-    use std::io::Read;
-    let f = std::fs::File::open(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
-    let mut za = zip::ZipArchive::new(f).map_err(|e| format!("not a zip file: {e}"))?;
-    let stem = zip_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "pack".into());
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let dir = free_dir(dest, &stem);
-    let mut xml = None;
-    let mut written = vec![];
-    for i in 0..za.len() {
-        let (name, data) = {
-            let mut zf = za.by_index_raw(i).map_err(|e| e.to_string())?;
-            let name = zf.name().replace('\\', "/");
-            if name.ends_with('/') {
-                continue;
-            }
-            let (stored, size) = (zf.compression() == zip::CompressionMethod::Stored, zf.size() as usize);
-            let mut raw = Vec::with_capacity(zf.compressed_size() as usize);
-            zf.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-            let data = if stored { raw } else { inflate(&raw, size).ok_or_else(|| format!("{name}: cannot be unpacked"))? };
-            if data.len() != size {
-                return Err(format!("{name}: {} bytes instead of {size}", data.len()));
-            }
-            (name, data)
-        };
-        // Nothing may leave the pack's folder, and the analysis files are not used.
-        if name.split('/').any(|p| p == ".." || p.is_empty()) || name.starts_with("Anlz/") || name.starts_with("__MACOSX/") {
-            continue;
-        }
-        if name == "sampler_pack.xml" {
-            xml = Some(String::from_utf8_lossy(&data).to_string());
-            continue;
-        }
-        let to = dir.join(&name);
-        if let Some(p) = to.parent() {
-            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&to, &data).map_err(|e| format!("{}: {e}", to.display()))?;
-        written.push(to);
-    }
-    let Some(xml) = xml else {
-        for w in written {
-            let _ = std::fs::remove_file(w);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err("This file is not a sampler pack (no sampler_pack.xml).".into());
-    };
-    Ok((dir, parse_pack_xml(&xml)))
+    archive::unpack(zip_path, dest, false).map_err(|e| format!("{e:#}"))
 }
 
 /// Put an unpacked pack into the database. Returns the id of its first top-level row (the
 /// folder the pack made), or 0.
 pub fn register_pack(conn: &Connection, dir: &Path, pack: &Pack) -> rusqlite::Result<i64> {
     ensure(conn)?;
+    let tx = conn.unchecked_transaction()?;
     let mut by_key = std::collections::HashMap::new();
     for t in &pack.tracks {
-        let path = dir.join(&t.location);
-        if !path.is_file() {
-            continue;
-        }
+        let Some(path) = archive::sample_path(dir, &t.location) else { continue };
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         // A loop sample's BPM is kept as int(bpm * 100).
         let bpm100 = if t.mode == MODE_LOOP { t.bpm.map(|b| (b * 100.0) as i64).unwrap_or(0) } else { 0 };
         let id = sample_for(conn, &path.to_string_lossy(), &name, if t.mode == MODE_LOOP { MODE_LOOP } else { MODE_ONESHOT }, bpm100, 0.0, 0)?;
+        pack_grid::record(conn, id, &path, pack.grids.get(&t.id))?;
         by_key.insert(t.id, id);
+    }
+    // A preset reload repairs the same folder. User pack imports get
+    // fresh folders and new lists even if the file name is unchanged.
+    if let Some(first) = pack_grid::existing_root(conn, dir)? {
+        tx.commit()?;
+        return Ok(first);
     }
     let mut ids: Vec<i64> = vec![0; pack.lists.len()];
     let mut first = 0;
@@ -615,6 +426,10 @@ pub fn register_pack(conn: &Connection, dir: &Path, pack: &Pack) -> rusqlite::Re
         let members: Vec<i64> = l.keys.iter().filter_map(|k| by_key.get(k).copied()).collect();
         add_to_list(conn, id, &members)?;
     }
+    if first > 0 {
+        conn.execute("INSERT OR REPLACE INTO sampler_pack_roots(dir,list_id) VALUES (?1,?2)", params![dir.to_string_lossy(), first])?;
+    }
+    tx.commit()?;
     Ok(first)
 }
 
@@ -823,7 +638,6 @@ impl App {
                 self.smplib_load_slot(idx, s);
             }
         }
-        self.mixx.lib.drag_import = None;
     }
 
     /// Load one sample into a slot, in the play mode its Track Type says.
@@ -952,30 +766,6 @@ mod tests {
         assert_eq!(attr("LIST id=\"1\" name='x y' attr = \"3\"", "attr").as_deref(), Some("3"));
         assert_eq!(attr("LIST id=\"1\" name='x y'", "name").as_deref(), Some("x y"));
         assert_eq!(attr("TRACK contents_id=\"5\"", "id"), None, "a longer name's tail is not the attribute");
-    }
-
-    #[test]
-    fn inflate_reads_stored_fixed_and_dynamic_blocks() {
-        assert_eq!(inflate(&[1, 12, 0, 243, 255, 115, 116, 111, 114, 101, 100, 32, 98, 108, 111, 99, 107], 0).as_deref(), Some(&b"stored block"[..]));
-        let fixed = [43u8, 74, 77, 206, 47, 74, 73, 202, 175, 80, 40, 78, 204, 45, 200, 73, 45, 194, 160, 115, 50, 139, 75, 144, 8, 3, 67, 35, 99, 19, 83, 51, 115, 11, 203, 162, 1, 209, 10, 0];
-        let want = b"recordbox sampler sampler sampler list list list 0123456789".repeat(3);
-        assert_eq!(inflate(&fixed, 0).unwrap(), want);
-        let dynamic = [
-            37u8, 142, 1, 138, 69, 49, 8, 3, 207, 26, 104, 160, 66, 81, 208, 188, 251, 111, 252, 91, 74, 177, 58, 38, 121, 67, 138, 160, 170, 79, 158, 147, 82, 10, 95, 85, 112, 248, 97, 192, 59, 12, 241, 190, 40, 25, 5, 192, 224, 17, 184, 231, 76, 1, 226, 71, 38, 219, 19, 214, 131, 151, 100, 196, 100, 46, 33, 68, 139, 237, 218, 66, 197, 180, 150, 79, 237, 131, 82, 129, 93, 46, 6, 120, 135, 53, 101, 179, 161, 180, 13, 48, 215, 69, 17, 142, 228, 132, 247, 110, 82, 255, 209, 121, 213,
-            30, 23, 101, 51, 89, 149, 99, 196, 183, 169, 31, 28, 95, 253, 155, 180, 234, 188, 116, 158, 221, 212, 133, 23, 214, 160, 76, 174, 118, 185, 29, 252, 3,
-        ];
-        let sym = b"eeeeeeeeeeeettttttaaaaaooooiinnsshrdlu";
-        let mut x: u64 = 12345;
-        let want: Vec<u8> = (0..260)
-            .map(|_| {
-                x = (x * 1103515245 + 12345) & 0x7fffffff;
-                sym[((x >> 16) % sym.len() as u64) as usize]
-            })
-            .collect();
-        assert_eq!(inflate(&dynamic, 260).unwrap(), want);
-        // Cut short or damaged: no result, no panic.
-        assert!(inflate(&dynamic[..60], 0).is_none());
-        assert!(inflate(&[7, 0, 0], 0).is_none());
     }
 
     /// A pack built here (stored entries), unpacked and registered.

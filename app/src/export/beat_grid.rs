@@ -53,7 +53,7 @@ pub fn read(dat: &Path) -> Option<BeatGrid> {
 }
 
 /// The device importer already has both validated files for the cues.
-pub(super) fn from_sections(
+pub(crate) fn from_sections(
     dat: &[(String, Vec<u8>)],
     ext: &[(String, Vec<u8>)],
 ) -> Option<BeatGrid> {

@@ -516,10 +516,21 @@ fn preset_menu(app: &mut App, ui: &mut Ui, r: Rect, deck: usize, load: bool) {
                     app.groove_load_factory(&[deck]);
                     ui.close_menu();
                 }
-                // rekordbox offers these as a download from its server; recordbox has no
-                // such download.
                 for k in groove::DOWNLOAD_KITS {
-                    ui.add_enabled(false, egui::Button::new(k)).on_disabled_hover_text("A download from rekordbox's server: not available in recordbox.");
+                    let id = groove::kits::downloaded_id(&app.db.conn, k);
+                    if ui.add_enabled(id.is_some(), egui::Button::new(k))
+                        .on_disabled_hover_text("Import a local GROOVE CIRCUIT FACTORY SAMPLES PACK from File > Additional contents.")
+                        .clicked()
+                    {
+                        if let Some(id) = id {
+                            match groove::kits::list_slots(&app.db.conn, id) {
+                                Ok(slots) if slots.iter().any(Option::is_some) => { app.groove_load_slots(deck, &slots); }
+                                Ok(_) => app.toast_err("The samples for this preset are missing."),
+                                Err(e) => app.toast_err(e.to_string()),
+                            }
+                        }
+                        ui.close_menu();
+                    }
                 }
             });
             ui.menu_button("User presets", |ui| {

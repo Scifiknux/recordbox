@@ -1477,7 +1477,14 @@ pub fn run_export(mut req: ExportRequest, progress: &dyn Fn(Progress), cancel: &
         // Analysis files: a track already on the device keeps its analysis path; a new one
         // gets the next free number in its hashed folder.
         let full_len = if t.raw_samples > 0 && t.sample_rate > 0 { t.raw_samples as f64 / t.sample_rate as f64 } else { t.duration };
-        let beats = et.grid.as_ref().map(|g| g.beats(full_len.max(t.duration))).unwrap_or_default();
+        let beats = et.grid.as_ref().map(|g| {
+            let end = full_len.max(t.duration);
+            // A supplied sampler loop can end at the next whole millisecond.
+            // Keep that closing marker without extrapolating another beat.
+            let limit = g.current_list().and_then(|list| list.last())
+                .map(|b| b.0).filter(|&last| last > end && last <= end + 0.001).unwrap_or(end);
+            g.beats(limit)
+        }).unwrap_or_default();
         let wave = et.wave.clone().unwrap_or_default();
         let mut sections = std::collections::HashMap::new();
         if let Some(b) = &et.rb_anlz {

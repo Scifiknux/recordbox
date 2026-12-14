@@ -109,6 +109,8 @@ enum Act {
     Call(fn(&mut App)),
     /// Press at the first point, move to the second over a few frames, let go there.
     Drag(fn(&App) -> Option<Pos2>, fn(&App) -> Option<Pos2>),
+    /// Arrive and release in the same input frame.
+    QuickDrop(fn(&App) -> Option<Pos2>, fn(&App) -> Option<Pos2>),
     Until(fn(&App) -> bool, f32),
     Wait(f32),
 }
@@ -389,6 +391,27 @@ fn steps(m: &str) -> Vec<(&'static str, Act)> {
                 eprintln!("mixtest:   slot 15 loops: {:?}", a.prefs.sampler.slots.get(idx).and_then(|x| x.as_ref()).map(|x| x.looped));
                 a.set_track_type(&ids, 0);
             })),
+            ("drag an OSC sample across deck 2 and release outside the player", Drag(
+                |a| a.mixx.lib.ui.iter().find(|x| x.0 == "row1").map(|x| x.1.center()),
+                |_| Some(egui::pos2(1300.0, 5.0)),
+            )),
+            ("cancelled drop did not add the OSC sample to the collection", Call(|a| {
+                let imported = a.mixx.lib.rows.get(1).and_then(|s| a.db.track_by_path(&s.path));
+                eprintln!("mixtest:   cancelled drop imported {imported:?}");
+            })),
+            ("quick drop an OSC sample on deck 2", QuickDrop(
+                |a| a.mixx.lib.ui.iter().find(|x| x.0 == "row2").map(|x| x.1.center()),
+                |a| Some(a.px.sampler.deck_rects[1].center()),
+            )),
+            ("wait for the dropped sample's audio on the target deck", Until(|a| {
+                let deck = a.deck_of(1);
+                let id = a.mixx.lib.rows.get(2).and_then(|s| a.db.track_by_path(&s.path));
+                id.is_some() && deck.track == id && deck.audio.is_some()
+            }, 3.0)),
+            ("confirm the target deck", Call(|a| {
+                let id = a.mixx.lib.rows.get(2).and_then(|s| a.db.track_by_path(&s.path));
+                eprintln!("mixtest:   dropped {id:?} deck 1 {:?} deck 2 {:?} audio {}", a.deck_of(0).track, a.deck_of(1).track, a.deck_of(1).audio.is_some());
+            })),
         ],
         _ => vec![],
     }
@@ -452,7 +475,8 @@ impl App {
                     _ => {}
                 }
             }
-            Act::Drag(from, to) => {
+            Act::Drag(from, to) | Act::QuickDrop(from, to) => {
+                let quick = matches!(act, Act::QuickDrop(..));
                 static AT: std::sync::Mutex<Option<(Pos2, Pos2)>> = std::sync::Mutex::new(None);
                 let mut at = AT.lock().unwrap();
                 let btn = |p: Pos2, down: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() };
@@ -472,6 +496,11 @@ impl App {
                             raw.events.push(btn(a, true));
                         }
                     }
+                    3..=14 if quick => {
+                        if let Some((a, _)) = *at {
+                            raw.events.push(egui::Event::PointerMoved(a + egui::vec2(16., 0.)));
+                        }
+                    }
                     3..=14 => {
                         if let Some((a, b)) = *at {
                             raw.events.push(egui::Event::PointerMoved(a + (b - a) * ((f - 2) as f32 / 12.0)));
@@ -479,6 +508,9 @@ impl App {
                     }
                     16 => {
                         if let Some((_, b)) = *at {
+                            if quick {
+                                raw.events.push(egui::Event::PointerMoved(b));
+                            }
                             raw.events.push(btn(b, false));
                         }
                     }

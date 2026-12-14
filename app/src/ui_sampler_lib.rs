@@ -256,7 +256,6 @@ fn view_name(app: &App, id: i64) -> String {
     }
 }
 
-/// The first empty slot of the current bank (None when the bank is full).
 /// Note where something was drawn (the scripted run's targets).
 pub fn note(app: &mut App, key: String, r: Rect) {
     let v = &mut app.mixx.lib.ui;
@@ -275,38 +274,21 @@ pub fn start_drag(app: &mut App, picked: Vec<Sample>) {
     if picked.is_empty() {
         return;
     }
-    let ids: Vec<i64> = picked.iter().map(|s| s.track_id).filter(|t| *t > 0 && app.track(*t).is_some()).collect();
-    if ids.len() == picked.len() {
-        app.drag = Some(ids);
-    } else if let Some(s) = picked.iter().find(|s| s.track_id <= 0 || app.track(s.track_id).is_none()) {
-        if let Some(id) = app.db.track_by_path(&s.path) {
-            app.drag = Some(vec![id]);
-        }
-    }
+    // Existing collection entries are also eligible for ordinary playlist drops.
+    // Never import on hover or substitute a later row for the first one.
+    app.drag = picked.iter().map(|s| {
+        app.track(s.track_id).map(|t| t.id).or_else(|| app.db.track_by_path(&s.path))
+    }).collect();
     app.mixx.lib.drag = Some(picked);
-    app.mixx.lib.drag_import = None;
 }
 
-/// Once per frame while sampler rows are dragged: the imported sample joins the drag, and
-/// letting go ends it; a label follows the pointer.
+/// Keep the sample rows until the target has seen the release event.
 pub fn drag_frame(app: &mut App, ctx: &egui::Context) {
-    let Some(rows) = app.mixx.lib.drag.clone() else { return };
-    // A sample that is not in the collection is imported once it is dragged over a deck (a
-    // sampler slot takes the file as it is); the drag then carries the new track.
-    let over_deck = ctx.pointer_latest_pos().map(|pp| app.px.sampler.deck_rects.iter().any(|r| r.contains(pp))).unwrap_or(false);
-    if app.drag.is_none() && app.mixx.lib.drag_import.is_none() && over_deck {
-        if let Some(s) = rows.first() {
-            app.mixx.lib.drag_import = Some(s.path.clone());
-            app.import_paths(vec![std::path::PathBuf::from(&s.path)], None);
-        }
-    }
-    if let Some(path) = app.mixx.lib.drag_import.clone() {
-        if let Some(id) = app.db.track_by_path(&path).filter(|id| app.track(*id).is_some()) {
-            if app.drag.is_none() {
-                app.drag = Some(vec![id]);
-            }
-            app.mixx.lib.drag_import = None;
-        }
+    let Some(rows) = app.mixx.lib.drag.as_ref() else { return };
+    if !ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+        app.mixx.lib.drag = None;
+        app.drag = None;
+        return;
     }
     if let Some(pp) = ctx.pointer_latest_pos() {
         let lp = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("smplib_drag")));
@@ -316,13 +298,9 @@ pub fn drag_frame(app: &mut App, ctx: &egui::Context) {
         lp.text(r.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(10.5), WHITE.c());
         ctx.request_repaint();
     }
-    // (Kept through the frame the button is let go in, so that the slot under it sees it.)
-    if !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
-        app.mixx.lib.drag = None;
-        app.mixx.lib.drag_import = None;
-    }
 }
 
+/// The first empty slot of the current bank (None when the bank is full).
 fn free_slot(app: &App) -> Option<usize> {
     let bank = app.prefs.sampler.bank.min(3) as usize;
     (0..app.sampler_pads()).map(|k| bank * 16 + k).find(|i| !app.sampler_loaded(*i))
