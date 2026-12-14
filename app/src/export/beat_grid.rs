@@ -1,7 +1,7 @@
 //! One grid reader for a rekordbox library sync and a Device Library import.
 use super::anlz;
 use crate::model::BeatGrid;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 /// At library sync we need two small sections, often on opposite sides of a
@@ -72,19 +72,17 @@ fn decode(grid: &[u8], parts: Option<&[u8]>) -> Option<BeatGrid> {
     let fractions = full.map(anlz::pqt2_fractions).unwrap_or_default();
     // A manual edit may clear the extended beat list while retaining
     // the selected bar origin in a 56-byte PQT2 header.
-    let offset_only = parts.filter(|s| {
-        s.len() == 56
-            && &s[..4] == b"PQT2"
-            && s[4..8] == 56u32.to_be_bytes()
-            && s[8..12] == 56u32.to_be_bytes()
-            && s[24..48].iter().all(|b| *b == 0)
-    });
+    let offset_only = parts.filter(|s| anlz::offset_only(s));
     let origin = full.or(offset_only).and_then(|s| {
         let offset = u32::from_be_bytes(s[48..52].try_into().ok()?);
         (offset as usize)
             .checked_sub(1)
             .filter(|&i| i < entries.len())
     });
+    // A grid shift or doubling near the end can clamp several beats to
+    // the final time. Do not drop the entire import on that terminal plateau.
+    let end_ms = entries.last()?.2;
+    let end_us = u64::from(end_ms) * 1000 + u64::from(fractions.last().copied().unwrap_or(0));
     let mut listed = Vec::with_capacity(entries.len());
     for (i, (beat, tempo, ms)) in entries.into_iter().enumerate() {
         if !(1..=4).contains(&beat) || tempo == 0 {
@@ -94,7 +92,7 @@ fn decode(grid: &[u8], parts: Option<&[u8]>) -> Option<BeatGrid> {
         let time = us as f64 / 1e6;
         let bpm = f64::from(tempo) / 100.0;
         if let Some((last, _, _)) = listed.last() {
-            if *last >= time {
+            if *last > time || (*last == time && us != end_us) {
                 return None;
             }
         }
@@ -238,6 +236,33 @@ mod tests {
         malformed.truncate(i + 8);
         std::fs::write(&dat, &malformed).unwrap();
         assert!(read(&dat).is_none());
+    }
+
+    #[test]
+    fn a_terminal_plateau_is_valid_but_repeated_interior_beats_are_not() {
+        let files = files();
+        let dat = anlz::section_list(&files.dat);
+        let mut raw = dat.iter().find(|(tag, _)| tag == "PQTZ").unwrap().1.clone();
+        raw.copy_within(44..48, 52);
+        let g = decode(&raw, None).unwrap();
+        assert_eq!(g.listed.len(), 4);
+        assert_eq!(g.listed[2].0, g.listed[3].0);
+        let json = crate::db::grid::encode(&g).unwrap();
+        assert_eq!(crate::db::grid::decode(&json).unwrap().listed, g.listed);
+        raw.copy_within(28..32, 36);
+        assert!(decode(&raw, None).is_none());
+    }
+
+    #[test]
+    fn invalid_origin_does_not_destroy_verified_fractional_times() {
+        let files = files();
+        let dat = anlz::section_list(&files.dat);
+        let mut ext = anlz::section_list(&files.ext);
+        let section = ext.iter_mut().find(|(t, _)| t == "PQT2").unwrap();
+        section.1[48..52].copy_from_slice(&u32::MAX.to_be_bytes());
+        let g = from_sections(&dat, &ext).unwrap();
+        assert_eq!(g.bar_origin, None);
+        assert_eq!(g.listed[1].0, 0.504471);
     }
 
     #[test]

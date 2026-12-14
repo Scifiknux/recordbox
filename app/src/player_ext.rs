@@ -2067,9 +2067,17 @@ impl App {
         let button = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
         // PREPDECK_SHOT_CLICK=x,y (window points, optional ",r" for a right click).
         // A second point after "|" picks an item from the first click's menu.
+        // ",hold" on the first point tests the one-second grid repeat with
+        // a deterministic clock, including three timer ticks before release.
         if let Ok(v) = std::env::var("PREPDECK_SHOT_CLICK") {
+            let held = v.split('|').next().is_some_and(|p| p.ends_with(",hold"));
+            if held {
+                raw.time = Some(f64::from(frame) * 0.101);
+            }
+            let release = if held { 113 } else { 101 };
             let target = match frame {
-                98 | 100 | 101 => v.split('|').next(),
+                98 | 100 => v.split('|').next(),
+                f if f == release => v.split('|').next(),
                 114 | 116 | 117 => v.split('|').nth(1),
                 _ => None,
             };

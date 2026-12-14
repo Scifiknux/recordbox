@@ -1000,10 +1000,9 @@ pub(crate) fn grid_panel(app: &mut App, ui: &mut Ui, area: Rect, n: u8, right: b
     };
     label(&p, at(48.0, 256.0, 80.0, 11.0), "GRID EDIT");
     let enabled = loaded && !locked;
-    // A skin button: the image, dimmed while it cannot be used; returns the click (and true
-    // while the press repeats, after 1 s every 100 ms as rekordbox's `setRepeatSpeed`).
-    let skin_btn = |ui: &mut Ui, app: &App, r: Rect, name: &str, id: &str, tipt: &str, on: bool| -> (bool, bool) {
-        let resp = ui.interact(r, ui.id().with(("gridp", n, id)), Sense::click());
+    // Disabled grid controls keep their tooltip but cannot start a press.
+    let skin_btn = |ui: &mut Ui, app: &App, r: Rect, name: &str, id: &str, tipt: &str, on: bool| -> egui::Response {
+        let resp = ui.interact(r, ui.id().with(("gridp", n, id)), if on { Sense::click() } else { Sense::hover() });
         let tint = if on { Color32::WHITE } else { Color32::from_white_alpha(77) };
         if !skin_at(&p, name, r, tint) {
             p.rect_filled(r, 2.0, gy(0x191919));
@@ -1011,20 +1010,7 @@ pub(crate) fn grid_panel(app: &mut App, ui: &mut Ui, area: Rect, n: u8, right: b
         if let Some(c) = crate::ui_feel::hover_fill_if(&resp, on, Color32::from_white_alpha(25)) {
             p.rect_filled(r, 2.0, c);
         }
-        let held = on && resp.is_pointer_button_down_on() && {
-            let now = ui.input(|i| i.time);
-            let t0 = ui.input(|i| i.pointer.press_start_time()).unwrap_or(now);
-            ui.ctx().request_repaint();
-            let key = resp.id.with("rep");
-            let last = ui.ctx().data(|dd| dd.get_temp::<f64>(key)).unwrap_or(0.0);
-            if now - t0 > 1.0 && now - last >= 0.1 {
-                ui.ctx().data_mut(|dd| dd.insert_temp(key, now));
-                true
-            } else {
-                false
-            }
-        };
-        (tip(resp, app, tipt).clicked() && on, held)
+        tip(resp, app, tipt)
     };
     // Column 1: Set (the 1.1 Bars), A-GAIN, PLAY/PAUSE.
     let tb = |ui: &mut Ui, p: &Painter, r: Rect, id: &str, t: &str, on: bool| -> egui::Response {
@@ -1067,7 +1053,7 @@ pub(crate) fn grid_panel(app: &mut App, ui: &mut Ui, area: Rect, n: u8, right: b
         app.play_pause_synced();
     }
     // Column 2: CENTER, the BPM, TAP.
-    if skin_btn(ui, app, at(105.0, 273.0, 50.0, 26.0), "Grid_CenterButton.svg", "center", "Set a beat to the current position.", enabled).0 {
+    if skin_btn(ui, app, at(105.0, 273.0, 50.0, 26.0), "Grid_CenterButton.svg", "center", "Set a beat to the current position.", enabled).clicked() {
         app.grid_center();
     }
     let br = at(105.0, 304.0, 50.0, 26.0);
@@ -1096,36 +1082,38 @@ pub(crate) fn grid_panel(app: &mut App, ui: &mut Ui, area: Rect, n: u8, right: b
     // (same millisecond steps): `GridViewPanel::buttonClicked`.
     let moves: [(f32, &str, f64, &str); 4] = [(160.0, "Grid_Button_MoveLeftFast.svg", -3.0, "Shift Beatgrid left (fast)"), (215.0, "Grid_Button_MoveLeft.svg", -1.0, "Shift Beatgrid left"), (270.0, "Grid_Button_MoveRight.svg", 1.0, "Shift Beatgrid right"), (325.0, "Grid_Button_MoveRightFast.svg", 3.0, "Shift Beatgrid right (fast)")];
     for (x, name, ms, t) in moves {
-        let (c, held) = skin_btn(ui, app, at(x, 273.0, 50.0, 26.0), name, name, t, enabled);
-        if c || held {
-            app.grid_shift(ms * if held { 10.0 } else { 1.0 } / 1000.0);
+        let resp = skin_btn(ui, app, at(x, 273.0, 50.0, 26.0), name, name, t, enabled);
+        let amount = crate::ui_player2::grid_repeat::steps(ui, &resp);
+        if enabled && amount != 0 {
+            app.grid_shift(ms * amount as f64 / 1000.0);
         }
     }
-    let ints: [(f32, &str, f64, &str); 4] = [(160.0, "Grid_Button_ShrinkIntvlFast.svg", 3.0, "Shrink beat intervals (fast)"), (215.0, "Grid_Button_ShrinkIntvl.svg", 1.0, "Shrink beat intervals"), (270.0, "Grid_Button_ExpandIntvl.svg", -1.0, "Expand beat intervals"), (325.0, "Grid_Button_ExpandIntvlFast.svg", -3.0, "Expand beat intervals (fast)")];
+    let ints = [(160.0, "Grid_Button_ShrinkIntvlFast.svg", -3, "Shrink beat intervals (fast)"), (215.0, "Grid_Button_ShrinkIntvl.svg", -1, "Shrink beat intervals"), (270.0, "Grid_Button_ExpandIntvl.svg", 1, "Expand beat intervals"), (325.0, "Grid_Button_ExpandIntvlFast.svg", 3, "Expand beat intervals (fast)")];
     for (x, name, steps, t) in ints {
-        let (c, held) = skin_btn(ui, app, at(x, 304.0, 50.0, 26.0), name, name, t, enabled);
-        if c || held {
-            app.grid_interval(-steps as i64 * if held { 10 } else { 1 });
+        let resp = skin_btn(ui, app, at(x, 304.0, 50.0, 26.0), name, name, t, enabled);
+        let amount = crate::ui_player2::grid_repeat::steps(ui, &resp);
+        if enabled && amount != 0 {
+            app.grid_interval(steps * amount);
         }
     }
-    if skin_btn(ui, app, at(160.0, 335.0, 50.0, 26.0), "grid_beat2timesBtn.svg", "x2", "Double the BPM value", enabled).0 {
+    if skin_btn(ui, app, at(160.0, 335.0, 50.0, 26.0), "grid_beat2timesBtn.svg", "x2", "Double the BPM value", enabled).clicked() {
         app.grid_double_half(true);
     }
-    if skin_btn(ui, app, at(215.0, 335.0, 50.0, 26.0), "grid_beatHalfBtn.svg", "x05", "Halve the BPM value", enabled).0 {
+    if skin_btn(ui, app, at(215.0, 335.0, 50.0, 26.0), "grid_beatHalfBtn.svg", "x05", "Halve the BPM value", enabled).clicked() {
         app.grid_double_half(false);
     }
     let fc = app.deck.x.grid_start.is_some();
-    if skin_btn(ui, app, at(270.0, 335.0, 50.0, 26.0), "Grid_Button_AdjOnWholeTrack.svg", "whole", "Adjust whole Beatgrid", enabled && fc).0 {
+    if skin_btn(ui, app, at(270.0, 335.0, 50.0, 26.0), "Grid_Button_AdjOnWholeTrack.svg", "whole", "Adjust whole Beatgrid", enabled && fc).clicked() {
         app.grid_adjust_from(false);
     }
-    if skin_btn(ui, app, at(325.0, 335.0, 50.0, 26.0), "Grid_Button_AdjFromCurPos.svg", "fromcur", "Adjust partial Beatgrid", enabled && !fc).0 {
+    if skin_btn(ui, app, at(325.0, 335.0, 50.0, 26.0), "Grid_Button_AdjFromCurPos.svg", "fromcur", "Adjust partial Beatgrid", enabled && !fc).clicked() {
         app.grid_adjust_from(true);
     }
     // Undo / redo, the analysis lock, the metronome and its volume.
-    if skin_btn(ui, app, at(381.0, 273.0, 24.0, 26.0), "grid_unDoBtn.svg", "undo", "Undo", loaded && !app.deck.grid_undo.is_empty()).0 {
+    if skin_btn(ui, app, at(381.0, 273.0, 24.0, 26.0), "grid_unDoBtn.svg", "undo", "Undo", loaded && !app.deck.grid_undo.is_empty()).clicked() {
         app.grid_undo();
     }
-    if skin_btn(ui, app, at(407.0, 273.0, 24.0, 26.0), "grid_reDoBtn.svg", "redo", "Redo", loaded && !app.deck.grid_redo.is_empty()).0 {
+    if skin_btn(ui, app, at(407.0, 273.0, 24.0, 26.0), "grid_reDoBtn.svg", "redo", "Redo", loaded && !app.deck.grid_redo.is_empty()).clicked() {
         app.grid_redo();
     }
     let lr = at(381.0, 304.0, 50.0, 26.0);
@@ -1141,7 +1129,7 @@ pub(crate) fn grid_panel(app: &mut App, ui: &mut Ui, area: Rect, n: u8, right: b
         }
     }
     let met = app.deck.metronome;
-    if skin_btn(ui, app, at(381.0, 335.0, 24.0, 26.0), if met { "grid_metroNomeBtn_On.svg" } else { "grid_metroNomeBtn_Off.svg" }, "met", "Metronome On/Off", loaded).0 {
+    if skin_btn(ui, app, at(381.0, 335.0, 24.0, 26.0), if met { "grid_metroNomeBtn_On.svg" } else { "grid_metroNomeBtn_Off.svg" }, "met", "Metronome On/Off", loaded).clicked() {
         app.deck.metronome = !met;
         app.update_metronome();
     }

@@ -214,8 +214,17 @@ pub fn pqt2(entries: &[(u16, u16, u32)], fractions: &[u16]) -> Vec<u8> {
 pub(super) fn pqt2_matches(entries: &[(u16, u16, u32)], sec: &[u8]) -> bool {
     sec.len() == 56 + entries.len() * 2
         && sec[..48] == pqt2(entries, &[])[..48]
-        && u32::from_be_bytes(sec[48..52].try_into().unwrap()) as usize <= entries.len()
         && sec[56..].chunks_exact(2).all(|c| u16::from_be_bytes([c[0], c[1]]) < 1000)
+}
+
+/// Manually edited grids can have just the header with a 1.1 position.
+/// No beat list or fractional timing data is present in that case.
+pub(super) fn offset_only(sec: &[u8]) -> bool {
+    sec.len() == 56
+        && &sec[..4] == b"PQT2"
+        && sec[4..8] == 56u32.to_be_bytes()
+        && sec[8..12] == 56u32.to_be_bytes()
+        && sec[24..48].iter().all(|b| *b == 0)
 }
 
 /// The per-beat microsecond fractions stored in a PQT2 section.
@@ -763,8 +772,12 @@ pub fn build_with(usb_path: &str, beats: &[Beat], wave: &Waveform, cues: &[Cue],
     // Extended grid: rekordbox's own while its grid still applies, else derived from the beat
     // grid section this file set carries (always written for a track with beats).
     let entries = pqtz_entries(&dat[2]);
-    match take_grid("PQT2").filter(|s| pqt2_matches(&entries, s)) {
-        Some(s) => ext.push(s),
+    let offset = ov.and_then(|o| o.bar_origin).filter(|&i| i < entries.len()).map_or(0, |i| i as u32 + 1);
+    match take_grid("PQT2").filter(|s| pqt2_matches(&entries, s) || offset_only(s)) {
+        Some(mut s) => {
+            s[48..52].copy_from_slice(&offset.to_be_bytes());
+            ext.push(s);
+        }
         None => {
             if !entries.is_empty() {
                 // Fractions come from Recordbox's own beat times when those are the beats
@@ -772,9 +785,7 @@ pub fn build_with(usb_path: &str, beats: &[Beat], wave: &Waveform, cues: &[Cue],
                 let own = take_grid("PQTZ").is_none();
                 let fr: Vec<u16> = if own && beats.len() == entries.len() { beats.iter().map(|b| micros(b.time)).collect() } else { vec![] };
                 let mut grid = pqt2(&entries, &fr);
-                if let Some(i) = ov.and_then(|o| o.bar_origin).filter(|&i| i < entries.len()) {
-                    grid[48..52].copy_from_slice(&(i as u32 + 1).to_be_bytes());
-                }
+                grid[48..52].copy_from_slice(&offset.to_be_bytes());
                 ext.push(grid);
             }
         }

@@ -41,9 +41,8 @@ ureq = "2"
 tempfile = "3"
 # Clipboard text for Edit > Paste (already in the tree through egui).
 arboard = { version = "3", default-features = false }
-# Library backup archives (stored entries only: the database is small and audio/artwork
-# are compressed already).
-zip = { version = "7", default-features = false }
+# Backups use stored entries. Sampler and Groove Circuit packs also use DEFLATE.
+zip = { version = "7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 egui_extras = { version = "0.31.1", default-features = false, features = ["svg"] }
 # MP3 encoding for stem exports (LAME, built from source by mp3lame-sys; LGPL, linked
 # statically: the app's source is public, so it can be rebuilt against a changed LAME).

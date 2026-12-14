@@ -2,6 +2,8 @@
 //! menu, the GRID panel (GRID EDIT and PHRASE EDIT), loop size and beat jump lists, the
 //! 2 Players and Dual Player layouts (decks A and B one above the other) and the Simple Player.
 
+pub(crate) mod grid_repeat;
+
 use crate::app::*;
 use crate::model::*;
 use crate::player_ext::{beats_text, JUMP_BARS, JUMP_BEATS, LOOP_SIZES};
@@ -400,7 +402,7 @@ pub fn grid_strip(app: &mut App, ui: &mut Ui, s: Rect, main: Rect) {
     };
     let fine = ui.input(|i| i.modifiers.shift);
     let fc = app.deck.x.grid_start.is_some();
-    if ib(ui, app, 173.0, "gdown", GridIcon::Center, "Set the first beat of a bar to the current position.", false).clicked() {
+    if ib(ui, app, 173.0, "gdown", GridIcon::Center, "Set the first beat of a bar to the current position.", fc || locked).clicked() && !fc && !locked {
         app.grid_set_downbeat();
     }
     // BPM: shows the tempo at the playhead; type a value (40–499) and press Enter to set it.
@@ -428,20 +430,32 @@ pub fn grid_strip(app: &mut App, ui: &mut Ui, s: Rect, main: Rect) {
     if tip(button(ui, r, "gtap", "TAP", gy(0x212121), if loaded { gy(0x969696) } else { gy(0x505050) }, 8.5), app, "Set BPM with the tapping interval").clicked() {
         app.grid_tap();
     }
-    // Beat grid left / right: 1 ms a click (Shift: 5 ms).
-    let step = if fine { 0.005 } else { 0.001 };
-    if ib(ui, app, 296.0, "gl", GridIcon::MoveLeft, if fc { "Shift Beatgrid left" } else { "Shift the whole Beatgrid left" }, false).clicked() {
-        app.grid_shift(-step);
+    // The Export panel disables movement in partial mode. Shift keeps
+    // the existing five-millisecond shortcut for a single click.
+    for (x, id, icon, dir, text) in [
+        (296.0, "gl", GridIcon::MoveLeft, -1.0, "Shift the whole Beatgrid left"),
+        (325.0, "gr", GridIcon::MoveRight, 1.0, "Shift the whole Beatgrid right"),
+    ] {
+        let disabled = fc || locked || !loaded;
+        let resp = ib(ui, app, x, id, icon, text, disabled);
+        if !disabled {
+            let n = grid_repeat::steps(ui, &resp);
+            if n != 0 {
+                app.grid_shift(dir * if fine && n == 1 { 0.005 } else { n as f64 / 1000.0 });
+            }
+        }
     }
-    if ib(ui, app, 325.0, "gr", GridIcon::MoveRight, if fc { "Shift Beatgrid right" } else { "Shift the whole Beatgrid right" }, false).clicked() {
-        app.grid_shift(step);
-    }
-    // Beat intervals move the reference beat one millisecond per click.
-    if ib(ui, app, 359.0, "gw", GridIcon::Wide, "Expand beat intervals", false).clicked() {
-        app.grid_interval(1);
-    }
-    if ib(ui, app, 388.0, "gn", GridIcon::Narrow, "Shrink beat intervals", false).clicked() {
-        app.grid_interval(-1);
+    for (x, id, icon, dir, text) in [
+        (359.0, "gw", GridIcon::Wide, 1, "Expand beat intervals"),
+        (388.0, "gn", GridIcon::Narrow, -1, "Shrink beat intervals"),
+    ] {
+        let resp = ib(ui, app, x, id, icon, text, locked);
+        if loaded && !locked {
+            let n = grid_repeat::steps(ui, &resp);
+            if n != 0 {
+                app.grid_interval(dir * n);
+            }
+        }
     }
     if ib(ui, app, 422.0, "g2", GridIcon::Double, "Double the BPM value", false).clicked() {
         app.grid_double_half(true);
@@ -912,15 +926,22 @@ fn deck_rows(app: &mut App, ui: &mut Ui, g: &TwoGeom, rows: &DeckRows, n: u8, is
     let br = |x: f32, w: f32| Rect::from_min_size(pos2(mx1 - x, cy - 9.5), vec2(w, 18.0));
     let ink = if loaded { WHITE.c() } else { gy(0x404040) };
     let fine = ui.input(|i| i.modifiers.shift);
-    let step = if fine { 0.005 } else { 0.001 };
-    if tip(row_icon_on(ui, b(5.0, 40.0), "g2l", loaded, |p, c, _, _| crate::icons_player::grid2_move(p, c, -1.0, ink)), app, "Shift Beatgrid left").clicked() {
-        app.grid_shift(-step);
+    let step = |ui: &Ui, resp: egui::Response| {
+        let n = grid_repeat::steps(ui, &resp);
+        if fine && n == 1 { 0.005 } else { n as f64 / 1000.0 }
+    };
+    let left = tip(row_icon_on(ui, b(5.0, 40.0), "g2l", loaded, |p, c, _, _| crate::icons_player::grid2_move(p, c, -1.0, ink)), app, "Shift Beatgrid left");
+    let delta = step(ui, left);
+    if loaded && delta != 0.0 {
+        app.grid_shift(-delta);
     }
     if tip(row_icon_on(ui, b(49.0, 30.0), "g2c", loaded, |p, c, _, _| crate::icons_player::grid2_center(p, c, ink, if loaded { BAR_RED } else { hex(0x631818) })), app, "Shift Beatgrid to the center").clicked() {
         app.grid_center();
     }
-    if tip(row_icon_on(ui, b(83.0, 40.0), "g2r", loaded, |p, c, _, _| crate::icons_player::grid2_move(p, c, 1.0, ink)), app, "Shift Beatgrid right").clicked() {
-        app.grid_shift(step);
+    let right = tip(row_icon_on(ui, b(83.0, 40.0), "g2r", loaded, |p, c, _, _| crate::icons_player::grid2_move(p, c, 1.0, ink)), app, "Shift Beatgrid right");
+    let delta = step(ui, right);
+    if loaded && delta != 0.0 {
+        app.grid_shift(delta);
     }
     if tip(row_button(ui, b(147.0, 70.0), "mem", "MEMORY", false, true), app, "Set Memory Cue(Loop)").clicked() {
         app.memory_set();
