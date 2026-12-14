@@ -399,7 +399,7 @@ pub fn grid_strip(app: &mut App, ui: &mut Ui, s: Rect, main: Rect) {
         tip(resp, app, tipt)
     };
     let fine = ui.input(|i| i.modifiers.shift);
-    let fc = app.prefs.grid_from_current;
+    let fc = app.deck.x.grid_start.is_some();
     if ib(ui, app, 173.0, "gdown", GridIcon::Center, "Set the first beat of a bar to the current position.", false).clicked() {
         app.grid_set_downbeat();
     }
@@ -451,12 +451,10 @@ pub fn grid_strip(app: &mut App, ui: &mut Ui, s: Rect, main: Rect) {
     }
     // Range of the changes: the one in use is the raised one.
     if ib(ui, app, 485.0, "gwhole", GridIcon::Whole, "Adjust whole Beatgrid", fc).clicked() {
-        app.prefs.grid_from_current = false;
-        app.save_prefs();
+        app.grid_adjust_from(false);
     }
     if ib(ui, app, 514.0, "gcur", GridIcon::FromCurrent, "Adjust partial Beatgrid", !fc).clicked() {
-        app.prefs.grid_from_current = true;
-        app.save_prefs();
+        app.grid_adjust_from(true);
     }
     if ib(ui, app, 548.0, "gundo", GridIcon::Undo, "Undo", app.deck.grid_undo.is_empty()).clicked() {
         app.grid_undo();

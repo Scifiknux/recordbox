@@ -1,5 +1,7 @@
 //! Application state and operations (library, player, analysis, export).
 
+mod grid_edit;
+
 use eframe::egui;
 use crate::analysis::{AnalysisSettings, BPM_RANGES};
 use crate::audio::{Decoded, Player};
@@ -192,7 +194,6 @@ pub struct Prefs {
     pub target_lufs: f64,
     pub tooltips: bool,
     pub show_mytag: bool,
-    pub grid_from_current: bool,
     pub devices_extra: Vec<String>,
     pub widths: HashMap<String, f32>,
     pub browser_only: bool,
@@ -850,7 +851,6 @@ impl Default for Prefs {
             target_lufs: -10.0,
             tooltips: true,
             show_mytag: false,
-            grid_from_current: false,
             devices_extra: vec![],
             widths: HashMap::new(),
             browser_only: false,
@@ -2992,7 +2992,7 @@ impl App {
             // Grid: new tracks and tracks without one get rekordbox's; a changed track gets it
             // unless the grid is locked.
             if let Some(g) = &rt.xt.grid {
-                if fresh || my_grid.is_none() || (changed && !locked) {
+                if crate::export::beat_grid::should_sync(my_grid.as_ref(), g, known, changed, locked) {
                     if let Err(e) = self.db.save_grid(id, g) {
                         failed.get_or_insert(e.to_string());
                     }
@@ -3556,6 +3556,11 @@ impl App {
     pub fn set_deck_grid(&mut self, g: BeatGrid, save: bool) {
         let dur = if self.deck.duration > 0.0 { self.deck.duration } else { self.deck.track.and_then(|id| self.track(id)).map(|t| t.duration).unwrap_or(0.0) };
         self.deck.beats = g.beats(dur);
+        // A partial grid edit can change internal beats and keep both endpoints.
+        self.deck.x.grid_sig = (usize::MAX, 0, 0);
+        if self.deck.x.grid_start.is_some_and(|i| i >= self.deck.beats.len()) {
+            self.deck.x.grid_start = None;
+        }
         self.deck.grid = g;
         self.deck.bpm_text = format!("{:.2}", self.deck.grid.first_bpm());
         if save {
@@ -4031,17 +4036,6 @@ impl App {
     fn anchor_at(&self, t: f64) -> usize {
         self.deck.grid.anchors.iter().rposition(|x| x.time <= t + 1e-6).unwrap_or(0)
     }
-    pub fn grid_shift(&mut self, secs: f64) {
-        if !self.grid_editable() {
-            return;
-        }
-        let mut g = self.deck.grid.clone();
-        let from = if self.prefs.grid_from_current { self.anchor_at(self.pos()) } else { 0 };
-        for a in g.anchors.iter_mut().skip(from) {
-            a.time += secs;
-        }
-        self.push_grid(g);
-    }
     pub fn grid_scale_bpm(&mut self, f: impl Fn(f64) -> f64) {
         if !self.grid_editable() {
             return;
@@ -4049,7 +4043,7 @@ impl App {
         let mut g = self.deck.grid.clone();
         let p = self.pos();
         let Some(b) = nearest_beat(&self.deck.beats, p) else { return };
-        if self.prefs.grid_from_current {
+        if self.deck.x.grid_start.is_some() {
             // Keep the beat at the playhead and change the tempo from there on.
             let i = self.anchor_at(b.time);
             let bpm = f(g.anchors[i].bpm).clamp(40.0, 499.0);
@@ -4066,66 +4060,12 @@ impl App {
         }
         self.push_grid(g);
     }
-    /// Double (`true`) or halve the BPM. For the whole grid this follows rekordbox's traced
-    /// `bpmToDouble` / `bpmToHalf` (beats kept in place, every tempo change kept, beat numbers
-    /// remapped); "from the current position" changes the tempo from the playhead on.
-    pub fn grid_double_half(&mut self, double: bool) {
-        if self.prefs.grid_from_current {
-            self.grid_scale_bpm(|v| if double { v * 2.0 } else { v / 2.0 });
-            return;
-        }
-        if !self.grid_editable() {
-            return;
-        }
-        let dur = self.deck.beats.last().map(|b| b.time + 1e-3).unwrap_or(0.0);
-        let g = if double { self.deck.grid.doubled(dur) } else { self.deck.grid.halved(dur) };
-        if g.anchors.is_empty() || g.anchors.iter().any(|a| !(40.0..=499.0).contains(&a.bpm)) {
-            self.toast_err("BPM value should be between 40 and 499.");
-            return;
-        }
-        self.push_grid(g);
-    }
     pub fn grid_set_bpm(&mut self, bpm: f64) {
         if !(40.0..=499.0).contains(&bpm) {
             self.toast_err("BPM value should be between 40 and 499.");
             return;
         }
         self.grid_scale_bpm(|_| bpm);
-    }
-    pub fn grid_set_downbeat(&mut self) {
-        let Some(tid) = self.deck.track else { return };
-        let p = self.pos();
-        if self.track(tid).map(|t| t.grid_locked).unwrap_or(false) {
-            self.toast_err("The beat grid is locked (Analysis Lock). Unlock it to edit.");
-            return;
-        }
-        if self.deck.grid.is_empty() {
-            let bpm = self.track(tid).map(|t| t.bpm).filter(|b| *b > 0.0).unwrap_or(120.0);
-            self.push_grid(BeatGrid::constant(p, bpm, 1));
-            return;
-        }
-        if !self.grid_editable() {
-            return;
-        }
-        let mut g = self.deck.grid.clone();
-        let i = self.anchor_at(p);
-        let bpm = g.anchors[i].bpm;
-        if self.prefs.grid_from_current {
-            g.anchors.truncate(i + 1);
-            if (g.anchors[i].time - p).abs() < 1e-6 {
-                g.anchors[i] = GridAnchor { time: p, bpm, beat: 1 };
-            } else {
-                g.anchors.push(GridAnchor { time: p, bpm, beat: 1 });
-            }
-        } else {
-            // Move the whole grid so that a bar's first beat lands on the playhead.
-            let shift = p - g.anchors[i].time;
-            for a in g.anchors.iter_mut() {
-                a.time += shift;
-            }
-            g.anchors[i] = GridAnchor { time: p, bpm, beat: 1 };
-        }
-        self.push_grid(g);
     }
     pub fn grid_tap(&mut self) {
         if self.deck.track.and_then(|id| self.track(id)).map(|t| t.grid_locked).unwrap_or(false) {

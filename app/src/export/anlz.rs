@@ -157,8 +157,11 @@ pub fn pqtz_entries(sec: &[u8]) -> Vec<(u16, u16, u32)> {
         return vec![];
     }
     let n = u32::from_be_bytes(sec[20..24].try_into().unwrap()) as usize;
-    (0..n)
-        .filter_map(|i| sec.get(24 + 8 * i..32 + 8 * i))
+    if sec[4..8] != 24u32.to_be_bytes() || sec[8..12] != (sec.len() as u32).to_be_bytes()
+        || sec.len() - 24 != n * 8 {
+        return vec![];
+    }
+    sec[24..].chunks_exact(8)
         .map(|e| (u16::from_be_bytes([e[0], e[1]]), u16::from_be_bytes([e[2], e[3]]), u32::from_be_bytes([e[4], e[5], e[6], e[7]])))
         .collect()
 }
@@ -203,6 +206,14 @@ pub fn pqt2(entries: &[(u16, u16, u32)], fractions: &[u16]) -> Vec<u8> {
         body.extend_from_slice(&fractions.get(i).copied().unwrap_or(0).min(999).to_be_bytes());
     }
     section(b"PQT2", &h, &body)
+}
+
+/// Check the count, endpoint entries and checksum, including when a stale
+/// EXT file has exactly the same number of beats as the current DAT.
+pub(super) fn pqt2_matches(entries: &[(u16, u16, u32)], sec: &[u8]) -> bool {
+    sec.len() == 56 + entries.len() * 2
+        && sec[..56] == pqt2(entries, &[])[..56]
+        && sec[56..].chunks_exact(2).all(|c| u16::from_be_bytes([c[0], c[1]]) < 1000)
 }
 
 /// The per-beat microsecond fractions stored in a PQT2 section.
@@ -747,10 +758,10 @@ pub fn build_with(usb_path: &str, beats: &[Beat], wave: &Waveform, cues: &[Cue],
     let mut ext = vec![ppth(usb_path), or("PWV3", &|| pwv3(&frames)), pcob(true, &[]), pcob(false, &[]), pco2(true, &hot, beats), pco2(false, &mem, beats)];
     // Extended grid: rekordbox's own while its grid still applies, else derived from the beat
     // grid section this file set carries (always written for a track with beats).
-    match take_grid("PQT2") {
+    let entries = pqtz_entries(&dat[2]);
+    match take_grid("PQT2").filter(|s| pqt2_matches(&entries, s)) {
         Some(s) => ext.push(s),
         None => {
-            let entries = pqtz_entries(&dat[2]);
             if !entries.is_empty() {
                 // Fractions come from Recordbox's own beat times when those are the beats
                 // written (same count); for rekordbox's grid without its PQT2 they are unknown: 0.

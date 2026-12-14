@@ -128,9 +128,9 @@ fn import_complete_reference_grids() {
     times.sort_unstable();
     let (mut matched, mut total, mut parts, mut bytes) = (0, 0, 0, 0);
     for (path, grid) in paths.iter().zip(&grids) {
-        let encoded = serde_json::to_vec(grid).unwrap();
+        let encoded = crate::db::grid::encode(grid).unwrap();
         bytes += encoded.len();
-        let stored: BeatGrid = serde_json::from_slice(&encoded).unwrap();
+        let stored = crate::db::grid::decode(&encoded).unwrap();
         assert!(crate::app::grids_match(&stored, grid));
         let entries = anlz::pqtz_entries(&anlz::read_sections(path)["PQTZ"]);
         let ext = anlz::read_sections(&path.with_extension("EXT"));

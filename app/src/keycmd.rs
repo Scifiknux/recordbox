@@ -782,10 +782,7 @@ pub fn run(app: &mut App, ka: Ka, unit: u8, press: bool) {
             let step = if large { 0.1 } else { 0.01 };
             a.grid_scale_bpm(|v| ((v - d as f64 * step) * 100.0).round() / 100.0)
         }),
-        GridWhole(whole) => {
-            app.prefs.grid_from_current = !whole;
-            app.save_prefs();
-        }
+        GridWhole(whole) => on_deck(app, unit, |a| a.grid_adjust_from(!whole)),
         Tap => on_deck(app, unit, |a| a.grid_tap()),
         Sync => on_deck(app, unit, |a| a.toggle_beat_sync()),
         Master => on_deck(app, unit, |a| a.set_master()),

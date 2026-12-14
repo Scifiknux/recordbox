@@ -43,6 +43,8 @@ pub struct DeckExt {
     pub phrases_edited: bool,
     /// The beats last handed to the audio thread for BEAT SYNC (count, first and last time).
     pub grid_sig: (usize, u64, u64),
+    /// First editable beat on this deck. Whole-track mode on a fresh load.
+    pub grid_start: Option<usize>,
     /// A-GAIN knob drag: pointer y and the gain (dB) when it began.
     pub gain_drag: Option<(f32, f32)>,
     /// Seconds the enlarged waveform was scrubbed or scrolled this frame (for the waveform link).
@@ -1454,18 +1456,6 @@ impl App {
     }
 
     // ------------------------------------------------------------------ grid
-    /// "Set a beat to the current position": slide the grid (whole track, or from the current
-    /// position on) so that its nearest beat lands on the playhead.
-    pub fn grid_center(&mut self) {
-        let p = self.pos();
-        match nearest_beat(&self.deck.beats, p) {
-            Some(b) if (p - b.time).abs() > 1e-6 => self.grid_shift(p - b.time),
-            Some(_) => {}
-            // No grid: let grid_shift explain.
-            None => self.grid_shift(0.0),
-        }
-    }
-
     pub fn set_metronome_volume(&mut self, step: u8) {
         self.prefs.metronome_vol = step.clamp(1, 3);
         self.update_metronome();

@@ -321,41 +321,7 @@ fn names(c: &rusqlite::Connection, table: &str) -> Result<HashMap<String, String
         .collect())
 }
 
-/// Beat grid from rekordbox's own analysis file (the PQTZ section of ANLZxxxx.DAT): one
-/// anchor at the first beat and one wherever the tempo changes.
-pub fn read_pqtz_grid(dat: &Path) -> Option<BeatGrid> {
-    let b = std::fs::read(dat).ok()?;
-    if b.get(0..4)? != b"PMAI" {
-        return None;
-    }
-    let be32 = |o: usize| -> Option<u32> { Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?)) };
-    let be16 = |o: usize| -> Option<u16> { Some(u16::from_be_bytes(b.get(o..o + 2)?.try_into().ok()?)) };
-    let mut i = be32(4)? as usize;
-    while i + 12 <= b.len() {
-        let total = be32(i + 8)? as usize;
-        if total < 12 {
-            return None;
-        }
-        if &b[i..i + 4] == b"PQTZ" {
-            let n = be32(i + 20)? as usize;
-            let mut anchors: Vec<GridAnchor> = vec![];
-            let mut last_tempo = u16::MAX;
-            for k in 0..n {
-                let o = i + 24 + k * 8;
-                let beat = be16(o)? as u8;
-                let tempo = be16(o + 2)?;
-                let ms = be32(o + 4)?;
-                if tempo != last_tempo {
-                    anchors.push(GridAnchor { time: ms as f64 / 1000.0, bpm: tempo as f64 / 100.0, beat: beat.clamp(1, 4) });
-                    last_tempo = tempo;
-                }
-            }
-            return (!anchors.is_empty()).then_some(BeatGrid { anchors, ..Default::default() });
-        }
-        i += total;
-    }
-    None
-}
+pub use crate::export::beat_grid::read as read_pqtz_grid;
 
 /// Cue kind in master.db -> (hot cue slot 0-based, or None for a memory cue). Kinds 1–3 are hot
 /// cues A–C, kind 5 is D and 6–17 are E–P (rekordbox-rea RF-07); 0 and 4 are memory cues.

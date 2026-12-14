@@ -1115,14 +1115,12 @@ pub(crate) fn grid_panel(app: &mut App, ui: &mut Ui, area: Rect, n: u8, right: b
     if skin_btn(ui, app, at(215.0, 335.0, 50.0, 26.0), "grid_beatHalfBtn.svg", "x05", "Halve the BPM value", enabled).0 {
         app.grid_double_half(false);
     }
-    let fc = app.prefs.grid_from_current;
+    let fc = app.deck.x.grid_start.is_some();
     if skin_btn(ui, app, at(270.0, 335.0, 50.0, 26.0), "Grid_Button_AdjOnWholeTrack.svg", "whole", "Adjust whole Beatgrid", enabled && fc).0 {
-        app.prefs.grid_from_current = false;
-        app.save_prefs();
+        app.grid_adjust_from(false);
     }
     if skin_btn(ui, app, at(325.0, 335.0, 50.0, 26.0), "Grid_Button_AdjFromCurPos.svg", "fromcur", "Adjust partial Beatgrid", enabled && !fc).0 {
-        app.prefs.grid_from_current = true;
-        app.save_prefs();
+        app.grid_adjust_from(true);
     }
     // Undo / redo, the analysis lock, the metronome and its volume.
     if skin_btn(ui, app, at(381.0, 273.0, 24.0, 26.0), "grid_unDoBtn.svg", "undo", "Undo", loaded && !app.deck.grid_undo.is_empty()).0 {

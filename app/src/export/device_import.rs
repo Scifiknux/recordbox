@@ -120,7 +120,7 @@ pub fn import_track(root: &Path, lib: &DeviceLibrary, id: u32, music_dir: &Path,
         let b = root.join(base.trim_start_matches('/'));
         let (ext, dat) = (anlz::read_valid_section_list(&b.with_extension("EXT")), anlz::read_valid_section_list(&b.with_extension("DAT")));
         cues = anlz::parse_cues(&ext, &dat);
-        grid = crate::rbimport::read_pqtz_grid(&b.with_extension("DAT")).filter(|g| !g.is_empty());
+        grid = super::beat_grid::from_sections(&dat, &ext);
         if !dat.is_empty() {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for byte in dest.to_string_lossy().bytes() {

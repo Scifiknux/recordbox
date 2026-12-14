@@ -1,4 +1,5 @@
 pub mod anlz;
+pub(crate) mod beat_grid;
 pub mod device_import;
 pub mod hotcue_bank;
 pub mod pdb;

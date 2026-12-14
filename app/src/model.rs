@@ -297,7 +297,7 @@ impl Cue {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BeatGrid {
     pub anchors: Vec<GridAnchor>,
-    /// High precision's complete beat list (time, tempo, beat number). The
+    /// Analysed or imported beat list (time, tempo, beat number). The
     /// exact last beat and microsecond fractions cannot be inferred from
     /// anchors alone. Both travel with the grid through save and export.
     /// It holds only while the anchors are the ones it was made with (`listed_for`, their
@@ -339,6 +339,19 @@ impl BeatGrid {
             g.listed_for = g.anchors_key();
         }
         g
+    }
+    /// Build editable anchors at tempo changes and bar resets. Use the
+    /// complete list for playback, cues and device export until edited.
+    pub fn from_timed_beats(listed: Vec<(f64, f64, u8)>) -> Self {
+        let mut previous = None;
+        let mut anchors = Vec::new();
+        for &(time, bpm, beat) in &listed {
+            if previous != Some((bpm, beat)) {
+                anchors.push(GridAnchor { time, bpm, beat });
+            }
+            previous = Some((bpm, beat % 4 + 1));
+        }
+        Self::with_listed(anchors, listed)
     }
     /// Fingerprint of the anchors (FNV-1a over their bits; never 0).
     pub fn anchors_key(&self) -> u64 {

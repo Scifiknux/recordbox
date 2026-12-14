@@ -1,6 +1,8 @@
 //! The app's own private library database (SQLite in ~/Library/Application Support/Recordbox).
 //! It never opens or writes rekordbox's library, and never writes to audio files.
 
+pub(crate) mod grid;
+
 use crate::model::*;
 use crate::smart::SmartRule;
 use anyhow::Result;
@@ -470,10 +472,10 @@ impl Db {
     // ---- grid & waveform
     pub fn grid(&self, track: i64) -> Option<BeatGrid> {
         let s: Option<String> = self.conn.query_row("SELECT json FROM grids WHERE track_id=?1", [track], |r| r.get(0)).optional().ok().flatten();
-        s.and_then(|s| serde_json::from_str(&s).ok())
+        s.and_then(|s| grid::decode(&s))
     }
     pub fn save_grid(&self, track: i64, g: &BeatGrid) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO grids(track_id,json) VALUES(?1,?2)", params![track, serde_json::to_string(g)?])?;
+        self.conn.execute("INSERT OR REPLACE INTO grids(track_id,json) VALUES(?1,?2)", params![track, grid::encode(g)?])?;
         Ok(())
     }
     pub fn wave(&self, track: i64) -> Option<Waveform> {
