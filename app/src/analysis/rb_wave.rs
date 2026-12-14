@@ -168,24 +168,116 @@ fn peaks(stereo: Pcm, sr: usize, n: usize) -> Levels {
     filter::<false>(stereo, sr, n)
 }
 
+#[derive(Clone, Copy)]
+struct Bands {
+    blue: [Filter; 8],
+    colour: [Filter; 4],
+    three: [Filter; 5],
+}
+
+impl Bands {
+    #[inline(always)]
+    fn blue(&mut self, x: f64) -> [f64; 3] {
+        let [a, b, c, d, e, f, g, h] = &mut self.blue;
+        [
+            b.step(a.step(x)),
+            f.step(e.step(d.step(c.step(x)))),
+            h.step(g.step(x)),
+        ]
+    }
+
+    #[inline(always)]
+    fn colour(&mut self, x: f64) -> [f64; 3] {
+        let [a, b, c, d] = &mut self.colour;
+        [a.step(x), c.step(b.step(x)), d.step(x)]
+    }
+
+    #[inline(always)]
+    fn three(&mut self, x: f64) -> [f64; 3] {
+        let [a, b, c, d, e] = &mut self.three;
+        [a.step(x), c.step(b.step(x)), e.step(d.step(x))]
+    }
+}
+
+// A final, incomplete column in WaveZoom can include part of an earlier
+// column from this track. Preserve just those filtered peaks, with no
+// shared buffer or reads beyond the audio supplied by the decoder.
+#[derive(Default)]
+struct Remainder {
+    blue: [i16; 5],
+    colour: [i16; 5],
+    bands: [i16; 3],
+}
+
+impl Remainder {
+    // One window per track at most. Clone the filter state so the main
+    // pass need not keep a second copy of half a second of filtered PCM.
+    #[cold]
+    fn measure(mut filters: Bands, samples: &[f64], offset: usize) -> Self {
+        let mut by_style = [[0f64; 3]; 3];
+        let (mut max, mut min) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (pos, &x) in samples.iter().enumerate() {
+            let values = [filters.blue(x), filters.colour(x), filters.three(x)];
+            if pos >= offset {
+                max = max.max(x);
+                min = min.min(x);
+                for (peaks, bands) in by_style.iter_mut().zip(values) {
+                    for (peak, band) in peaks.iter_mut().zip(bands) {
+                        *peak = peak.max(band.abs());
+                    }
+                }
+            }
+        }
+        let q = |v: f64| (v * 32768.) as i16;
+        let [blue, colour, three] = by_style;
+        let column = |[a, b, c]: [f64; 3]| [q(max), q(min), q(a), q(b), q(c)];
+        Self {
+            blue: column(blue),
+            colour: column(colour),
+            bands: three.map(q),
+        }
+    }
+
+    fn append_to(self, result: &mut Levels, ms: usize) {
+        if result.blue.len() < ms {
+            result.blue.push(self.blue);
+            result.colour.push(self.colour);
+            result.bands.push(self.bands);
+            return;
+        }
+        for (last, saved) in [
+            (&mut result.blue[ms - 1], self.blue),
+            (&mut result.colour[ms - 1], self.colour),
+        ] {
+            for i in [0, 2, 3, 4] {
+                last[i] = last[i].max(saved[i]);
+            }
+            last[1] = last[1].min(saved[1]);
+        }
+        for (level, extra) in result.bands[ms - 1].iter_mut().zip(self.bands) {
+            *level = (*level).max(extra);
+        }
+    }
+}
+
 fn filter<const LIVE: bool>(stereo: Pcm, sr: usize, n: usize) -> Levels {
     let lp = |hz| Filter::new(sr as f64, hz, false);
     let hp = |hz| Filter::new(sr as f64, hz, true);
     let mut mono = lp(400.);
-    let [mut p0, mut p1, mut p2, mut p3, mut p4, mut p5, mut p6, mut p7] = [
-        lp(200.),
-        lp(200.),
-        hp(200.),
-        hp(200.),
-        lp(2000.),
-        lp(2000.),
-        hp(2000.),
-        hp(2000.),
-    ];
-    let [mut c0, mut c1, mut c2, mut c3] = [lp(100.), hp(300.), lp(3000.), hp(1500.)];
-    let [mut t0, mut t1, mut t2, mut t3, mut t4] =
-        [lp(300.), hp(250.), lp(1200.), hp(3000.), lp(9000.)];
-
+    let mut filters = Bands {
+        blue: [
+            lp(200.),
+            lp(200.),
+            hp(200.),
+            hp(200.),
+            lp(2000.),
+            lp(2000.),
+            hp(2000.),
+            hp(2000.),
+        ],
+        colour: [lp(100.), hp(300.), lp(3000.), hp(1500.)],
+        three: [lp(300.), hp(250.), lp(1200.), hp(3000.), lp(9000.)],
+    };
     let ms = (n * 1000).div_ceil(sr);
     let mut result = Levels {
         bands: Vec::with_capacity(ms),
@@ -193,14 +285,24 @@ fn filter<const LIVE: bool>(stereo: Pcm, sr: usize, n: usize) -> Levels {
         colour: Vec::with_capacity(ms),
         blue: Vec::with_capacity(if LIVE { ms } else { 0 }),
     };
-    let mut start = 0;
-    // The file analyser emits only full windows. For the player also
-    // keep the valid part of a short last window, never old buffer data.
-    let ticks = if LIVE {
-        (stereo.frames * 1000).div_ceil(sr)
+    // The player processes at least 512 ms at a time, rounded to a
+    // multiple of 10 ms at 44.1 kHz. The last incomplete column includes
+    // the filtered suffix at the same offset one block earlier. Keep just
+    // those peaks, never uninitialised data or input from another track.
+    // This affects the enlarged display only. File analysis emits only
+    // full windows and playback does not use the display buffers.
+    let block = if sr == 44100 { 520 } else { 512 };
+    let complete = stereo.frames * 1000 / sr;
+    let split = stereo.frames - (complete * sr).div_ceil(1000);
+    let partial = complete + 1;
+    let prior = if LIVE && partial > block && (split > 0 || complete % block != 0) {
+        partial - block
     } else {
-        stereo.frames * 1000 / sr
+        0
     };
+    let mut remainder = Remainder::default();
+    let mut start = 0;
+    let ticks = complete + usize::from(LIVE && split > 0);
     for i in 1..=ticks {
         let end = (i * sr).div_ceil(1000).min(stereo.frames);
         let mut p = [0.0f64; 4];
@@ -219,10 +321,11 @@ fn filter<const LIVE: bool>(stereo: Pcm, sr: usize, n: usize) -> Levels {
             min = min.min(x);
             *value = x;
         }
+        if LIVE && i == prior {
+            remainder = Remainder::measure(filters, samples, split);
+        }
         for &x in samples.iter() {
-            let lo = p1.step(p0.step(x));
-            let mid = p5.step(p4.step(p3.step(p2.step(x))));
-            let hi = p7.step(p6.step(x));
+            let [lo, mid, hi] = filters.blue(x);
             p[0] = p[0].max(mono.step(x).abs());
             p[1] = p[1].max(lo.abs());
             p[2] = p[2].max(mid.abs());
@@ -234,12 +337,12 @@ fn filter<const LIVE: bool>(stereo: Pcm, sr: usize, n: usize) -> Levels {
             wins[2] += ((top == hi) & (top != lo)) as u32;
         }
         for &x in samples.iter() {
-            c[0] = c[0].max(c0.step(x).abs());
-            c[1] = c[1].max(c2.step(c1.step(x)).abs());
-            c[2] = c[2].max(c3.step(x).abs());
-            t[0] = t[0].max(t0.step(x).abs());
-            t[1] = t[1].max(t2.step(t1.step(x)).abs());
-            t[2] = t[2].max(t4.step(t3.step(x)).abs());
+            let rgb = filters.colour(x);
+            let bands = filters.three(x);
+            for k in 0..3 {
+                c[k] = c[k].max(rgb[k].abs());
+                t[k] = t[k].max(bands[k].abs());
+            }
         }
         wins[1] = (end - start) as u32 - wins[0] - wins[2];
         let weighted = |band: usize| {
@@ -272,12 +375,29 @@ fn filter<const LIVE: bool>(stereo: Pcm, sr: usize, n: usize) -> Levels {
         }
         start = end;
     }
+    if LIVE && partial <= ms {
+        remainder.append_to(&mut result, partial);
+        // At 44.1 kHz, discarding the last sample can leave one short
+        // window and one empty window (e.g. 45 frames occupy 2 ms).
+        // The latter retains a whole column from the previous block.
+        if partial < ms {
+            debug_assert_eq!(ms, partial + 1);
+            let saved = if ms > block && (ms - 1) % block != 0 {
+                let prev = ms - 1 - block;
+                Remainder {
+                    blue: result.blue[prev],
+                    colour: result.colour[prev],
+                    bands: result.bands[prev],
+                }
+            } else {
+                Remainder::default()
+            };
+            saved.append_to(&mut result, ms);
+        }
+    }
     result.bands.resize(ms, [0; 3]);
     result.preview.resize(ms, [0; 6]);
     result.colour.resize(ms, [0; 5]);
-    if LIVE {
-        result.blue.resize(ms, [0; 5]);
-    }
     result
 }
 

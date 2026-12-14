@@ -144,9 +144,8 @@ pub(super) fn band_image(src: &[[u8; 3]]) -> eframe::egui::ColorImage {
 fn edge_pixel(below: Color32, line: Color32, fraction: f32) -> Color32 {
     let alpha = ((fraction * 256.).round() as u32).saturating_sub(1);
     let weighted = |value: u8, weight: u32| (u32::from(value) * 257 * weight) >> 8;
-    let at = |i: usize| {
-        ((weighted(line[i], alpha) + weighted(below[i], 255 - alpha) + 2) >> 8) as u8
-    };
+    let at =
+        |i: usize| ((weighted(line[i], alpha) + weighted(below[i], 255 - alpha) + 2) >> 8) as u8;
     Color32::from_rgba_premultiplied(at(0), at(1), at(2), at(3))
 }
 
@@ -314,7 +313,10 @@ mod tests {
             elapsed[mode] += start.elapsed();
             assert_eq!(image.size, [1200, 25]);
             counts[mode] += image.pixels.len();
-            differences[mode] += image.pixels.iter().zip(expected.chunks_exact(4))
+            differences[mode] += image
+                .pixels
+                .iter()
+                .zip(expected.chunks_exact(4))
                 .filter(|(a, b)| a.to_array() != *b)
                 .count();
         }
@@ -331,9 +333,15 @@ mod tests {
         assert_eq!(edge_pixel(clear, white, 0.), clear);
         assert_eq!(edge_pixel(clear, white, 1.), white);
         assert_eq!(edge_pixel(clear, white, 0.5).to_array(), [127; 4]);
-        assert_eq!(edge_pixel(mid, WAVE_LOW, 0.125).to_array(), [224, 156, 27, 255]);
+        assert_eq!(
+            edge_pixel(mid, WAVE_LOW, 0.125).to_array(),
+            [224, 156, 27, 255]
+        );
         let edge = edge_pixel(clear, white, 0.9375);
-        assert_eq!(edge_pixel(edge, mid, 0.9375).to_array(), [253, 170, 15, 253]);
+        assert_eq!(
+            edge_pixel(edge, mid, 0.9375).to_array(),
+            [253, 170, 15, 253]
+        );
     }
     #[test]
     fn colours_are_normalised_independently_of_whole_track_height() {

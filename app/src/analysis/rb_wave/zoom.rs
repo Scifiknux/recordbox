@@ -13,7 +13,13 @@ pub(crate) use tiles::Style;
 /// 0x144 and vertical 0x224 / 0x244. Their two margins are 9 and 15 pt
 /// per side. Half waveforms (1 and 3) keep only one 8 pt margin.
 pub(crate) fn performance_span(across: f32, vertical: bool, half: bool) -> f32 {
-    let margin = if half { 8. } else if vertical { 30. } else { 18. };
+    let margin = if half {
+        8.
+    } else if vertical {
+        30.
+    } else {
+        18.
+    };
     (across - margin).max(1.)
 }
 
@@ -149,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn player_peaks_keep_float_precision_and_stop_at_the_last_valid_sample() {
+    fn player_peaks_keep_float_precision_and_zero_fill_the_first_block() {
         // Unlike the signed audio analyser there is no 32768/32767 gain.
         // A one-sample tail must not repeat the preceding loud window.
         let mut samples = vec![0.875; 2 * 50];
@@ -164,13 +170,67 @@ mod tests {
         let zoom = Zoom::compute(&audio).unwrap();
         assert_eq!(zoom.len(), 2);
         assert_eq!(&zoom.colour[0][..2], &[28672, 28672]);
-        assert_eq!(&zoom.blue[1][..2], &[-8192, -8192]);
+        // Independent float-reader capture, 50 frames at 48 kHz. Zeros
+        // raise the maximum to 0 without repeating the preceding 0.875.
+        assert_eq!(zoom.blue[1], [0, -8192, 1455, 8758, 25414]);
+        assert_eq!(zoom.colour[1], [0, -8192, 4239, 6275, 32069]);
+        assert_eq!(zoom.bands[1], [19731, 2372, 5210]);
         // Opposite signs, less than 0.001 apart in magnitude before
         // quantisation and more than 0.001 apart after truncation.
         let a = 0.5f32;
         let b = -(a - 0.000999);
         assert_eq!(super::super::mix::<true>(a, b), 0.5);
         assert!(super::super::mix::<false>(a, b) < 0.001);
+    }
+
+    #[test]
+    fn player_last_column_uses_only_the_same_tracks_previous_block() {
+        for (sr, block) in [(44100, 22932), (48000, 24576)] {
+            let mut audio = Decoded {
+                sr,
+                samples: vec![0.; (block + 2) * 2],
+                raw_frames: block + 2,
+                damaged: 0,
+                truncated: false,
+            };
+            // First frame is replaced. The next sample in the old block
+            // still contributes to the displayed column, never the audio.
+            audio.samples[0..2].fill(0.875);
+            audio.samples[2..4].fill(0.5);
+            audio.samples[2 * block..2 * block + 2].fill(-0.25);
+            let zoom = Zoom::compute(&audio).unwrap();
+            assert_eq!(&zoom.blue.last().unwrap()[..2], &[16384, -8192]);
+            assert_eq!(audio.samples[2 * block], -0.25);
+            audio.samples.fill(0.);
+            let silence = Zoom::compute(&audio).unwrap();
+            assert_eq!(silence.colour.last(), Some(&[0; 5]));
+            assert_eq!(silence.bands.last(), Some(&[0; 3]));
+        }
+    }
+
+    #[test]
+    fn fractional_last_millisecond_can_leave_two_unfinished_columns() {
+        let block = 22932;
+        let frames = block + 45;
+        let mut audio = Decoded {
+            sr: 44100,
+            samples: vec![0.; frames * 2],
+            raw_frames: frames,
+            damaged: 0,
+            truncated: false,
+        };
+        // Only the first 44 frames in the new block reach the player.
+        // Frame 44 and the following column retain distinct older peaks.
+        for (frame, value) in [(44, 0.5), (45, -0.75), (block, -0.25), (block + 44, 0.875)] {
+            audio.samples[2 * frame..2 * frame + 2].fill(value);
+        }
+        let zoom = Zoom::compute(&audio).unwrap();
+        assert_eq!(zoom.len(), 522);
+        assert_eq!(&zoom.blue[520][..2], &[16384, -8192]);
+        assert_eq!(&zoom.blue[521][..2], &[0, -24576]);
+        assert_eq!(zoom.blue[521], zoom.blue[1]);
+        assert_eq!(zoom.colour[521], zoom.colour[1]);
+        assert_eq!(zoom.bands[521], zoom.bands[1]);
     }
 
     #[test]
@@ -185,12 +245,11 @@ mod tests {
         };
         let mut complete = 0;
         let mut tails = 0;
-        let mut differences = 0;
-        for case in 0..16 {
+        for case in 0..80 {
             let [sr, n, ms, pattern] =
                 std::array::from_fn(|_| u32::from_le_bytes(take(4).try_into().unwrap()) as usize);
-            assert_eq!(sr, [44100, 48000][case / 8]);
-            assert_eq!(pattern, case % 8);
+            assert_eq!(sr, [44100, 48000][case / 40]);
+            assert_eq!(pattern, case % 40);
             let audio = Decoded {
                 sr: sr as u32,
                 samples: take(n * 8)
@@ -216,23 +275,19 @@ mod tests {
                             [zoom.blue[i][0], zoom.blue[i][1], a, b, c]
                         }
                     };
+                    assert_eq!(actual, expected, "case {case}, mode {mode}, ms {i}");
                     if (i + 1) * sr <= (n - 1) * 1000 {
-                        assert_eq!(actual, expected, "case {case}, mode {mode}, ms {i}");
                         complete += 1;
                     } else {
-                        // The reference may include samples left in a previous
-                        // buffer at EOF. Only the very last tick may differ.
-                        assert_eq!(i + 1, ms);
+                        assert!(ms - i <= 2);
                         tails += 1;
-                        differences += usize::from(actual != expected);
                     }
                 }
             }
         }
         assert!(remaining.is_empty());
-        eprintln!(
-            "16 signals, {complete} complete windows, {differences}/{tails} short windows differ"
-        );
+        assert_eq!((complete, tails), (289671, 267));
+        eprintln!("80 signals, {complete} complete windows, {tails} short windows matched");
     }
 
     #[test]

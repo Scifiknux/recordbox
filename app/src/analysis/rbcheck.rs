@@ -215,8 +215,61 @@ mod aacprobe {
         (lag, same, n, maxd)
     }
 
-    /// PREPDECK_AUDIO = M4A files ('|'-separated): AudioToolbox decode as rekordbox does it
-    /// against this application's decode (symphonia), as 16-bit reader values.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "generated M4A and private reader captures in PREPDECK_AAC_ORACLE"]
+    fn aac_reader_against_original() {
+        let folder = std::path::PathBuf::from(std::env::var_os("PREPDECK_AAC_ORACLE").unwrap());
+        let mut same = 0;
+        let mut high_rate = 0;
+        for rate in [32000, 44100, 48000, 96000] {
+            for count in [1, 2] {
+                for encoder in ["apple", "ffmpeg"] {
+                    let name = format!("{rate}-{count}-{encoder}");
+                    let path = folder.join(format!("{name}.m4a"));
+                    let audio = crate::audio::decode_file(path.to_str().unwrap()).unwrap();
+                    let short = rate == 96000 && encoder == "ffmpeg";
+                    let data = std::fs::read(path.with_extension(if short { "short" } else { "pcm" })).unwrap();
+                    let field = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+                    let (sr, frames, channels) = (field(0), field(4), field(8));
+                    assert_eq!(channels, count, "{name}");
+                    assert_eq!(audio.raw_frames, frames, "{name}");
+                    assert_eq!(audio.samples.len(), frames * 2, "{name}");
+                    assert!(!audio.truncated && audio.damaged == 0, "{name}");
+                    if short {
+                        // The older reader stops at packet 39 with a truncated
+                        // sample rate. Verify the source pitch for the full second
+                        // between 0.2 s and 1.2 s, keeping the full 96 kHz here.
+                        assert_eq!((sr, frames, data.len()), (30464, 127456, 12 + 39 * 1024 * count * 2));
+                        assert_eq!(audio.sr, 96000);
+                        for channel in 0..2 {
+                            let left = 19200 * 2 + channel;
+                            let wave = &audio.samples[left..left + 96000 * 2 + 1];
+                            let cycles = wave.windows(3).step_by(2).filter(|w| w[0] <= 0. && w[2] > 0.).count();
+                            assert!(cycles.abs_diff(315) <= 1, "{name} measured {cycles} Hz");
+                        }
+                        high_rate += 1;
+                        continue;
+                    }
+                    assert_eq!(audio.sr as usize, sr, "{name}");
+                    assert_eq!(data.len(), 12 + frames * channels * 2, "{name}");
+                    for (frame, pair) in audio.samples.chunks_exact(2).enumerate() {
+                        for (ch, &got) in pair.iter().enumerate() {
+                            let off = 12 + (frame * channels + ch % channels) * 2;
+                            let want = i16::from_le_bytes([data[off], data[off + 1]]);
+                            assert_eq!(got, want as f32 / 32768., "{name} frame {frame}, channel {ch}");
+                        }
+                    }
+                    same += 1;
+                }
+            }
+        }
+        assert_eq!((same, high_rate), (14, 2));
+        eprintln!("{same} M4As identical, {high_rate} high-rate exceptions at original pitch and length");
+    }
+
+    /// PREPDECK_AUDIO = M4A files ('|'-separated). Compare raw AudioToolbox
+    /// output with the application's complete playback path.
     #[test]
     #[ignore]
     fn aac_paths() {

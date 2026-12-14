@@ -34,11 +34,19 @@ struct PreviewSize {
 impl PreviewSize {
     fn bitmap(self, full: ColorImage) -> ColorImage {
         let row = resize(full, self.points);
-        if self.retina { double_pixels(row) } else { row }
+        if self.retina {
+            double_pixels(row)
+        } else {
+            row
+        }
     }
 
     fn options(self) -> TextureOptions {
-        if self.retina { TextureOptions::NEAREST } else { TextureOptions::LINEAR }
+        if self.retina {
+            TextureOptions::NEAREST
+        } else {
+            TextureOptions::LINEAR
+        }
     }
 }
 
@@ -68,7 +76,8 @@ mod gradients {
             let preview = self.size.bitmap(full);
             if let Some(texture) = self.texture.upgrade() {
                 texture.as_ref().clone().set(preview, self.size.options());
-                self.ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                self.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(16));
             }
         }
 
@@ -132,7 +141,8 @@ pub(crate) fn draw(p: &Painter, rect: Rect, db: &Db, id: i64, data: &Arc<[u8]>, 
                         mode,
                         size,
                         ctx: p.ctx().clone(),
-                    }.enqueue();
+                    }
+                    .enqueue();
                 }
                 Image::Measured(texture)
             } else {
@@ -208,7 +218,11 @@ fn double_pixels(src: ColorImage) -> ColorImage {
     let [w, h] = src.size;
     let mut dst = ColorImage::new([w * 2, h * 2], Color32::TRANSPARENT);
     let neighbour = |i: usize, len: usize| {
-        if i % 2 == 0 { (i / 2).saturating_sub(1) } else { (i / 2 + 1).min(len - 1) }
+        if i % 2 == 0 {
+            (i / 2).saturating_sub(1)
+        } else {
+            (i / 2 + 1).min(len - 1)
+        }
     };
     for y in 0..h * 2 {
         let row = y / 2 * w;
@@ -221,11 +235,14 @@ fn double_pixels(src: ColorImage) -> ColorImage {
             let c = src.pixels[next + col];
             let d = src.pixels[next + other];
             let channel = |i: usize| {
-                ((9 * u16::from(a[i]) + 3 * (u16::from(b[i]) + u16::from(c[i])) + u16::from(d[i]) + 8) / 16) as u8
+                ((9 * u16::from(a[i])
+                    + 3 * (u16::from(b[i]) + u16::from(c[i]))
+                    + u16::from(d[i])
+                    + 8)
+                    / 16) as u8
             };
-            dst.pixels[y * 2 * w + x] = Color32::from_rgba_premultiplied(
-                channel(0), channel(1), channel(2), channel(3),
-            );
+            dst.pixels[y * 2 * w + x] =
+                Color32::from_rgba_premultiplied(channel(0), channel(1), channel(2), channel(3));
         }
     }
     dst
