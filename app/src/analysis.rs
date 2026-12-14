@@ -28,6 +28,7 @@ pub mod rbcheck;
 pub mod rb_reader;
 pub mod rb_hp;
 pub mod rb_beat1;
+mod rb_wave;
 
 impl Default for AnalysisSettings {
     fn default() -> Self {
