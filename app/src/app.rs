@@ -1851,7 +1851,12 @@ impl App {
     pub fn analysis_settings(&self) -> AnalysisSettings {
         let (lo, hi) = BPM_RANGES[self.prefs.bpm_range.min(BPM_RANGES.len() - 1)];
         let hp_mode = crate::analysis::rb_hp::request_mode(self.prefs.high_precision_grid, self.prefs.hp.mode);
-        AnalysisSettings { bpm_min: lo, bpm_max: hi, do_grid: self.prefs.analyze_grid, do_key: self.prefs.analyze_key, target_lufs: self.prefs.target_lufs, dynamic: self.analysis_dynamic(), hp_mode, vocal: self.prefs.vocal_analysis, key_nn: crate::key_nn_app::analysis_flag(self) }
+        AnalysisSettings {
+            bpm_min: lo, bpm_max: hi, do_grid: self.prefs.analyze_grid, do_key: self.prefs.analyze_key,
+            target_lufs: self.prefs.target_lufs, dynamic: self.analysis_dynamic(), hp_mode,
+            vocal: self.prefs.vocal_analysis, key_nn: crate::key_nn_app::analysis_flag(self),
+            key_pitch: self.prefs.key_nn.pitch_check(),
+        }
     }
 
     // ------------------------------------------------------------------ loading

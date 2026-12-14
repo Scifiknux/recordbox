@@ -22,6 +22,9 @@ pub struct AnalysisSettings {
     pub vocal: bool,
     /// Enhanced (beta) key analysis (recordbox's own, `key_nn.rs`): the network's key as well.
     pub key_nn: bool,
+    /// Optional second estimate from all twelve transpositions. Implies no
+    /// change to the normal key or beat detector.
+    pub key_pitch: bool,
 }
 
 pub mod dynamic;
@@ -36,7 +39,7 @@ mod quality;
 
 impl Default for AnalysisSettings {
     fn default() -> Self {
-        AnalysisSettings { bpm_min: 70.0, bpm_max: 180.0, do_grid: true, do_key: true, target_lufs: -10.0, dynamic: false, hp_mode: rb_hp::current_mode(), vocal: true, key_nn: false }
+        AnalysisSettings { bpm_min: 70.0, bpm_max: 180.0, do_grid: true, do_key: true, target_lufs: -10.0, dynamic: false, hp_mode: rb_hp::current_mode(), vocal: true, key_nn: false, key_pitch: false }
     }
 }
 
@@ -110,7 +113,7 @@ pub(crate) fn analyze_track(path: &str, s: &AnalysisSettings, saved: Option<Save
         r.vocal = crate::vocal_rb::analyse_file(path, Some(&dec));
     }
     if s.key_nn && s.do_key {
-        r.key_nn = crate::key_nn::detect_file(path, &dec);
+        r.key_nn = crate::key_nn::detect_with_pitch(path, &dec, s.key_pitch);
     }
     Ok(r)
 }
@@ -123,7 +126,7 @@ pub(crate) fn analyze_key_file(path: &str, s: &AnalysisSettings, supplied: Optio
         let conv = rb_reader::for_analysis(&orig);
         saved_grid_key(conv.as_ref().unwrap_or(&orig), supplied)
     };
-    let nn = if s.key_nn { crate::key_nn::detect_file(path, &orig) } else { None };
+    let nn = if s.key_nn { crate::key_nn::detect_with_pitch(path, &orig, s.key_pitch) } else { None };
     Ok((key, nn))
 }
 
@@ -149,15 +152,18 @@ fn analyze_pcm(orig: &Decoded, s: &AnalysisSettings, mp3: bool, saved: Option<Sa
     let saved = saved.filter(|prior| !prior.grid.is_empty());
     let supplied = saved.filter(|prior| !prior.search_first);
     wave.measured = rb_wave::measure(dec, mp3 && conv.is_none(), s.do_grid && supplied.is_none()).map(std::sync::Arc::new);
-    let (bpm, grid) = if let Some(prior) = supplied {
-        (if prior.bpm > 0. { prior.bpm } else { prior.grid.first_bpm() }, Some(prior.grid.clone()))
+    let rb_beat1::TempoAnalysis { bpm, grid, key_beats } = if let Some(prior) = supplied {
+        let bpm = if prior.bpm > 0. { prior.bpm } else { prior.grid.first_bpm() };
+        rb_beat1::TempoAnalysis::plain((bpm, Some(prior.grid.clone())))
     } else {
-        tempo_and_grid_for(dec, &mono, s)
+        fresh_tempo(dec, &mono, s)
     };
     let key = if !s.do_key {
         -1
     } else if supplied.is_some() || grid.is_none() {
         saved_grid_key(dec, saved.map(|prior| (prior.grid, prior.bpm)))
+    } else if let Some(windows) = key_beats {
+        crate::key::detect_key_beats(&dec.samples, dec.sr, bpm, &windows)
     } else {
         crate::key::detect_key_stereo(&dec.samples, dec.sr, bpm, grid.as_ref())
     };
@@ -171,21 +177,28 @@ fn analyze_pcm(orig: &Decoded, s: &AnalysisSettings, mp3: bool, saved: Option<Sa
 /// Tempo and grid exactly as `analyze_decoded` makes them (standard analysis, then the high
 /// precision pass when it is on). `mono` = `dec.mono()`.
 pub fn tempo_and_grid_for(dec: &Decoded, mono: &[f32], s: &AnalysisSettings) -> (f64, Option<BeatGrid>) {
-    let sr = dec.sr as f64;
-    let (bpm, grid) = match (s.do_grid, s.dynamic) {
-        (false, _) => (0.0, None),
-        (true, dynamic) => {
-            // rekordbox's own analyser (ported, `rb_beat1`); recordbox's estimator with
-            // PREPDECK_BEAT=own.
-            let rb = if own_beat_engine() { None } else { rb_beat1::tempo_and_grid(&dec.samples, dec.sr, dynamic, s.bpm_min, s.bpm_max) };
-            match rb {
-                Some(r) => r,
-                None if dynamic => dynamic::tempo_and_grid_dynamic(mono, sr, s.bpm_min, s.bpm_max),
-                None => tempo_and_grid(mono, sr, s.bpm_min, s.bpm_max),
-            }
-        }
+    fresh_tempo(dec, mono, s).playback()
+}
+
+fn fresh_tempo(dec: &Decoded, mono: &[f32], s: &AnalysisSettings) -> rb_beat1::TempoAnalysis {
+    use rb_beat1::TempoAnalysis;
+    if !s.do_grid {
+        return TempoAnalysis::plain((0., None));
+    }
+    let estimate = if own_beat_engine() {
+        None
+    } else {
+        rb_beat1::tempo_for_analysis(&dec.samples, dec.sr, s.dynamic, s.bpm_min, s.bpm_max)
     };
-    rb_hp::dispatch(dec, s, bpm, grid)
+    let base = estimate.unwrap_or_else(|| {
+        let sr = dec.sr as f64;
+        TempoAnalysis::plain(if s.dynamic {
+            dynamic::tempo_and_grid_dynamic(mono, sr, s.bpm_min, s.bpm_max)
+        } else {
+            tempo_and_grid(mono, sr, s.bpm_min, s.bpm_max)
+        })
+    });
+    rb_hp::dispatch(dec, s, base)
 }
 
 // ------------------------------------------------------------------------------------------

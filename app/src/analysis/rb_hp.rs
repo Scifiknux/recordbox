@@ -599,40 +599,40 @@ pub fn take_notes() -> Vec<String> {
 /// legacy input of rekordbox's high precision analysis and its grid replaces the standard one.
 /// Falls back to the standard grid (and says so on stderr) when rekordbox's models are missing
 /// or a part of the pipeline that is not ported is needed.
-pub fn dispatch(dec: &crate::audio::Decoded, s: &super::AnalysisSettings, bpm: f64, grid: Option<BeatGrid>) -> (f64, Option<BeatGrid>) {
+pub(super) fn dispatch(dec: &crate::audio::Decoded, s: &super::AnalysisSettings, base: super::rb_beat1::TempoAnalysis) -> super::rb_beat1::TempoAnalysis {
+    use super::rb_beat1::{fold_tempo, tempo_for_analysis, TempoAnalysis};
     let mode = job_mode(s);
     if mode == 0 {
-        return (bpm, grid);
+        return base;
     }
-    let Some((first, beat)) = grid.as_ref().and_then(|g| g.anchors.first()).map(|a| (a.time, a.beat)) else {
+    let Some((first, beat)) = base.grid.as_ref().and_then(|g| g.anchors.first()).map(|a| (a.time, a.beat)) else {
         note(NO_GRID);
-        return (bpm, grid);
+        return base;
     };
     if !available() {
         note(NO_MODELS);
-        return (bpm, grid);
+        return base;
     }
-    match analyze(dec, mode, (bpm, first, beat)) {
+    match analyze(dec, mode, (base.bpm, first, beat)) {
         Ok(o) => {
             // Tempo-change analysis bypasses the selected BPM range.
             if o.hendou {
-                return (o.bpm, Some(o.grid));
+                return TempoAnalysis::plain((o.bpm, Some(o.grid)));
             }
             let duration = super::analysed_frames(dec.frames()) as f64 / dec.sr as f64;
             let tempo = (o.bpm * 100.).round() as i32;
-            let (b, g) = super::rb_beat1::fold_tempo(o.grid, tempo, duration, s.bpm_min, s.bpm_max);
-            (b, Some(g))
+            fold_tempo(o.grid, tempo, duration, s.bpm_min, s.bpm_max)
         }
         Err(why) => {
             note(why);
             if is_tempo_fallback(why) {
                 // the tempo-change path hit a branch that is not built: the standard analysis in
                 // Dynamic mode is the nearest grid (recordbox's choice, not traced)
-                if let Some((b, Some(g))) = super::rb_beat1::tempo_and_grid(&dec.samples, dec.sr, true, s.bpm_min, s.bpm_max) {
-                    return (b, Some(g));
+                if let Some(result) = tempo_for_analysis(&dec.samples, dec.sr, true, s.bpm_min, s.bpm_max).filter(|v| v.grid.is_some()) {
+                    return result;
                 }
             }
-            (bpm, grid)
+            base
         }
     }
 }

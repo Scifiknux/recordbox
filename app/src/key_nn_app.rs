@@ -1,10 +1,9 @@
 //! Enhanced (beta) key analysis in the app: recordbox's own option, not part of rekordbox.
 //!
 //! Preferences > Analysis > Key Analysis chooses the detector: "rekordbox-compatible" (the
-//! default, rekordbox's detector as ported in `key.rs`) or "Enhanced (beta)" (`key_nn.rs`).
-//! With Enhanced on, every analysis runs both: the track shows the network's key, and both keys
-//! and the network's confidence are kept in the `key_nn` table, so switching back (or forth)
-//! swaps the keys without analysing again. A key the user chose, a key kept from a file tag,
+//! default), Enhanced (beta), or Enhanced with a 12-pitch check. The latter two
+//! use the same local model. Keep all the estimates from the last scan so
+//! switching to an available one never needs a new scan. A key the user chose, a key kept from a file tag,
 //! an imported key and a locked track are never swapped.
 //!
 //! The model is downloaded only when the user chooses Enhanced (no network use before). If the
@@ -24,13 +23,17 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct KeyNnPrefs {
-    /// 0 = rekordbox-compatible (default), 1 = Enhanced (beta).
+    /// 0 = rekordbox-compatible, 1 = Enhanced, 2 = Enhanced with pitch checks.
     pub mode: u8,
 }
 
 impl KeyNnPrefs {
     pub fn enhanced(&self) -> bool {
-        self.mode == 1
+        matches!(self.mode, 1 | 2)
+    }
+
+    pub fn pitch_check(&self) -> bool {
+        self.mode == 2
     }
 }
 
@@ -40,6 +43,7 @@ pub struct Stored {
     pub rb_key: i32,
     pub nn_key: i32,
     pub conf: f32,
+    pub pitch: Option<(i32, f32)>,
     /// The analysis set the track's key (false when a chosen, tag or locked key was kept): only
     /// then does switching the detector swap it.
     pub applied: bool,
@@ -70,27 +74,42 @@ impl Drop for KeyNnState {
     }
 }
 
-const MODES: [&str; 2] = ["rekordbox-compatible", "Enhanced (beta)"];
+const MODES: [&str; 3] = ["rekordbox-compatible", "Enhanced (beta)", "Enhanced · 12 pitches (beta)"];
 
-pub const TIP: &str = "Enhanced (beta) uses MusicalKeyCNN to estimate the key of a whole track. On 599 labelled GiantSteps Key tracks, Enhanced matched 67% of the labels and the rekordbox-compatible detector matched 60%.\n\nChoosing Enhanced downloads a 1.9 MB model from GitHub and verifies its checksum. Your music stays on this Mac. Use Track > Analyze Key to analyse existing tracks. When both estimates are available, switching detectors keeps manual, imported and locked keys intact.";
+pub const TIP: &str = "Enhanced listens for the key across the whole track. The 12-pitch option also checks the song in every key and combines the answers. It takes longer and leaves your audio untouched.\n\nOn 599 labelled tracks, the compatible setting matched 60%, Enhanced 67% and the 12-pitch check 68%.\n\nBoth Enhanced options use the same MusicalKeyCNN model. The first use downloads 1.9 MB from GitHub and verifies it. Your music stays on this Mac.\n\nSwitching uses existing results and keeps manual, imported and locked keys. Select tracks and use Track > Analyze Key to run a new check. This replaces unlocked keys on the selected tracks.";
 
 const CAUTION: Tc = tc(0xE04848, 0xC03030);
 
 /// Made when the first result is stored: a library that never used Enhanced has no such table.
 fn store_keys(db: &crate::db::Db, id: i64, s: Stored) -> rusqlite::Result<()> {
-    db.conn.execute_batch(
+    let tx = db.conn.unchecked_transaction()?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS key_nn(
             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
             rb_key INTEGER NOT NULL, nn_key INTEGER NOT NULL, conf REAL NOT NULL,
             applied INTEGER NOT NULL, model TEXT NOT NULL
         );",
     )?;
-    db.conn.execute(
+    // REPLACE removes any older pitch check through the foreign key.
+    // A regular Enhanced scan never inherits votes from a previous file.
+    tx.execute(
         "INSERT OR REPLACE INTO key_nn(track_id, rb_key, nn_key, conf, applied, model)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         rusqlite::params![id, s.rb_key, s.nn_key, s.conf as f64, s.applied, crate::key_nn::MODEL.id],
     )?;
-    Ok(())
+    if let Some((key, conf)) = s.pitch {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS key_nn_pitch(
+                track_id INTEGER PRIMARY KEY REFERENCES key_nn(track_id) ON DELETE CASCADE,
+                pitch_key INTEGER NOT NULL, confidence REAL NOT NULL
+            );",
+        )?;
+        tx.execute(
+            "INSERT INTO key_nn_pitch(track_id,pitch_key,confidence) VALUES(?1,?2,?3)",
+            rusqlite::params![id, key, conf as f64],
+        )?;
+    }
+    tx.commit()
 }
 
 fn read_keys(db: &crate::db::Db) -> rusqlite::Result<HashMap<i64, Stored>> {
@@ -102,7 +121,18 @@ fn read_keys(db: &crate::db::Db) -> rusqlite::Result<HashMap<i64, Stored>> {
     if !exists {
         return Ok(HashMap::new());
     }
-    let mut st = db.conn.prepare("SELECT track_id,rb_key,nn_key,conf,applied FROM key_nn WHERE model=?1")?;
+    let pitch: bool = db.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='key_nn_pitch')",
+        [],
+        |r| r.get(0),
+    )?;
+    let sql = if pitch {
+        "SELECT k.track_id,rb_key,nn_key,conf,applied,p.pitch_key,p.confidence
+         FROM key_nn k LEFT JOIN key_nn_pitch p ON k.track_id=p.track_id WHERE k.model=?1"
+    } else {
+        "SELECT track_id,rb_key,nn_key,conf,applied,NULL,NULL FROM key_nn WHERE model=?1"
+    };
+    let mut st = db.conn.prepare(sql)?;
     let rows = st.query_map([crate::key_nn::MODEL.id], |r| {
         Ok((
             r.get(0)?,
@@ -111,6 +141,7 @@ fn read_keys(db: &crate::db::Db) -> rusqlite::Result<HashMap<i64, Stored>> {
                 nn_key: r.get(2)?,
                 conf: r.get::<_, f64>(3)? as f32,
                 applied: r.get(4)?,
+                pitch: r.get::<_, Option<i32>>(5)?.zip(r.get::<_, Option<f32>>(6)?),
             },
         ))
     })?;
@@ -167,6 +198,7 @@ pub fn record(app: &mut App, id: i64, rb_key: i32, nn: crate::key_nn::NnKey, app
         rb_key,
         nn_key: nn.key,
         conf: nn.conf,
+        pitch: nn.pitch,
         applied,
     };
     match store_keys(&app.db, id, s) {
@@ -179,10 +211,13 @@ pub fn record(app: &mut App, id: i64, rb_key: i32, nn: crate::key_nn::NnKey, app
 
 /// The key an analysis result gives the track under the current preference.
 pub fn chosen_key(p: &KeyNnPrefs, rb_key: i32, nn: Option<crate::key_nn::NnKey>) -> i32 {
-    match nn {
-        Some(n) if p.enhanced() && (0..24).contains(&n.key) => n.key,
-        _ => rb_key,
+    let Some(n) = nn.filter(|_| p.enhanced()) else { return rb_key };
+    if p.pitch_check() {
+        if let Some((key, _)) = n.pitch.filter(|(k, _)| (0..24).contains(k)) {
+            return key;
+        }
     }
+    if (0..24).contains(&n.key) { n.key } else { rb_key }
 }
 
 /// Whether the analysis should run the network.
@@ -211,7 +246,7 @@ fn switch_db(db: &crate::db::Db, changes: &[(i64, i32, i32)], prefs: Option<&str
 }
 
 pub fn set_mode(app: &mut App, mode: u8) {
-    if mode > 1 || app.prefs.key_nn.mode == mode || !load(app) {
+    if mode as usize >= MODES.len() || app.prefs.key_nn.mode == mode || !load(app) {
         return;
     }
     let swaps: Vec<_> = app
@@ -275,14 +310,20 @@ pub fn set_mode(app: &mut App, mode: u8) {
 /// analysis set and that nobody changed since (not chosen by the user, not imported, not
 /// locked) is swapped.
 pub fn swap_target(t: &Track, s: &Stored, mode: u8) -> Option<i32> {
-    let (from, to) = if mode == 1 { (s.rb_key, s.nn_key) } else { (s.nn_key, s.rb_key) };
+    let to = match mode {
+        0 => s.rb_key,
+        1 => s.nn_key,
+        2 => s.pitch?.0,
+        _ => return None,
+    };
+    let from = t.key;
     ((0..24).contains(&from)
         && (0..24).contains(&to)
         && s.applied
         && !t.key_manual
         && !t.grid_locked
         && t.key_text.is_empty()
-        && t.key == from
+        && (from == s.rb_key || from == s.nn_key || s.pitch.is_some_and(|(k, _)| k == from))
         && from != to)
         .then_some(to)
 }
@@ -365,7 +406,7 @@ pub fn poll(app: &mut App) {
 /// Preferences > Analysis > Key Analysis: the detector row and its status line.
 pub fn prefs_rows(app: &mut App, ui: &mut Ui) {
     kit::separator(ui);
-    let cur = usize::from(app.prefs.key_nn.enhanced());
+    let cur = if app.prefs.key_nn.enhanced() { app.prefs.key_nn.mode as usize } else { 0 };
     let mut pick = None;
     kit::labeled(ui, "Key analysis", |ui| {
         kit::combo("keynn_mode", 250.0, MODES[cur], 14.0).show_ui(ui, |ui| {
@@ -386,9 +427,15 @@ pub fn prefs_rows(app: &mut App, ui: &mut Ui) {
     } else if let Some(e) = &app.keynn.error {
         Some((e.clone(), CAUTION))
     } else if app.prefs.key_nn.enhanced() && app.keynn.ready {
-        let n = app.keynn.stored.len();
+        let checked = app.prefs.key_nn.pitch_check();
+        let n = if checked { app.keynn.stored.values().filter(|s| s.pitch.is_some()).count() } else { app.keynn.stored.len() };
         let noun = if n == 1 { "track" } else { "tracks" };
-        Some((format!("{} ({} licence) is ready. {n} {noun} analysed.", m.name, m.licence), DIM))
+        let message = if checked {
+            format!("{n} {noun} checked at 12 pitches. Use Track > Analyze Key to check selected tracks.")
+        } else {
+            format!("{} ({} licence) is ready. {n} {noun} analysed.", m.name, m.licence)
+        };
+        Some((message, DIM))
     } else if app.prefs.key_nn.enhanced() {
         Some((
             format!("{} is unavailable. Keys stay rekordbox-compatible until the model is ready.", m.name),
@@ -416,16 +463,21 @@ pub fn key_tip(app: &App, t: &Track) -> Option<String> {
         return None;
     }
     let s = app.keynn.stored.get(&t.id)?;
-    if !s.applied || s.nn_key != t.key {
+    if !s.applied {
         return None;
     }
+    let (detector, score) = match s.pitch {
+        Some((k, conf)) if app.prefs.key_nn.pitch_check() && t.key == k => ("Enhanced · 12 pitches", conf),
+        _ if t.key == s.nn_key => ("Enhanced · single pass", s.conf),
+        _ => return None,
+    };
     let compatible = key_name(s.rb_key, app.prefs.key_alnum);
     let detail = if compatible.is_empty() {
         "The compatible detector could not estimate a key.".to_string()
     } else {
         format!("The compatible detector found {compatible}.")
     };
-    Some(format!("Enhanced (beta) confidence {:.0}%. {detail}", s.conf * 100.0))
+    Some(format!("{detector} · strength {:.0}%. {detail}", score * 100.0))
 }
 
 /// The Key cell's hover text (track list), when there is one; nothing is drawn.
@@ -445,7 +497,8 @@ mod tests {
 
     #[test]
     fn chosen_key_follows_the_preference() {
-        let nn = Some(NnKey { key: 7, conf: 0.9 });
+        let nn = Some(NnKey { key: 7, conf: 0.9, pitch: Some((14, 0.65)) });
+        assert_eq!(chosen_key(&KeyNnPrefs { mode: 2 }, 3, nn), 14);
         assert_eq!(chosen_key(&KeyNnPrefs { mode: 0 }, 3, nn), 3);
         assert_eq!(chosen_key(&KeyNnPrefs { mode: 1 }, 3, nn), 7);
         assert_eq!(
@@ -457,10 +510,45 @@ mod tests {
     }
 
     #[test]
+    fn pitch_check_round_trip_and_older_pairs_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pitch.db");
+        let db = crate::db::Db::open(&path).unwrap();
+        let track = Track { path: "test.wav".into(), key: 3, ..Default::default() };
+        let id = db.insert_track(&track).unwrap();
+        let ordinary = Stored { rb_key: 3, nn_key: 7, conf: 0.8, pitch: None, applied: true };
+        store_keys(&db, id, ordinary).unwrap();
+        assert_eq!(read_keys(&db).unwrap()[&id], ordinary);
+        assert_eq!(swap_target(&track, &ordinary, 2), None);
+        let triple = Stored { pitch: Some((14, 0.73)), ..ordinary };
+        store_keys(&db, id, triple).unwrap();
+        drop(db);
+        let db = crate::db::Db::open(&path).unwrap();
+        let after = read_keys(&db).unwrap()[&id];
+        assert_eq!(triple, after);
+        for from in [3, 7, 14] {
+            for (mode, to) in [(0, 3), (1, 7), (2, 14)] {
+                let t = Track { key: from, ..track.clone() };
+                assert_eq!(swap_target(&t, &after, mode), (from != to).then_some(to));
+                assert_eq!(swap_target(&Track { grid_locked: true, ..t.clone() }, &after, mode), None);
+                assert_eq!(swap_target(&Track { key_manual: true, ..t.clone() }, &after, mode), None);
+                assert_eq!(swap_target(&Track { key_text: "8A".into(), ..t }, &after, mode), None);
+            }
+        }
+        store_keys(&db, id, ordinary).unwrap();
+        assert_eq!(read_keys(&db).unwrap()[&id], ordinary);
+        store_keys(&db, id, triple).unwrap();
+        db.conn.execute("DELETE FROM key_nn WHERE track_id=?1", [id]).unwrap();
+        let left: i32 = db.conn.query_row("SELECT count(*) FROM key_nn_pitch", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn switching_swaps_only_keys_analysis_set() {
         let s = Stored {
             rb_key: 3,
             nn_key: 7,
+            pitch: None,
             conf: 0.8,
             applied: true,
         };
@@ -509,6 +597,7 @@ mod tests {
         let pair = Stored {
             rb_key: 3,
             nn_key: 7,
+            pitch: None,
             conf: 0.8,
             applied: true,
         };

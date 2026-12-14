@@ -335,6 +335,18 @@ pub(crate) fn key_grid(bpm: f64, grid: Option<&BeatGrid>, duration: f64) -> (f64
     (if bpm > 0.0 { bpm } else { g.first_bpm() }, beats)
 }
 
+/// The key job receives a whole number of hundredths multiplied by 0.01f.
+/// Imported XML may carry more digits. Discard those digits for the key
+/// vote only. One ULP protects existing hundredths on the round trip from
+/// integer to f64 and back (for example, 81.21 * 100 falls just below 8121).
+fn key_tempo(bpm: f64) -> f32 {
+    if !bpm.is_finite() || bpm <= 0.0 {
+        return 0.0;
+    }
+    let hundredths = (bpm * 100.0).next_up() as i32;
+    hundredths as f32 * 0.01
+}
+
 /// `trace_key` with the beat list given as rekordbox stores it (beat number, whole ms).
 pub fn trace_key_beats(left: Vec<f32>, right: Option<Vec<f32>>, sr: u32, bpm: f64, beats: &[key_rb::GridBeat]) -> key_rb::Trace {
     let frames = left.len();
@@ -344,7 +356,7 @@ pub fn trace_key_beats(left: Vec<f32>, right: Option<Vec<f32>>, sr: u32, bpm: f6
     }
     let (left, base) = to_base_rate(left, sr);
     let right = right.map(|r| to_base_rate(r, sr).0);
-    key_rb::analyze(&left, right.as_deref(), base, bpm as f32, beats)
+    key_rb::analyze(&left, right.as_deref(), base, key_tempo(bpm), beats)
 }
 
 /// Read one block of stereo PCM at a time. Allocating two full-length
@@ -371,7 +383,7 @@ fn stereo_key(samples: &[f32], sr: u32, bpm: f64, beats: &[key_rb::GridBeat], fl
     if !floats && matches!(sr, 44100 | 48000) {
         let (dec, audible) = read_blocks(samples, sr);
         if !audible { return -1; }
-        return from_traced(key_rb::analyze_decimated(&dec, samples.len()/2, sr, bpm as f32, beats).key);
+        return from_traced(key_rb::analyze_decimated(&dec, samples.len()/2, sr, key_tempo(bpm), beats).key);
     }
     // Only the diagnostic float input and unusual fallback sample rates need
     // planar conversion. Production analysis normally converts rates upstream.
@@ -475,6 +487,19 @@ mod tests {
         assert_eq!(from_traced(20), 3);
         assert_eq!(from_traced(24), -1);
         assert_eq!(from_traced(-1), -1);
+    }
+
+    #[test]
+    fn key_tempo_preserves_hundredths_and_discards_extra_xml_digits() {
+        for ticks in 0..=u16::MAX {
+            let expected = f32::from(ticks) * 0.01;
+            assert_eq!(key_tempo(f64::from(ticks) / 100.0), expected);
+            assert_eq!(key_tempo(f64::from(ticks) * 0.01), expected);
+        }
+        assert_eq!(key_tempo(141.004), 141.0);
+        assert_eq!(key_tempo(141.009), 141.0);
+        assert!(key_tempo(141.010) > 141.0);
+        assert_eq!(key_tempo(f64::NAN), 0.0);
     }
 
     #[test]

@@ -367,7 +367,7 @@ mod tests {
         let mut empty = Track { key: -1, ..track() };
         preserve_on_sync(&mut empty, &local, Some("8A"));
         assert_eq!(empty.key, local.key);
-        let pair = Stored { rb_key: 3, nn_key: 7, conf: 0.74, applied: true };
+        let pair = Stored { rb_key: 3, nn_key: 7, conf: 0.74, pitch: None, applied: true };
         let applied = Track { key: 7, ..track() };
         assert!(!backfill_spelling(&applied, &inbound, Some(&pair)));
         assert!(backfill_spelling(&applied, &inbound, None));

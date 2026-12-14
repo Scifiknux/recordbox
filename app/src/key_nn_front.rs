@@ -454,8 +454,18 @@ fn pairwise_sum(v: &[f32]) -> f32 {
 }
 
 fn plan() -> &'static Plan {
+    filterbank(false)
+}
+
+// Keep the original octave boundaries bit for bit. Moving the edges of
+// librosa's slices would change its 105 filters even in the unshifted view.
+pub const PITCH_MARGIN: usize = BPO / 2;
+
+fn filterbank(wide: bool) -> &'static Plan {
     static P: OnceLock<Plan> = OnceLock::new();
-    P.get_or_init(|| {
+    static WIDE: OnceLock<Plan> = OnceLock::new();
+    let cache = if wide { &WIDE } else { &P };
+    cache.get_or_init(|| {
         let freqs = frequencies();
         let alpha = relative_bandwidth(&freqs);
         let mut planner = FftPlanner::<f32>::new();
@@ -481,7 +491,32 @@ fn plan() -> &'static Plan {
                 signal += 1;
             }
         }
-        let inv_sqrt_len = freqs.iter().zip(&alpha).map(|(f, a)| 1.0 / ((1.0 / a) * SR as f64 / f).sqrt()).collect();
+        let mut inv_sqrt_len: Vec<f64> = freqs.iter().zip(&alpha).map(|(f, a)| 1.0 / ((1.0 / a) * SR as f64 / f).sqrt()).collect();
+        if wide {
+            for o in &mut octaves {
+                o.first_bin += PITCH_MARGIN;
+            }
+            // Twelve extra real filters per edge, two bins per semitone.
+            // Reuse the same audio at quarter rate for low notes and at
+            // full rate for high notes. The track length never changes.
+            let extra = PITCH_MARGIN as i32;
+            for (start, first_bin, signal) in [(-extra, 0, 2usize), (N_BINS as i32, N_BINS + PITCH_MARGIN, 0)] {
+                let edge: Vec<_> = (start..start + extra)
+                    .map(|j| FMIN * 2f64.powf(j as f64 / BPO as f64))
+                    .collect();
+                let alpha = relative_bandwidth(&edge);
+                let rate = SR as f64 / (1usize << signal) as f64;
+                let (n_fft, rows) = octave_basis(&edge, &alpha, rate, &mut planner);
+                octaves.push(Octave { signal, hop: HOP >> signal, n_fft, first_bin, rows });
+                let scales = edge.iter().zip(&alpha)
+                    .map(|(f, a)| 1.0 / ((1.0 / a) * SR as f64 / f).sqrt());
+                if start < 0 {
+                    inv_sqrt_len.splice(..0, scales);
+                } else {
+                    inv_sqrt_len.extend(scales);
+                }
+            }
+        }
         let halving: Vec<f32> = halving_filter().iter().map(|v| *v as f32).collect();
         let halving_spec = halving_spectrum(&halving);
         Plan {
@@ -497,10 +532,17 @@ fn plan() -> &'static Plan {
 /// log1p |CQT| of mono 44.1 kHz audio, bins × frames (row-major, `N_BINS` rows), with the last
 /// two frames dropped as the released code does. None when that leaves no frame.
 pub fn spectrogram(mono: &[f32]) -> Option<(Vec<f32>, usize)> {
+    spectrum(mono, plan())
+}
+
+pub fn pitch_spectrogram(mono: &[f32]) -> Option<(Vec<f32>, usize)> {
+    spectrum(mono, filterbank(true))
+}
+
+fn spectrum(mono: &[f32], p: &Plan) -> Option<(Vec<f32>, usize)> {
     if mono.is_empty() {
         return None;
     }
-    let p = plan();
     let n_signals = p.octaves.iter().map(|o| o.signal).max().unwrap_or(0) + 1;
     let mut signals: Vec<Vec<f32>> = Vec::with_capacity(n_signals);
     for s in 0..n_signals {
@@ -525,7 +567,7 @@ pub fn spectrogram(mono: &[f32]) -> Option<(Vec<f32>, usize)> {
         return None;
     }
     let t_out = cols - 2;
-    let mut out = vec![0f32; N_BINS * t_out];
+    let mut out = vec![0f32; p.inv_sqrt_len.len() * t_out];
     let mut planner = FftPlanner::<f32>::new();
     // Octaves on the same signal with the same frame size share one STFT.
     let mut done = vec![false; p.octaves.len()];

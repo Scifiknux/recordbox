@@ -117,7 +117,7 @@ const SETTINGS: &[(u8, &str, &str)] = &[
     (1, "Track Analysis", "BPM Range"),
     (1, "Track Analysis", "BPM / Grid"),
     (1, "Track Analysis", "KEY"),
-    (1, "Track Analysis", "Key analysis - Enhanced (beta)"),
+    (1, "Track Analysis", "Key analysis - Enhanced and 12 pitches (beta)"),
     (1, "Track Analysis", "Phrase"),
     (1, "Track Analysis", "Vocal"),
     (1, "Track Analysis", "Auto Analysis"),
@@ -1585,7 +1585,9 @@ mod tests {
         assert!(search_settings("WAVEFORM", ex).len() >= 5, "search ignores case");
         assert!(search_settings("zzzz", ex).is_empty());
         for mode in [Mode::Export, Mode::Performance] {
-            assert_eq!(search_settings("enhanced", mode), vec![(1, 0, "Key analysis - Enhanced (beta)".to_string())]);
+            let results = search_settings("enhanced", mode);
+            assert_eq!(results, vec![(1, 0, "Key analysis - Enhanced and 12 pitches (beta)".to_string())]);
+            assert_eq!(search_settings("12 pitches", mode), results);
         }
         // A page that exists only in Performance mode is found only there.
         assert!(search_settings("needle lock", ex).is_empty());

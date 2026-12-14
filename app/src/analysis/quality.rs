@@ -22,7 +22,9 @@ fn output(path: &Path) -> Result<BufWriter<std::fs::File>> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    Ok(BufWriter::new(opts.write(true).create_new(true).open(path)?))
+    Ok(BufWriter::new(
+        opts.write(true).create_new(true).open(path)?,
+    ))
 }
 
 fn beats(grid: Option<&BeatGrid>, duration: f64) -> Vec<(i64, i64, u8)> {
@@ -31,7 +33,10 @@ fn beats(grid: Option<&BeatGrid>, duration: f64) -> Vec<(i64, i64, u8)> {
     if let Some(rows) = g.current_list() {
         return rows.iter().map(|&(t, b, n)| beat(t, b, n)).collect();
     }
-    g.beats(duration).iter().map(|v| beat(v.time, v.bpm, v.beat)).collect()
+    g.beats(duration)
+        .iter()
+        .map(|v| beat(v.time, v.bpm, v.beat))
+        .collect()
 }
 
 /// Make a fresh snapshot using the normal importer. This is the only step that
@@ -48,7 +53,12 @@ fn collection_reference() -> Result<()> {
         let t = &row.xt.track;
         let grid = beats(row.xt.grid.as_ref(), t.duration);
         n_grid += usize::from(!grid.is_empty());
-        let cues: Vec<_> = row.xt.cues.iter().map(|c| (c.start, c.end, c.slot)).collect();
+        let cues: Vec<_> = row
+            .xt
+            .cues
+            .iter()
+            .map(|c| (c.start, c.end, c.slot))
+            .collect();
         let data = json!({
             "id": row.rb_id, "path": t.path, "size": t.file_size, "duration": t.duration,
             "sr": t.sample_rate, "key": key_alnum(t.key), "key_text": t.key_text,
@@ -58,7 +68,11 @@ fn collection_reference() -> Result<()> {
         sink.write_all(b"\n")?;
     }
     sink.flush()?;
-    println!("{} local tracks, {n_grid} grids, {} non-local rows", lib.tracks.len(), lib.not_local);
+    println!(
+        "{} local tracks, {n_grid} grids, {} non-local rows",
+        lib.tracks.len(),
+        lib.not_local
+    );
     Ok(())
 }
 
@@ -87,13 +101,15 @@ fn prediction(item: &Item, settings: &AnalysisSettings, digest: bool) -> Result<
     let (d, mp3) = crate::audio::decode_with_codec(&item.path)?;
     let mut result = analyze_pcm(&d, settings, mp3, None);
     if settings.key_nn {
-        result.key_nn = crate::key_nn::detect_file(&item.path, &d);
+        result.key_nn = crate::key_nn::detect_with_pitch(&item.path, &d, settings.key_pitch);
     }
     let notes = rb_hp::take_notes();
     Ok(json!({
         "id": item.id, "sr": d.sr, "frames": d.frames(), "duration": result.duration,
         "damaged": d.damaged, "truncated": d.truncated, "audio": digest.then(|| audio_id(&d)),
         "key": key_alnum(result.key), "enhanced": result.key_nn.map(|k| key_alnum(k.key)),
+        "pitch": result.key_nn.and_then(|k| k.pitch.map(|(key, _)| key_alnum(key))),
+        "pitch_strength": result.key_nn.and_then(|k| k.pitch.map(|(_, c)| c)),
         "confidence": result.key_nn.map(|k| k.conf), "bpm": result.bpm,
         "grid": beats(result.grid.as_ref(), result.duration), "notices": notes,
         "gain": result.gain_db, "peak": result.peak
@@ -108,14 +124,21 @@ fn collection_predictions() -> Result<()> {
     let inputs = BufReader::new(std::fs::File::open(argument("PREPDECK_QUALITY_LIST")?)?);
     let settings = AnalysisSettings {
         key_nn: std::env::var("PREPDECK_QUALITY_NN").as_deref() == Ok("1"),
+        key_pitch: std::env::var("PREPDECK_QUALITY_PITCH").as_deref() == Ok("1"),
         dynamic: rb_hp::current_mode() == rb_hp::MODE_DYNAMIC
             || std::env::var("PREPDECK_QUALITY_DYNAMIC").as_deref() == Ok("1"),
         vocal: false,
         ..Default::default()
     };
     let digest = std::env::var("PREPDECK_QUALITY_HASH").as_deref() == Ok("1");
-    ensure!(!settings.key_nn || crate::key_nn::model_ready(), "no local Enhanced key model");
-    ensure!(rb_hp::current_mode() == 0 || rb_hp::available(), "no local beat model");
+    ensure!(
+        !settings.key_nn || crate::key_nn::model_ready(),
+        "no local Enhanced key model"
+    );
+    ensure!(
+        rb_hp::current_mode() == 0 || rb_hp::available(),
+        "no local beat model"
+    );
     let mut sink = output(&argument("PREPDECK_QUALITY_OUT")?)?;
     let mut total = 0;
     for line in inputs.lines() {
@@ -127,6 +150,10 @@ fn collection_predictions() -> Result<()> {
         sink.flush()?;
         total += 1;
     }
-    println!("{total} rows, beat mode {}, enhanced {}", rb_hp::current_mode(), settings.key_nn);
+    println!(
+        "{total} rows, beat mode {}, enhanced {}",
+        rb_hp::current_mode(),
+        settings.key_nn
+    );
     Ok(())
 }

@@ -305,11 +305,16 @@ fn first_export_includes_the_key_measured_by_the_worker() {
 #[test]
 fn export_key_respects_the_detector_and_existing_keys() {
     let mut s = crate::analysis::AnalysisSettings { key_nn: true, ..Default::default() };
-    let nn = Some(crate::key_nn::NnKey { key: 13, conf: 0.84 });
+    let nn = Some(crate::key_nn::NnKey { key: 13, conf: 0.84, pitch: Some((14, 0.8)) });
     let blank = Track { key: -1, ..Default::default() };
     let mut t = blank.clone();
     fill_export_key(&mut t, &s, 8, nn);
     assert_eq!(t.key, 13);
+    let mut checked = blank.clone();
+    s.key_pitch = true;
+    fill_export_key(&mut checked, &s, 8, nn);
+    assert_eq!(checked.key, 14);
+    s.key_pitch = false;
     for mut t in [
         Track { key: 3, ..blank.clone() },
         Track { key_text: "custom".into(), ..blank.clone() },

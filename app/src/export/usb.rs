@@ -1243,7 +1243,8 @@ pub(super) fn fill_export_key(t: &mut Track, settings: &crate::analysis::Analysi
     if !settings.do_key || t.grid_locked || t.key_manual || t.key >= 0 || !t.key_text.trim().is_empty() {
         return;
     }
-    let prefs = crate::key_nn_app::KeyNnPrefs { mode: u8::from(settings.key_nn) };
+    let mode = if !settings.key_nn { 0 } else if settings.key_pitch { 2 } else { 1 };
+    let prefs = crate::key_nn_app::KeyNnPrefs { mode };
     let key = crate::key_nn_app::chosen_key(&prefs, rb, nn);
     if (0..24).contains(&key) {
         t.set_key(key);

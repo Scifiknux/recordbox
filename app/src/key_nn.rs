@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::key_nn_front as front;
+#[path = "key_pitch.rs"]
+mod pitch;
 
 /// One downloadable key model.
 pub struct KeyModel {
@@ -261,13 +263,11 @@ impl Net {
     fn forward(&self, x: Vec<f32>, h: usize, w: usize) -> (Vec<f32>, usize, usize) {
         let (mut x, mut h, mut w) = (x, h, w);
         for (i, c) in self.convs.iter().enumerate() {
-            x = conv_elu(c, &x, h, w);
-            // Max pooling (2 x 2, floor) after the 2nd, 4th and 6th convolutions.
-            if i == 1 || i == 3 || i == 5 {
-                let (p, ph, pw) = maxpool2(&x, c.cout, h, w);
-                x = p;
-                h = ph;
-                w = pw;
+            let pool = matches!(i, 1 | 3 | 5);
+            x = conv_elu(c, &x, h, w, pool);
+            if pool {
+                h /= 2;
+                w /= 2;
             }
         }
         (x, h, w)
@@ -283,7 +283,7 @@ fn elu(v: f32) -> f32 {
 }
 
 /// 'same' convolution (zero padding k / 2) as tiles of im2col . sgemm, plus bias and ELU.
-fn conv_elu(c: &Conv, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+fn conv_elu(c: &Conv, x: &[f32], h: usize, w: usize, pool: bool) -> Vec<f32> {
     let (k, p) = (c.k, c.k / 2);
     let kk = c.cin * k * k;
     let mut out = vec![0f32; c.cout * h * w];
@@ -300,6 +300,12 @@ fn conv_elu(c: &Conv, x: &[f32], h: usize, w: usize) -> Vec<f32> {
                 for kx in 0..k {
                     let row = (ci * k + ky) * k + kx;
                     let dst = &mut cols[row * ncol..(row + 1) * ncol];
+                    // Every row in a tile has the same horizontal padding.
+                    // The interior is a contiguous copy, including in the
+                    // common case where both margins are empty.
+                    let pad = p.saturating_sub(w0 + kx).min(n);
+                    let start = (w0 + kx).saturating_sub(p).min(w);
+                    let copied = (n - pad).min(w - start);
                     for y in 0..h {
                         let sy = y as isize + ky as isize - p as isize;
                         let d = &mut dst[y * n..(y + 1) * n];
@@ -308,10 +314,9 @@ fn conv_elu(c: &Conv, x: &[f32], h: usize, w: usize) -> Vec<f32> {
                             continue;
                         }
                         let src = &x[(ci * h + sy as usize) * w..(ci * h + sy as usize + 1) * w];
-                        for (t, v) in d.iter_mut().enumerate() {
-                            let sx = (w0 + t) as isize + kx as isize - p as isize;
-                            *v = if sx >= 0 && (sx as usize) < w { src[sx as usize] } else { 0.0 };
-                        }
+                        d[..pad].fill(0.);
+                        d[pad..pad+copied].copy_from_slice(&src[start..start+copied]);
+                        d[pad+copied..].fill(0.);
                     }
                 }
             }
@@ -322,30 +327,41 @@ fn conv_elu(c: &Conv, x: &[f32], h: usize, w: usize) -> Vec<f32> {
             for y in 0..h {
                 let src = &res[(o * h + y) * n..(o * h + y) * n + n];
                 let dst = &mut out[(o * h + y) * w + w0..(o * h + y) * w + w0 + n];
-                for (d, s) in dst.iter_mut().zip(src) {
-                    *d = elu(*s + b);
+                if pool {
+                    dst.copy_from_slice(src);
+                } else {
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        *d = elu(*s + b);
+                    }
                 }
             }
         }
         w0 += n;
     }
+    if pool {
+        pool_and_activate(&mut out, &c.b, h, w);
+    }
     out
 }
 
-fn maxpool2(x: &[f32], ch: usize, h: usize, w: usize) -> (Vec<f32>, usize, usize) {
+/// Bias addition and ELU are monotone, so only the maximum in each 2x2
+/// window needs the activation. Write behind the input cursor to avoid
+/// allocating a second map. Truncate odd dimensions as in the original.
+fn pool_and_activate(x: &mut Vec<f32>, bias: &[f32], h: usize, w: usize) {
     let (ph, pw) = (h / 2, w / 2);
-    let mut out = vec![0f32; ch * ph * pw];
-    for c in 0..ch {
+    let mut next = 0;
+    for (c, &b) in bias.iter().enumerate() {
         for y in 0..ph {
-            let r0 = &x[(c * h + 2 * y) * w..(c * h + 2 * y + 1) * w];
-            let r1 = &x[(c * h + 2 * y + 1) * w..(c * h + 2 * y + 2) * w];
-            let o = &mut out[(c * ph + y) * pw..(c * ph + y + 1) * pw];
-            for (t, v) in o.iter_mut().enumerate() {
-                *v = r0[2 * t].max(r0[2 * t + 1]).max(r1[2 * t]).max(r1[2 * t + 1]);
+            let row = (c * h + 2 * y) * w;
+            for t in 0..pw {
+                let i = row + 2 * t;
+                let v = x[i].max(x[i+1]).max(x[i+w]).max(x[i+w+1]);
+                x[next] = elu(v + b);
+                next += 1;
             }
         }
     }
-    (out, ph, pw)
+    x.truncate(next);
 }
 
 /// Several networks whose probabilities are averaged (an ensemble; one member for the released
@@ -458,6 +474,9 @@ pub struct NnKey {
     pub key: i32,
     /// Probability of that key (softmax of the mean logits).
     pub conf: f32,
+    /// Optional second opinion from 12 transpositions. Preserve the original
+    /// estimate too, so changing the preference is reversible without a scan.
+    pub pitch: Option<(i32, f32)>,
 }
 
 pub fn softmax(l: &[f64; N_KEYS]) -> [f64; N_KEYS] {
@@ -484,6 +503,7 @@ pub fn pick(p: &[f64; N_KEYS]) -> NnKey {
     NnKey {
         key: best as i32,
         conf: p[best] as f32,
+        pitch: None,
     }
 }
 
@@ -642,8 +662,15 @@ pub fn enhanced_mono(path: &str, dec: &crate::audio::Decoded) -> Vec<f32> {
 /// The Enhanced key for a file. Audio under 1.8 seconds leaves fewer than
 /// eight frames after trimming, so the compatible estimate stands.
 pub fn detect_file(path: &str, dec: &crate::audio::Decoded) -> Option<NnKey> {
+    detect_with_pitch(path, dec, false)
+}
+
+pub fn detect_with_pitch(path: &str, dec: &crate::audio::Decoded, check: bool) -> Option<NnKey> {
     let n = net()?;
     let mono = enhanced_mono(path, dec);
+    if check {
+        return pitch::detect(n, mono);
+    }
     let (spec, frames) = front::spectrogram(&mono)?;
     drop(mono);
     n.probabilities(&spec, frames).map(|p| pick(&p))
