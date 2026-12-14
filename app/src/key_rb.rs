@@ -1,7 +1,7 @@
 //! Key detection modelled on the reference application's analyser (see
 //! `checks/key-detector-trace.md` for the trace this follows).
 //!
-//! Signal path: left-weighted mono mix → 8th-order low-pass and ÷8 decimation (per one-second
+//! Signal path: left-weighted mono mix → 8th-order low-pass and ÷8 decimation (per two-second
 //! block) → percussive suppression in a 512-point STFT → reference-pitch search (434–446 Hz) →
 //! 72-bin constant-Q magnitudes (A0 … G#6, Hann, hop 2048) → 12 pitch-class energies → rank
 //! tables for major/minor candidates → the same analysis on every two-beat (or four/eight-beat)
@@ -48,12 +48,33 @@ fn dot2(x: &[f32], c: &[f32], s: &[f32]) -> (f32, f32) {
     let mut ac = [0f32; 16];
     let mut as_ = [0f32; 16];
     let chunks = n / 16;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: NEON is part of arm64 on Apple silicon. chunks only covers
+    // whole 16-float blocks shared by all inputs. Unaligned loads are OK.
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut re = [vdupq_n_f32(0.); 4];
+        let mut im = re;
+        for b in 0..chunks {
+            for j in 0..4 {
+                let k = b * 16 + 4 * j;
+                let data = vld1q_f32(x.as_ptr().add(k));
+                // Separate mul/add to preserve the original rounding.
+                re[j] = vaddq_f32(re[j], vmulq_f32(data, vld1q_f32(c.as_ptr().add(k))));
+                im[j] = vaddq_f32(im[j], vmulq_f32(data, vld1q_f32(s.as_ptr().add(k))));
+            }
+        }
+        for j in 0..4 {
+            vst1q_f32(ac.as_mut_ptr().add(4 * j), re[j]);
+            vst1q_f32(as_.as_mut_ptr().add(4 * j), im[j]);
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     for b in 0..chunks {
-        let o = b * 16;
-        let (xb, cb, sb) = (&x[o..o + 16], &c[o..o + 16], &s[o..o + 16]);
         for j in 0..16 {
-            ac[j] += cb[j] * xb[j];
-            as_[j] += sb[j] * xb[j];
+            let k = 16 * b + j;
+            ac[j] += c[k] * x[k];
+            as_[j] += s[k] * x[k];
         }
     }
     let fold = |a: &[f32; 16]| -> f32 {
@@ -71,51 +92,73 @@ fn dot2(x: &[f32], c: &[f32], s: &[f32]) -> (f32, f32) {
     (rc, rs)
 }
 
-/// Radix-2 FFT on separate real/imaginary arrays, not normalised; `inverse` flips the sign.
+/// Fixed-size, unnormalised, split-complex transform for the percussion
+/// filter. The same twiddles and addition order are used on both passes.
+const FFT_LEN: usize = 512;
+// Evaluate independent windows together, one lane per time step. Only
+// the envelope and overlap-add need to respect chronological order.
+const WINDOWS: usize = 16;
+type Frame = [f32; WINDOWS];
 struct Fft {
-    n: usize,
-    sin: Vec<f32>,
-    rev: Vec<usize>,
+    swaps: Vec<(usize, usize)>,
+    cos: [f32; FFT_LEN],
+    sin: [f32; FFT_LEN],
 }
 
 impl Fft {
-    fn new(n: usize) -> Fft {
-        let sin = (0..n + n / 4).map(|i| (2.0 * std::f64::consts::PI * i as f64 / n as f64).sin() as f32).collect();
-        let bits = n.trailing_zeros();
-        let rev = (0..n).map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (usize::BITS - bits) }).collect();
-        Fft { n, sin, rev }
+    fn new() -> Self {
+        let swaps = (0..FFT_LEN).filter_map(|i| {
+            let j = i.reverse_bits() >> (usize::BITS - FFT_LEN.trailing_zeros());
+            (i < j).then_some((i, j))
+        }).collect();
+        let mut table = Self { swaps, cos: [0.; FFT_LEN], sin: [0.; FFT_LEN] };
+        let sine = |i: usize| (2.0 * std::f64::consts::PI * i as f64 / FFT_LEN as f64).sin() as f32;
+        // Pack each stage contiguously so neighbouring bins can run together.
+        let mut half = 1;
+        while half < FFT_LEN {
+            let stride = FFT_LEN / (2 * half);
+            for k in 0..half {
+                table.cos[half + k] = sine(k * stride + FFT_LEN / 4);
+                table.sin[half + k] = sine(k * stride);
+            }
+            half *= 2;
+        }
+        table
     }
 
-    fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
-        let n = self.n;
-        for i in 0..n {
-            let j = self.rev[i];
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let quarter = n / 4;
-        let mut half = 1;
-        while half < n {
-            let span = 2 * half;
-            let stride = n / span;
-            for k in 0..half {
-                let c = self.sin[k * stride + quarter];
-                let s = self.sin[k * stride];
-                let mut i = k;
-                while i < n {
-                    let (xr, xi) = (re[i + half], im[i + half]);
-                    let (tr, ti) = if inverse { (xr * c - xi * s, xi * c + xr * s) } else { (xr * c + xi * s, xi * c - xr * s) };
-                    re[i + half] = re[i] - tr;
-                    re[i] += tr;
-                    im[i + half] = im[i] - ti;
-                    im[i] += ti;
-                    i += span;
+    #[inline(always)]
+    fn stage<const HALF: usize, const INVERSE: bool>(&self, re: &mut [Frame; FFT_LEN], im: &mut [Frame; FFT_LEN]) {
+        for base in (0..FFT_LEN).step_by(2 * HALF) {
+            for k in 0..HALF {
+                let c = self.cos[HALF + k];
+                let s = self.sin[HALF + k];
+                let i = base + k;
+                for lane in 0..WINDOWS {
+                    let (xr, xi) = (re[i + HALF][lane], im[i + HALF][lane]);
+                    let (tr, ti) = if INVERSE { (xr * c - xi * s, xi * c + xr * s) } else { (xr * c + xi * s, xi * c - xr * s) };
+                    re[i + HALF][lane] = re[i][lane] - tr;
+                    re[i][lane] += tr;
+                    im[i + HALF][lane] = im[i][lane] - ti;
+                    im[i][lane] += ti;
                 }
             }
-            half = span;
         }
+    }
+
+    fn run<const INVERSE: bool>(&self, re: &mut [Frame; FFT_LEN], im: &mut [Frame; FFT_LEN]) {
+        for &(i, j) in &self.swaps {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+        self.stage::<1, INVERSE>(re, im);
+        self.stage::<2, INVERSE>(re, im);
+        self.stage::<4, INVERSE>(re, im);
+        self.stage::<8, INVERSE>(re, im);
+        self.stage::<16, INVERSE>(re, im);
+        self.stage::<32, INVERSE>(re, im);
+        self.stage::<64, INVERSE>(re, im);
+        self.stage::<128, INVERSE>(re, im);
+        self.stage::<256, INVERSE>(re, im);
     }
 }
 
@@ -206,7 +249,7 @@ pub fn decimate(left: &[f32], right: Option<&[f32]>, sr: u32) -> Vec<f32> {
 /// lowest 20 bins to their slow envelope (kick drums), and resynthesises by overlap-add.
 pub fn cut_beats(x: &[f32], rate: f32) -> Vec<f32> {
     let n = x.len();
-    let nfft = 512usize;
+    let nfft = FFT_LEN;
     let half = nfft / 2;
     let hop = if rate * 30.0 <= n as f32 { 128usize } else { 64 };
     let mut out = vec![0f32; n];
@@ -236,83 +279,92 @@ pub fn cut_beats(x: &[f32], rate: f32) -> Vec<f32> {
         })
         .collect();
     let win = hann(nfft);
-    let fft = Fft::new(nfft);
-    let mut mag = vec![0f32; frames * half];
-    let mut sn = vec![0f32; frames * half];
-    let mut cs = vec![0f32; frames * half];
-    let mut re = vec![0f32; nfft];
-    let mut im = vec![0f32; nfft];
-    let mut sum = vec![0f32; half];
-    for f in 0..frames {
-        let o = f * hop;
-        for i in 0..nfft {
-            re[i] = win[i] * x[o + i];
-            im[i] = 0.0;
-        }
-        fft.run(&mut re, &mut im, false);
-        let m = &mut mag[f * half..(f + 1) * half];
-        for k in 0..half {
-            m[k] = (re[k] * re[k] + im[k] * im[k]).sqrt();
-            let r = re[k];
-            let (mut t, mut h) = (0f32, 1f32);
-            if r > 0.00000011921 || r < -0.00000011921 {
-                t = im[k] / r;
-                h = (t * t + 1.0).sqrt();
-            }
-            sn[f * half + k] = if r >= 0.0 { t } else { -t } / h;
-            cs[f * half + k] = if r < 0.0 { -1.0 } else { 1.0 } / h;
-        }
-        for k in 4..half {
-            let mut s = 0f32;
-            if hi[k] >= lo[k] {
-                for j in lo[k]..=hi[k] {
-                    s += m[j];
-                }
-            }
-            sum[k] = s;
-        }
-        for k in 4..half {
-            if m[k] < wgt[k] * sum[k] {
-                m[k] = 0.0;
-            }
-        }
-    }
-    // Lowest 20 bins: never above their one-pole smoothed envelope.
+    let fft = Fft::new();
+    // Only the lowest 20 bins have state across windows. Resynthesise
+    // within a batch, keeping only 16 windows of phase and magnitude
+    // instead of allocating three matrices the length of the track.
+    let mut re = [[0f32; WINDOWS]; FFT_LEN];
+    let mut im = [[0f32; WINDOWS]; FFT_LEN];
+    let mut mag = [[0f32; WINDOWS]; FFT_LEN / 2];
+    let mut sums = [[0f32; WINDOWS]; FFT_LEN / 2];
+    let mut env = [0f32; 20];
     let b = ((((nfft / hop) as f32 * 5.0) / rate) as f64 * -6.28318531).exp() as f32;
     let a = (1.0 - b as f64) as f32;
-    for k in 0..20 {
-        let mut acc = 0f32;
-        for f in 0..frames {
-            let y = acc + mag[f * half + k] * a;
-            acc = y * b;
-            if mag[f * half + k] > y {
-                mag[f * half + k] = y;
-            }
-        }
-    }
     let norm = 1.0 / (nfft as f32 * nfft as f32);
     let gain = hop as f32 * 2.6667;
-    for f in 0..frames {
-        for v in re.iter_mut() {
-            *v = 0.0;
-        }
-        for v in im.iter_mut() {
-            *v = 0.0;
-        }
-        for k in 0..half {
-            let m = mag[f * half + k];
-            let (r, i) = (cs[f * half + k] * m, sn[f * half + k] * m);
-            re[k] = r;
-            im[k] = i;
-            if k > 0 {
-                re[nfft - k] = r;
-                im[nfft - k] = -i;
+    for f in (0..frames).step_by(WINDOWS) {
+        let active = (frames - f).min(WINDOWS);
+        // Pad a short final batch with its last complete input. Only
+        // active lanes advance the envelope or add to the output.
+        let samples: [&[f32]; WINDOWS] = std::array::from_fn(|j| {
+            let o = (f + j.min(active - 1)) * hop;
+            &x[o..o + nfft]
+        });
+        for i in 0..nfft {
+            for j in 0..WINDOWS {
+                re[i][j] = win[i] * samples[j][i];
             }
         }
-        fft.run(&mut re, &mut im, true);
-        let o = f * hop;
-        for i in 0..nfft {
-            out[o + i] += ((gain * re[i]) * win[i]) * norm;
+        im.fill([0.; WINDOWS]);
+        fft.run::<false>(&mut re, &mut im);
+        for k in 0..half {
+            for j in 0..WINDOWS {
+                let (r, i) = (re[k][j], im[k][j]);
+                mag[k][j] = (r * r + i * i).sqrt();
+                let (mut t, mut h) = (0f32, 1f32);
+                if r > 0.00000011921 || r < -0.00000011921 {
+                    t = i / r;
+                    h = (t * t + 1.0).sqrt();
+                }
+                im[k][j] = if r >= 0.0 { t } else { -t } / h;
+                re[k][j] = if r < 0.0 { -1.0 } else { 1.0 } / h;
+            }
+        }
+        // Each lane sums its original bin neighbourhood left to right.
+        for k in 4..half {
+            let mut s = [0f32; WINDOWS];
+            for row in &mag[lo[k]..=hi[k]] {
+                for j in 0..WINDOWS {
+                    s[j] += row[j];
+                }
+            }
+            sums[k] = s;
+        }
+        for k in 4..half {
+            for j in 0..WINDOWS {
+                if mag[k][j] < wgt[k] * sums[k][j] {
+                    mag[k][j] = 0.0;
+                }
+            }
+        }
+        for k in 0..20 {
+            for m in &mut mag[k][..active] {
+                let y = env[k] + *m * a;
+                env[k] = y * b;
+                if *m > y {
+                    *m = y;
+                }
+            }
+        }
+        for k in 0..half {
+            for j in 0..WINDOWS {
+                re[k][j] *= mag[k][j];
+                im[k][j] *= mag[k][j];
+            }
+            if k > 0 {
+                re[nfft - k] = re[k];
+                im[nfft - k] = im[k].map(|v| -v);
+            }
+        }
+        re[half] = [0.; WINDOWS];
+        im[half] = [0.; WINDOWS];
+        fft.run::<true>(&mut re, &mut im);
+        for j in 0..active {
+            let o = (f + j) * hop;
+            let dest = &mut out[o..o + nfft];
+            for i in 0..nfft {
+                dest[i] += ((gain * re[i][j]) * win[i]) * norm;
+            }
         }
     }
     out
@@ -680,4 +732,57 @@ pub fn analyze_decimated(dec: &[f32], total: usize, sr: u32, bpm: f32, beats: &[
     tr.key = super::key_judge::judge(tr.whole, &segs, !beats.is_empty(), bpm);
     tr.segs = segs;
     tr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_kernel_products_keep_the_scalar_rounding_order() {
+        let samples = |n: usize, seed: u32| {
+            let mut state = seed;
+            (0..n).map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                state as i32 as f32 / 65536.0
+            }).collect::<Vec<_>>()
+        };
+        let x = samples(300, 29);
+        let c = samples(300, 37);
+        let s = samples(300, 41);
+        for n in 0..=256 {
+            // Includes unaligned starts, short kernels and every possible tail.
+            let x = &x[1..1 + n];
+            let scalar = |kernel: &[f32]| {
+                let mut a = [0f32; 16];
+                let stop = n / 16 * 16;
+                for i in 0..stop {
+                    a[i % 16] += kernel[i] * x[i];
+                }
+                let lane = |j: usize| a[j + 12] + (a[j + 8] + (a[j + 4] + a[j]));
+                let mut v = (lane(0) + lane(1)) + (lane(2) + lane(3));
+                for i in stop..n {
+                    v += kernel[i] * x[i];
+                }
+                v
+            };
+            assert_eq!(dot2(x, &c[2..], &s[3..]), (scalar(&c[2..]), scalar(&s[3..])));
+        }
+    }
+
+    #[test]
+    fn adding_a_window_preserves_earlier_overlap_and_ignores_padding() {
+        for (rate, hop, start) in [(5512.5, 64, 32), (6000., 128, 1440)] {
+            let end = FFT_LEN + hop * (start + WINDOWS + 1);
+            let x: Vec<f32> = (0..end).map(|i| (i as f32 * 0.04).sin() + (i % 23) as f32).collect();
+            let full = cut_beats(&x, rate);
+            assert!(full.iter().any(|v| v.abs() > 0.001));
+            for extra in 0..=WINDOWS {
+                let next = hop * (start + extra);
+                let shorter = cut_beats(&x[..next + FFT_LEN], rate);
+                assert_eq!(shorter[..next], full[..next]);
+                assert!(shorter[shorter.len() - hop..].iter().all(|v| *v == 0.));
+            }
+        }
+    }
 }

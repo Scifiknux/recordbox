@@ -11,6 +11,11 @@ fn asymmetric_colour_and_silent_columns_are_finite() {
         c = layers(&peaks, i, 101., false, false, Some(&mut blue));
         assert!(c.iter().all(|p| p.top.is_finite() && p.bottom.is_finite()));
         assert_eq!(c[0].edge[3], 255);
+        if i == 0 {
+            assert!(c[1..].iter().all(|p| p.top < p.bottom));
+            assert_eq!(c[1].edge, c[0].centre);
+            assert_eq!(c[2].edge, c[1].centre);
+        }
     }
 }
 
@@ -89,7 +94,12 @@ fn colour_against_original() {
                     let h = f32::from_le_bytes(take(4).try_into().unwrap());
                     let colour = take(4);
                     if !h.is_finite() {
-                        assert_eq!(layer.edge[3], 0);
+                        // Silent inner Blue layers have no drawable span.
+                        // Their colour still contributes to a grouped tile.
+                        assert!(mode == 0 && j > 0);
+                        assert!(layer.top.is_finite() && layer.bottom.is_finite());
+                        assert!(layer.top < layer.bottom);
+                        assert_eq!(col, colour, "case {n} col {i} layer {j}");
                         empty += 1;
                         continue;
                     }
@@ -111,6 +121,8 @@ fn colour_against_original() {
     }
     eprintln!("{n} views {ncols:?} columns, {count} visible vertices, {empty} empty, {peak_errs} peak errors, max span delta {max}, layer errors {errs:?}");
     assert_eq!(n, 270);
+    assert_eq!(empty, 23760);
+    assert_eq!(count, 1185480);
     assert_eq!(peak_errs, 0);
     assert_eq!(errs, [0, 0]);
 }
