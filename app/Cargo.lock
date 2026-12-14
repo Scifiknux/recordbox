@@ -4141,6 +4141,7 @@ dependencies = [
  "candle-metal-kernels",
  "candle-nn",
  "chrono",
+ "core-graphics",
  "cpal",
  "crossbeam-channel",
  "dirs",

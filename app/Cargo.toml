@@ -49,6 +49,8 @@ egui_extras = { version = "0.31.1", default-features = false, features = ["svg"]
 mp3lame-encoder = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Display-size resampling for the waveform strip. Already used by the window system.
+core-graphics = "0.23"
 candle-core = { version = "0.9", features = ["metal"] }
 candle-nn = { version = "0.9", features = ["metal"] }
 # The stem model's own Metal kernels (src/stems/metal_fast.rs) are built with the same Metal

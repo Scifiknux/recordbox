@@ -75,7 +75,12 @@ pub(crate) fn move_record(s: &mut crate::audio::PlayState, before: f64, t: f64, 
     let mut v = if step == 0.0 && behind.abs() < 0.003 {
         0.0
     } else {
-        let correction = 0.5 * (behind + lead * (2. / 3.)) / dt;
+        // The initial grab covers only half an interval, so the observed
+        // step alone underestimates the hand speed. Recover the other
+        // half within the same travel limit. Once moving, use only the
+        // phase error and a third of the lead to correct the speed.
+        let offset = if first { step.clamp(-0.012, 0.012) } else { lead / 3. };
+        let correction = (0.5 * behind + offset) / dt;
         (step / dt + correction.clamp(-2.0, 2.0)).clamp(-48.0, 48.0)
     };
     if let crate::deck::Jog::Speed(last) = s.dk.jog {

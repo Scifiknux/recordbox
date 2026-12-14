@@ -1968,6 +1968,45 @@ mod tests {
     }
 
     #[test]
+    fn waveform_first_block_keeps_up_after_a_delayed_grab() {
+        // A 9.3 ms recognition frame, then two screen updates inside
+        // the next audio interval. The grab starts halfway through a step.
+        for dir in [-1., 1.] {
+            let mut s = dc_deck(3 * SR as usize);
+            s.pos = SR as f64;
+            s.dk.jog = Jog::Touch;
+            let mut before = 1.;
+            for (n, dt) in [0.0093, 0.0083, 0.0060].into_iter().enumerate() {
+                let target = 1. + dir * (0.5 + n as f64) / 63.;
+                crate::wave_drag::move_record(&mut s, before, target, dt);
+                let diff = (target - s.pos / SR as f64).abs();
+                assert!(diff < 0.025, "display {n} is {diff} s from the audio");
+                if n == 0 {
+                    render_deck(&mut s, &mut [0.; 2 * 512], 2, 44100);
+                }
+                before = target;
+            }
+        }
+    }
+
+    #[test]
+    fn short_waveform_motion_is_audible_throughout_the_block() {
+        for dir in [-1., 1.] {
+            let mut s = ramp_deck(40000);
+            s.pos = 10000.;
+            s.dk.jog = Jog::Speed(dir * 4.);
+            s.dk.wave_left = dir * 160.;
+            let mut out = [0.; 512 * 2];
+            render_deck(&mut s, &mut out, 2, SR);
+            for (i, pair) in out.chunks_exact(2).enumerate() {
+                let expected = (10000. + dir * 160. * i as f64 / 512.) * 1e-5;
+                assert!((f64::from(pair[0]) - expected).abs() < 2e-6, "sample {i}");
+            }
+            assert!((s.pos - 10000. - dir * 160.).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn waveform_scratch_cannot_run_away_during_a_late_frame() {
         // The hand moves for one 120 Hz update. The next redraw is
         // delayed for ten audio buffers while the device keeps playing.

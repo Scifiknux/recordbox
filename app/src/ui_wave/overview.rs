@@ -5,6 +5,9 @@ use crate::theme::*;
 use crate::ui_kit::Bars;
 use eframe::egui::{Color32, ColorImage, Painter};
 
+#[cfg(target_os = "macos")]
+mod retina;
+
 fn treble(v: u8) -> f32 {
     (0.5 - 0.5 * ((v as i8 as f64 / 128.) * 3.14159265).cos()) as f32 * 128.
 }
@@ -140,6 +143,19 @@ fn paint(p: &Painter, src: Source<'_>, x0: f32, width: f32, base: f32, height: f
     }
     let mut hash = DefaultHasher::new();
     src.hash(&mut hash);
+    let y = base - height;
+    let rect = Rect::from_min_max(pos2(x0, y), pos2(x0 + width, base + height / 24.));
+    if !p.clip_rect().intersects(rect) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let size = {
+        let scale = p.ctx().pixels_per_point();
+        let pixels = (rect.max.to_vec2() * scale).round() - (rect.min.to_vec2() * scale).round();
+        let dims = [pixels.x as usize, pixels.y as usize];
+        dims.hash(&mut hash);
+        dims
+    };
     let key = hash.finish();
     let texture = CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -150,17 +166,20 @@ fn paint(p: &Painter, src: Source<'_>, x0: f32, width: f32, base: f32, height: f
             Source::Bands(src) => band_image(src),
             Source::Colour(src, mode) => colour_image(src, mode),
         };
-        let texture = p
-            .ctx()
-            .load_texture("overview", image, TextureOptions::LINEAR);
-        if cache.len() >= 16 {
+        #[cfg(target_os = "macos")]
+        let (image, options) = match retina::scaled(&image, size) {
+            Some(scaled) => (scaled, TextureOptions::NEAREST),
+            None => (image, TextureOptions::LINEAR),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let options = TextureOptions::LINEAR;
+        let texture = p.ctx().load_texture("overview", image, options);
+        if cache.len() >= 8 {
             drop(cache.remove(0));
         }
         cache.push((key, texture.clone()));
         texture
     });
-    let y = base - height;
-    let rect = Rect::from_min_max(pos2(x0, y), pos2(x0 + width, base + height / 24.));
     let mut left = rect;
     left.max.x = x0 + width * progress.clamp(0., 1.);
     let mut right = rect;
