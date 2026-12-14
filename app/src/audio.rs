@@ -88,6 +88,12 @@ pub fn mp3_timing_class(path: &str) -> Mp3Timing {
 
 /// Decode a whole file. The source file is only read.
 pub fn decode_file(path: &str) -> Result<Decoded> {
+    decode_with_codec(path).map(|(audio, _)| audio)
+}
+
+/// Return the detected MP3 flag with the full decode. The analyser needs
+/// the codec to reproduce the reader's last block, even for renamed files.
+pub(crate) fn decode_with_codec(path: &str) -> Result<(Decoded, bool)> {
     let file = std::fs::File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -110,6 +116,7 @@ pub fn decode_file(path: &str) -> Result<Decoded> {
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| anyhow!("no audio track"))?
         .clone();
+    let is_mp3 = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_MP3;
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
     let track_id = track.id;
     let mut sr = track.codec_params.sample_rate.unwrap_or(44100);
@@ -121,7 +128,7 @@ pub fn decode_file(path: &str) -> Result<Decoded> {
     }
     // MP3: decoded as rekordbox decodes it, with the mpg123 library it ships, when that is
     // installed and decodes the whole file cleanly (analysis/rb_reader.rs).
-    if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_MP3 && crate::analysis::rb_reader::use_rb_mp3() {
+    if is_mp3 && crate::analysis::rb_reader::use_rb_mp3() {
         if let Some((pcm, rate)) = crate::vocal_rb_mp3::decode_clean(path) {
             let frames = pcm.len() / 2;
             let declared_secs = declared_frames.map(|n| match time_base {
@@ -133,7 +140,7 @@ pub fn decode_file(path: &str) -> Result<Decoded> {
             });
             let truncated = declared_secs.map(|d| frames as f64 / rate.max(1) as f64 + 1.0 < d).unwrap_or(false);
             if frames > 0 {
-                return Ok(Decoded { sr: rate, samples: pcm.iter().map(|v| *v as f32 / 32768.0).collect(), raw_frames: frames, damaged: 0, truncated });
+                return Ok((Decoded { sr: rate, samples: pcm.iter().map(|v| *v as f32 / 32768.0).collect(), raw_frames: frames, damaged: 0, truncated }, is_mp3));
             }
         }
     }
@@ -142,7 +149,7 @@ pub fn decode_file(path: &str) -> Result<Decoded> {
     if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_AAC && crate::analysis::rb_reader::use_rb_aac(path) {
         if let Some((pcm, rate)) = crate::analysis::rb_reader::apple_aac::decode(path) {
             let frames = pcm.len() / 2;
-            return Ok(Decoded { sr: rate, samples: pcm.iter().map(|v| *v as f32 / 32768.0).collect(), raw_frames: frames, damaged: 0, truncated: false });
+            return Ok((Decoded { sr: rate, samples: pcm.iter().map(|v| *v as f32 / 32768.0).collect(), raw_frames: frames, damaged: 0, truncated: false }, is_mp3));
         }
     }
     let mut sbuf: Option<SampleBuffer<f32>> = None;
@@ -259,7 +266,7 @@ pub fn decode_file(path: &str) -> Result<Decoded> {
     if out.is_empty() {
         return Err(anyhow!("no audio decoded"));
     }
-    Ok(Decoded { sr, samples: out, raw_frames, damaged, truncated })
+    Ok((Decoded { sr, samples: out, raw_frames, damaged, truncated }, is_mp3))
 }
 
 /// Shared playback state read by the audio callback.

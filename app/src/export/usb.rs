@@ -1298,7 +1298,9 @@ pub fn run_export(mut req: ExportRequest, progress: &dyn Fn(Progress), cancel: &
         }
         let Some(et) = req.tracks.get_mut(&id) else { continue };
         progress(Progress::Step { done: i, total: n_needs, text: format!("Analyzing {}", et.track.display_title()) });
-        let r = crate::analysis::analyze_file(&et.track.path, &req.analysis).map_err(|e| e.to_string());
+        // A grid already travelling with this track is authoritative. When
+        // only the waveform is missing, analyse it in waveform-only mode.
+        let r = crate::analysis::analyze_with_grid(&et.track.path, &req.analysis, et.grid.as_ref()).map_err(|e| e.to_string());
         if let Ok(res) = &r {
             if et.grid.is_none() {
                 et.grid = res.grid.clone();
@@ -2741,7 +2743,7 @@ mod tests {
         let base = "/PIONEER/USBANLZ/P000/00000001/ANLZ0000";
         let dir = root.join(base.trim_start_matches('/')).parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
-        let w = Waveform { frames: vec![[10; 8]; 50] };
+        let w = Waveform { frames: vec![[10; 8]; 50], ..Default::default() };
         let cue = |start: f64| Cue { id: 0, track_id: 0, kind: CueKind::Hot, slot: 0, start, end: None, color: 0, comment: String::new(), active_loop: false };
         let write = |cues: &[Cue]| {
             let f = anlz::build("/Contents/a.mp3", &[], &w, cues, 0, 44100);

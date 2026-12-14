@@ -489,11 +489,15 @@ pub fn nearest_beat(beats: &[Beat], t: f64) -> Option<Beat> {
     best
 }
 
+mod wave;
+pub use wave::{BandWave, MeasuredWave};
+
 /// Waveform data per 1/150 s frame, linear levels of the full signal and three bands:
 /// bytes 0..4 = peak × 255 (full, low, mid, high), bytes 4..8 = RMS × 510.
 #[derive(Clone, Debug, Default)]
 pub struct Waveform {
     pub frames: Vec<[u8; 8]>,
+    pub measured: Option<std::sync::Arc<MeasuredWave>>,
 }
 pub const WAVE_FPS: f64 = 150.0;
 
@@ -502,13 +506,19 @@ const DISP_GAIN: [f32; 4] = [1.0, 1.0, 1.5, 2.6];
 
 impl Waveform {
     pub fn to_bytes(&self) -> Vec<u8> {
+        if let Some(w) = &self.measured {
+            return w.encode(&self.frames);
+        }
         let mut v = vec![2u8];
         v.extend(self.frames.iter().flat_map(|f| f.iter().copied()));
         v
     }
     pub fn from_bytes(b: &[u8]) -> Waveform {
+        if MeasuredWave::recognised(b) {
+            return MeasuredWave::decode(b).unwrap_or_default();
+        }
         if b.len() % 8 == 1 && b.first() == Some(&2) {
-            return Waveform { frames: b[1..].chunks_exact(8).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).collect() };
+            return Waveform { measured: None, frames: b[1..].chunks_exact(8).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).collect() };
         }
         // Older format (display levels only): approximate the linear values.
         let frames = b
@@ -523,7 +533,7 @@ impl Waveform {
                 f
             })
             .collect();
-        Waveform { frames }
+        Waveform { frames, measured: None }
     }
     /// Downsample to `n` columns (max of peaks, mean of RMS per bucket).
     pub fn columns(&self, n: usize) -> Vec<[u8; 8]> {

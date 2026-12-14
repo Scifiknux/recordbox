@@ -1,7 +1,7 @@
 //! Background work: analysis workers, file import, player loading and device export.
 
 use eframe::egui;
-use crate::analysis::{analyze_file, AnalysisResult, AnalysisSettings};
+use crate::analysis::{AnalysisResult, AnalysisSettings};
 use crate::audio::{decode_file, Decoded};
 use crate::model::Track;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -12,6 +12,7 @@ pub struct AnalysisJob {
     pub track_id: i64,
     pub path: String,
     pub settings: AnalysisSettings,
+    pub supplied: Option<crate::model::BeatGrid>,
 }
 
 pub struct AnalysisPool {
@@ -44,7 +45,7 @@ impl AnalysisPool {
                         let _ = rtx.send((job.track_id, Err("stopped".into())));
                         continue;
                     }
-                    let r = analyze_file(&job.path, &job.settings).map_err(|e| e.to_string());
+                    let r = crate::analysis::analyze_with_grid(&job.path, &job.settings, job.supplied.as_ref()).map_err(|e| e.to_string());
                     pending.fetch_sub(1, Ordering::Relaxed);
                     let _ = rtx.send((job.track_id, r));
                     ctx.request_repaint();

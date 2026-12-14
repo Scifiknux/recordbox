@@ -18,6 +18,7 @@ mod adjust;
 mod env;
 mod info;
 mod sensor;
+pub(super) mod preview;
 
 /// `peakss::BeatInfo` (24 bytes): one beat (candidate) of the list the stages pass on.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

@@ -220,6 +220,12 @@ fn reference_grid_follows_the_right_sample_into_the_collection() {
     for (i, b) in beats.iter().enumerate() {
         assert_eq!(grid.listed[i], (b.time, b.bpm, b.beat));
     }
+    assert!(pack_grid::for_analysis(&db, id, &first.url).is_some());
+    let mut edit = grid.clone();
+    edit.anchors[0].time += 0.050;
+    db.save_grid(id, &edit).unwrap();
+    assert!(pack_grid::for_analysis(&db, id, &first.url).is_none());
+    db.save_grid(id, &grid).unwrap();
     // An edit of this test-only WAV must not inherit the previous grid.
     std::fs::write(path, b"replacement").unwrap();
     assert!(pack_grid::for_path(&db.conn, &first.url).unwrap().is_none());

@@ -68,6 +68,13 @@ pub(crate) fn for_path(conn: &Connection, path: &str) -> rusqlite::Result<Option
     Ok(crate::db::grid::decode(&json))
 }
 
+/// A sample may have been modified or its grid edited since import.
+pub(crate) fn for_analysis(db: &Db, id: i64, path: &str) -> Option<BeatGrid> {
+    let supplied = for_path(&db.conn, path).ok()??;
+    let current = db.grid(id)?;
+    crate::app::grids_match(&supplied, &current).then_some(current)
+}
+
 /// Only for new collection entries. A re-import must never replace the
 /// owner's grid. Commit both rows before auto-analysis can start.
 pub(crate) fn insert_imported(db: &Db, mut t: Track) -> anyhow::Result<i64> {

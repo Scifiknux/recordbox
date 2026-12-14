@@ -64,6 +64,7 @@ fn pvbr(raw_samples: u64) -> Vec<u8> {
     section(b"PVBR", &0u32.to_be_bytes(), &body)
 }
 
+/// For old caches without measured waveforms only.
 /// Linear models from this app's band levels to each waveform channel of the original's
 /// files, fitted on 70 local tracks against the original's own analysis files.
 /// Features: [1, peak full, low, mid, high, rms full, low, mid, high, sqrt peak full, low, mid, high].
@@ -235,6 +236,26 @@ pub fn pqt2_fractions(sec: &[u8]) -> Vec<u16> {
     sec[56..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
 }
 
+/// Analysis always supplies the measured set for new tracks. Existing
+/// player or library sections still win, including on a cue-only rewrite.
+fn measured_section(w: &crate::model::MeasuredWave, tag: &str) -> Option<Vec<u8>> {
+    let columns = |tag, width: u32, flags: u32, body: &[u8]| {
+        let count = (body.len() / width as usize) as u32;
+        section(tag, [width, count, flags].map(u32::to_be_bytes).as_flattened(), body)
+    };
+    Some(match tag {
+        "PWAV" => section(b"PWAV", [400u32, 0x0001_0000].map(u32::to_be_bytes).as_flattened(), &w.blue),
+        "PWV2" => section(b"PWV2", [100u32, 0x0001_0000].map(u32::to_be_bytes).as_flattened(), &w.small),
+        "PWV3" => columns(b"PWV3", 1, 0x0096_0000, &w.blue_detail),
+        "PWV4" => columns(b"PWV4", 6, 0, w.rgb.as_flattened()),
+        "PWV5" => columns(b"PWV5", 2, 0x0096_0305, w.rgb_detail.as_flattened()),
+        "PWV6" => section(b"PWV6", [3u32, 1200].map(u32::to_be_bytes).as_flattened(), w.bands.1.as_flattened()),
+        "PWV7" => columns(b"PWV7", 3, 0x0096_0000, w.bands.0.as_flattened()),
+        "PWVC" => section(b"PWVC", &[0, 0], w.gain.map(u16::to_be_bytes).as_flattened()),
+        _ => return None,
+    })
+}
+
 fn pwav(w: &Waveform) -> Vec<u8> {
     let cols = w.columns(400);
     let body: Vec<u8> = cols
@@ -341,7 +362,7 @@ fn pwv7(frames: &[[u8; 8]]) -> Vec<u8> {
 }
 
 fn pwvc() -> Vec<u8> {
-    // Per-band display calibration; meaning not established, values from a real export.
+    // Compatibility gains for the old fitted model. New analyses calculate PWVC per track.
     section(b"PWVC", &[0, 0], &[0x00, 0x5b, 0x00, 0x8a, 0x01, 0x8c])
 }
 
@@ -746,7 +767,7 @@ pub fn build_with(usb_path: &str, beats: &[Beat], wave: &Waveform, cues: &[Cue],
     hot.sort_by_key(|c| c.slot);
     let mut mem: Vec<&Cue> = cues.iter().filter(|c| c.kind == CueKind::Memory).collect();
     mem.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
-    let frames = padded_frames(wave, raw_samples, sample_rate);
+    let frames = if wave.measured.is_some() { vec![] } else { padded_frames(wave, raw_samples, sample_rate) };
     let from_device = |tag: &str| -> Option<Vec<u8>> {
         if !AUDIO_TAGS.contains(&tag) {
             return None;
@@ -755,7 +776,9 @@ pub fn build_with(usb_path: &str, beats: &[Beat], wave: &Waveform, cues: &[Cue],
     };
     let take = |tag: &str| ov.and_then(|o| o.sections.get(tag).cloned()).or_else(|| from_device(tag));
     let take_grid = |tag: &str| ov.filter(|o| o.grid_same).and_then(|o| o.sections.get(tag).cloned());
-    let or = |tag: &str, f: &dyn Fn() -> Vec<u8>| take(tag).unwrap_or_else(f);
+    let or = |tag: &str, f: &dyn Fn() -> Vec<u8>| {
+        take(tag).or_else(|| wave.measured.as_deref().and_then(|w| measured_section(w, tag))).unwrap_or_else(f)
+    };
     let dat = vec![
         ppth(usb_path),
         // The trailing sample count is written for MP3 files only (rekordbox writes 0 for WAV:
@@ -870,7 +893,7 @@ mod tests {
     /// Unknown sections already on the drive survive a rewrite; audio sections are reused.
     #[test]
     fn rewrite_keeps_device_sections() {
-        let w = Waveform { frames: vec![[100, 80, 40, 20, 60, 50, 20, 10]; 1500] };
+        let w = Waveform { frames: vec![[100, 80, 40, 20, 60, 50, 20, 10]; 1500], ..Default::default() };
         let g = crate::model::BeatGrid::constant(0.1, 120.0, 1).beats(10.0);
         let first = build("/Contents/a.mp3", &g, &w, &[], 441_000, 44100);
         let dir = std::env::temp_dir().join(format!("recordbox_anlz_keep_{}", std::process::id()));
@@ -913,7 +936,7 @@ mod tests {
     /// Cues read back from built sections match what was written.
     #[test]
     fn cues_round_trip() {
-        let w = Waveform { frames: vec![[100, 80, 40, 20, 60, 50, 20, 10]; 100] };
+        let w = Waveform { frames: vec![[100, 80, 40, 20, 60, 50, 20, 10]; 100], ..Default::default() };
         let cues = vec![
             Cue { id: 1, track_id: 1, kind: CueKind::Hot, slot: 2, start: 1.234, end: Some(5.0), color: 9, comment: "Drop é".into(), active_loop: false },
             Cue { id: 2, track_id: 1, kind: CueKind::Memory, slot: -1, start: 2.5, end: None, color: 3, comment: String::new(), active_loop: false },
@@ -936,7 +959,7 @@ mod tests {
 
     #[test]
     fn validates_framing() {
-        let w = Waveform { frames: vec![[10; 8]; 50] };
+        let w = Waveform { frames: vec![[10; 8]; 50], ..Default::default() };
         let f = build("/a.mp3", &[], &w, &[], 0, 44100);
         assert!(validate(&f.dat).is_ok() && validate(&f.ext).is_ok() && validate(&f.ex2).is_ok());
         assert_eq!(parse_ppth(&ppth("/Contents/Ünï/a.mp3")).as_deref(), Some("/Contents/Ünï/a.mp3"));
@@ -957,7 +980,7 @@ mod tests {
     }
     #[test]
     fn sections_are_well_formed() {
-        let w = Waveform { frames: vec![[100, 80, 40, 20, 60, 50, 20, 10]; 1500] };
+        let w = Waveform { frames: vec![[100, 80, 40, 20, 60, 50, 20, 10]; 1500], ..Default::default() };
         let g = crate::model::BeatGrid::constant(0.1, 120.0, 1).beats(10.0);
         let cue = Cue { id: 1, track_id: 1, kind: CueKind::Hot, slot: 0, start: 1.0, end: None, color: 43, comment: "Drop".into(), active_loop: false };
         let mem = Cue { id: 2, track_id: 1, kind: CueKind::Memory, slot: -1, start: 2.0, end: Some(4.0), color: 3, comment: String::new(), active_loop: false };

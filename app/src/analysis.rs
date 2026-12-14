@@ -1,7 +1,7 @@
 //! Track analysis: waveform bands, tempo + beat grid, key and loudness.
-//! All algorithms are original DSP (see MECHANICS.md for the parameters).
+//! See the individual analysis modules for the reader, filter and model parameters.
 
-use crate::audio::{decode_file, Decoded};
+use crate::audio::Decoded;
 use crate::model::{BeatGrid, Waveform, WAVE_FPS};
 use anyhow::Result;
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -76,8 +76,14 @@ pub fn own_beat_engine() -> bool {
 }
 
 pub fn analyze_file(path: &str, s: &AnalysisSettings) -> Result<AnalysisResult> {
-    let dec = decode_file(path)?;
-    let mut r = analyze_decoded(&dec, &AnalysisSettings { vocal: false, ..s.clone() });
+    analyze_with_grid(path, s, None)
+}
+
+/// When a pack provides the grid, use it for the key and keep the
+/// independent waveform filters. No beat search runs in this mode.
+pub(crate) fn analyze_with_grid(path: &str, s: &AnalysisSettings, supplied: Option<&BeatGrid>) -> Result<AnalysisResult> {
+    let (dec, mp3) = crate::audio::decode_with_codec(path)?;
+    let mut r = analyze_pcm(&dec, &AnalysisSettings { vocal: false, ..s.clone() }, mp3, supplied);
     if s.vocal {
         r.vocal = crate::vocal_rb::analyse_file(path, Some(&dec));
     }
@@ -88,14 +94,24 @@ pub fn analyze_file(path: &str, s: &AnalysisSettings) -> Result<AnalysisResult> 
 }
 
 pub fn analyze_decoded(orig: &Decoded, s: &AnalysisSettings) -> AnalysisResult {
+    analyze_pcm(orig, s, false, None)
+}
+
+fn analyze_pcm(orig: &Decoded, s: &AnalysisSettings, mp3: bool, supplied: Option<&BeatGrid>) -> AnalysisResult {
     // Files at rates other than 44.1 / 48 kHz are analysed after rekordbox's own converter, as
     // rekordbox's reader delivers them (analysis/rb_reader.rs).
     let conv = rb_reader::for_analysis(orig);
     let dec = conv.as_ref().unwrap_or(orig);
     let mono = dec.mono();
     let sr = dec.sr as f64;
-    let wave = waveform(&mono, sr);
-    let (bpm, grid) = tempo_and_grid_for(dec, &mono, s);
+    let mut wave = waveform(&mono, sr);
+    let supplied = supplied.filter(|grid| !grid.is_empty());
+    wave.measured = rb_wave::measure(dec, mp3, s.do_grid && supplied.is_none()).map(std::sync::Arc::new);
+    let (bpm, grid) = if let Some(g) = supplied {
+        (g.first_bpm(), Some(g.clone()))
+    } else {
+        tempo_and_grid_for(dec, &mono, s)
+    };
     let key = if s.do_key { crate::key::detect_key_stereo(&dec.samples, dec.sr, bpm, grid.as_ref()) } else { -1 };
     let (lufs, peak) = loudness_and_peak(dec);
     // No measurement stays unavailable (NaN), never a usable 0 dB or an infinite gain.
@@ -217,7 +233,7 @@ pub fn waveform(mono: &[f32], sr: f64) -> Waveform {
             o
         })
         .collect();
-    Waveform { frames }
+    Waveform { frames, measured: None }
 }
 
 // ------------------------------------------------------------------------------------------

@@ -962,7 +962,7 @@ pub struct Deck {
     pub phrases_rx: Option<Receiver<(i64, Option<crate::phrase::Structure>)>>,
     /// rekordbox's own 3-band waveforms for this audio file (detail at 150 per second, and
     /// the 1200-column overview), when the track came from the rekordbox library.
-    pub rb_wave: Option<std::sync::Arc<(Vec<[u8; 3]>, Vec<[u8; 3]>)>>,
+    pub rb_wave: Option<crate::model::BandWave>,
     /// Vocal activity (rekordbox's PVDI, else Recordbox's): (seconds per entry, level 0–4).
     pub vocal: Option<std::sync::Arc<(f64, Vec<u8>)>>,
     pub vocal_rx: Option<Receiver<(i64, Option<Vec<u8>>)>>,
@@ -2482,7 +2482,7 @@ impl App {
     }
 
     /// rekordbox's PWV7 (detail) and PWV6 (overview) 3-band waveforms for an audio file.
-    fn rb_waveforms(&self, path: &str) -> Option<std::sync::Arc<(Vec<[u8; 3]>, Vec<[u8; 3]>)>> {
+    fn rb_waveforms(&self, path: &str) -> Option<crate::model::BandWave> {
         let map: HashMap<String, String> = self.db.setting("rb_anlz").and_then(|s| serde_json::from_str(&s).ok())?;
         let base = std::path::PathBuf::from(map.get(path)?);
         let sec = crate::export::anlz::read_sections(&base.with_extension("2EX"));
@@ -3269,7 +3269,8 @@ impl App {
             let path = t.path.clone();
             n += 1;
             submitted.push(*id);
-            self.pool.submit(AnalysisJob { track_id: *id, path, settings: s.clone() });
+            let supplied = crate::sampler_lib::pack_grid::for_analysis(&self.db, *id, &path);
+            self.pool.submit(AnalysisJob { track_id: *id, path, settings: s.clone(), supplied });
         }
         self.analysis_total += n;
         self.list_dirty = true;
@@ -3402,6 +3403,8 @@ impl App {
                     }
                 }
                 if self.deck.track == Some(id) {
+                    self.deck.rb_wave = self.track(id).and_then(|t| self.rb_waveforms(&t.path))
+                        .or_else(|| res.wave.measured.as_ref().map(|w| w.bands.clone()));
                     self.deck.wave = Some(res.wave);
                     if self.deck.audio.is_none() {
                         self.deck.duration = res.duration;
@@ -3518,7 +3521,9 @@ impl App {
         self.deck.track = Some(id);
         self.deck.duration = t.duration;
         self.deck.wave = self.db.wave(id);
-        self.deck.rb_wave = self.rb_waveforms(&t.path);
+        self.deck.rb_wave = self.rb_waveforms(&t.path).or_else(|| {
+            self.deck.wave.as_ref()?.measured.as_ref().map(|w| w.bands.clone())
+        });
         self.deck.vocal = self.rb_vocals(&t.path).or_else(|| self.db.vocal(id).map(|v| std::sync::Arc::new((crate::stems::VOCAL_HOP as f64 / 44100.0, v))));
         self.deck.cues = self.db.cues(id).unwrap_or_default();
         let g = self.db.grid(id).unwrap_or_default();

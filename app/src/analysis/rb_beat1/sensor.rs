@@ -87,20 +87,28 @@ pub(super) struct Biquad {
 }
 
 impl Biquad {
-    fn lowpass(f: f32, sr: f32, q: f32) -> Biquad {
+    pub(super) fn lowpass(f: f32, sr: f32, q: f32) -> Biquad {
         let (s, c) = sincos((f as f64) * TWO_PI / (sr as f64));
         let alpha = s / ((q as f64) + (q as f64));
         let n = 1.0 / (alpha + 1.0);
         let b0 = (-c).mul_add(0.5, 0.5) * n;
         Biquad { b0, b1: (-c).mul_add(n, n), b2: b0, a1: (c * -2.0) * n, a2: (-alpha).mul_add(n, n), ..Default::default() }
     }
-    fn highpass(f: f32, sr: f32, q: f32) -> Biquad {
+    pub(super) fn highpass(f: f32, sr: f32, q: f32) -> Biquad {
         let (s, c) = sincos((f as f64) * TWO_PI / (sr as f64));
         let alpha = s / ((q as f64) + (q as f64));
         let n = 1.0 / (alpha + 1.0);
         let b0 = c.mul_add(0.5, 0.5) * n;
         Biquad { b0, b1: -(c + 1.0) * n, b2: b0, a1: (c * -2.0) * n, a2: (-alpha).mul_add(n, n), ..Default::default() }
     }
+    /// The preview uses Q at 150 Hz, while the tempo sensor uses bandwidth.
+    pub(super) fn bandpass_q(f: f32, sr: f32, q: f32) -> Biquad {
+        let (s, c) = sincos((f as f64) * TWO_PI / (sr as f64));
+        let alpha = s / ((q + q) as f64);
+        let n = 1.0 / (alpha + 1.0);
+        Biquad { b0: alpha * n, b2: -alpha * n, a1: c * -2.0 * n, a2: (-alpha).mul_add(n, n), ..Default::default() }
+    }
+
     /// `createBandPathFilterW`: band-pass with the bandwidth in octaves.
     fn bandpass_w(f: f32, sr: f32, bw: f32) -> Biquad {
         let w = (f as f64) * TWO_PI / (sr as f64);
