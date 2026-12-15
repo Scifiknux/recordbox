@@ -37,6 +37,8 @@ struct Playlist: Identifiable, Codable, Hashable {
 struct Library: Codable, Equatable {
     var tracks: [Track] = []
     var playlists: [Playlist] = []
+    // Optional for backward-compatible decoding of the 0.1 library.
+    var syncStates: [SyncState]?
 
     mutating func addPlaylist(_ name: String) -> UUID? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -35,6 +35,16 @@ import UniformTypeIdentifiers
         } catch { self.error = "Could not save: \(error.localizedDescription)" }
     }
 
+    func applyDesktopSnapshot(_ snapshot: SyncManifest) throws -> SyncReport {
+        guard ready, !importing else { throw CocoaError(.fileWriteUnknown) }
+        var next = library
+        let report = try next.pull(snapshot)
+        // Persist data and merge baseline in one atomic replacement.
+        try JSONEncoder().encode(next).write(to: file, options: .atomic)
+        library = next
+        return report
+    }
+
     func addExamples() { change { $0.merge(.example) } }
     func audioURL(_ track: Track) -> URL? {
         guard let name = track.localFile, name == URL(fileURLWithPath: name).lastPathComponent else { return nil }

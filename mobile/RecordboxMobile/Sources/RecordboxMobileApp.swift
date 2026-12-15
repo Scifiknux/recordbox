@@ -48,6 +48,7 @@ private struct XMLDocument: FileDocument {
     @Published var trackEditor: Track?
     @Published var addTracksID: UUID?
     @Published var importOpen = false
+    @Published var syncOpen = false
     @Published var attachTrackID: UUID?
     @Published var exportOpen = false
     @Published var exportDocument = XMLDocument(data: Data())
@@ -109,6 +110,7 @@ struct WorkspaceView: View {
                     } label: { Label("New Playlist", systemImage: "plus.circle") }
                 } header: { Text("Playlists") }
                 Section {
+                    Button { ui.syncOpen = true } label: { Label("Desktop Sync", systemImage: "arrow.triangle.2.circlepath") }
                     Button { ui.attachTrackID = nil; ui.importOpen = true } label: { Label("Import files", systemImage: "square.and.arrow.down") }
                     if store.library.tracks.isEmpty { Button("Load example tracks", systemImage: "sparkles") { store.addExamples() } }
                 }
@@ -127,7 +129,12 @@ struct WorkspaceView: View {
                             Label(ui.search.isEmpty ? "No Tracks" : "No Matches", systemImage: ui.search.isEmpty ? "music.note" : "magnifyingglass")
                         } description: {
                             Text(ui.search.isEmpty ? "Import your collection or audio files to start preparing a set." : "Try a different track, artist, key or BPM.")
-                        } actions: { if ui.search.isEmpty { Button("Import Files") { ui.attachTrackID = nil; ui.importOpen = true }.buttonStyle(.borderedProminent) } }
+                        } actions: {
+                            if ui.search.isEmpty {
+                                Button("Sync Desktop") { ui.syncOpen = true }.buttonStyle(.borderedProminent)
+                                Button("Import Files") { ui.attachTrackID = nil; ui.importOpen = true }.buttonStyle(.bordered)
+                            }
+                        }
                     } else { tracksList }
                     if let current = player.track {
                         HStack {
@@ -152,6 +159,7 @@ struct WorkspaceView: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
                             Picker("Sort", selection: $ui.sort) { ForEach(WorkspaceState.Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+                            Button("Desktop Sync", systemImage: "arrow.triangle.2.circlepath") { ui.syncOpen = true }
                             Button("Import files", systemImage: "square.and.arrow.down") { ui.attachTrackID = nil; ui.importOpen = true }
                             if let playlist {
                                 Button("Add tracks", systemImage: "plus") { ui.addTracksID = playlist.id }
@@ -205,6 +213,7 @@ struct WorkspaceView: View {
         .alert("Recordbox", isPresented: Binding(get: { store.error != nil || player.error != nil }, set: { if !$0 { store.error = nil; player.error = nil } })) {
             Button("OK") { store.error = nil; player.error = nil }
         } message: { Text(store.error ?? player.error ?? "") }
+        .sheet(isPresented: $ui.syncOpen) { DesktopSyncView() }
         .sheet(item: $ui.trackEditor) { track in TrackEditor(track: track) }
         .sheet(isPresented: Binding(get: { ui.addTracksID != nil }, set: { if !$0 { ui.addTracksID = nil } })) {
             if let id = ui.addTracksID { TrackPicker(playlistID: id) }
