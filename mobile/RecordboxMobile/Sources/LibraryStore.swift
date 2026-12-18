@@ -664,7 +664,7 @@ import CryptoKit
                         let conversion=origins[path]
                         let identity=try await runUSBWorker(priority:.utility) {
                             var cache=AudioIdentityCache(file:identityFile);let value=try cache.identity(url,hash:hash)
-                            let original=conversion.flatMap { cache.originalForConverted(hash:$0.exportSHA256,payload:value) }
+                            let original=conversion.flatMap { cache.originalForConverted(hash:$0.exportSHA256,source:$0.sourceSHA256,payload:value) }
                             try cache.save();return (value,original)
                         }
                         payload=identity.0
@@ -1584,7 +1584,7 @@ extension LibraryStore {
                     let origin=origins[path].flatMap { $0.exportSHA256==hash ? $0.sourceSHA256 : nil }
                     var candidates=(locals[hash] ?? [])+(origin.flatMap { locals[$0] } ?? [])
                     if candidates.isEmpty,let payload=try identityCache.identity(url,hash:hash) {
-                        if let conversion=origins[path],let original=identityCache.originalForConverted(hash:conversion.exportSHA256,payload:payload) { candidates=locals[original] ?? [] }
+                        if let conversion=origins[path],let original=identityCache.originalForConverted(hash:conversion.exportSHA256,source:conversion.sourceSHA256,payload:payload) { candidates=locals[original] ?? [] }
                         if candidates.isEmpty { candidates=payloadLocals[payload] ?? [] }
                     }
                     let localMatch=AudioIdentityCache.preferred(candidates)

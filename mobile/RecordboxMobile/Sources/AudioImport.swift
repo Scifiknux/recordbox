@@ -174,13 +174,16 @@ struct AudioIdentityCache {
     mutating func recordConversions(_ manifest:ExperimentalUSBWriter.Manifest,under stage:URL) throws {
         for conversion in manifest.conversions ?? [] {
             let url=try DeviceLibrary.resolve(conversion.path,under:stage)
-            if try identity(url,hash:conversion.exportSHA256) != nil { values["origin|"+conversion.exportSHA256]=conversion.sourceSHA256 }
+            if try identity(url,hash:conversion.exportSHA256) != nil { values["origin2|"+conversion.exportSHA256+"|"+conversion.sourceSHA256]="verified" }
         }
     }
     func knownIdentity(hash:String) -> String? { values[hash] }
-    func originalForConverted(hash:String,payload:String?) -> String? {
+    func originalForConverted(hash:String,source:String,payload:String?) -> String? {
         guard let payload,values[hash]==payload else { return nil }
-        return values["origin|"+hash]
+        // Distinct float masters can quantize to identical exported bytes.
+        // Preserve every verified origin instead of letting the last one win.
+        guard values["origin2|"+hash+"|"+source]=="verified" || values["origin|"+hash]==source else { return nil }
+        return source
     }
     func save() throws { try JSONEncoder().encode(values).write(to:file,options:.atomic) }
     static func preferred(_ tracks:[Track]) -> Track? {

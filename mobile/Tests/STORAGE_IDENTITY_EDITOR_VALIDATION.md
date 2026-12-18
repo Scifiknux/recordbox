@@ -134,3 +134,11 @@ retains audio. Existing unreferenced audio and unverified duplicates are not
 mass-deleted by temporary maintenance. Tests cover shared-reference preservation,
 actual last-reference removal, retagged normalized 24-bit export → original float
 source matching, and no redundant rewrite after accepting metadata-only changes.
+
+The conversion-origin registry preserves multiple verified source hashes for an
+identical exported payload, since distinct float masters can quantize to the same
+24-bit bytes. Metadata matching requires the declared original to be one of those
+locally verified origins; a last-writer-wins cache cannot redirect the import to
+another source. Regression assertions cover both this collision and rejection of
+an unknown original hash, while retaining compatibility with an exact matching
+legacy single-origin record.

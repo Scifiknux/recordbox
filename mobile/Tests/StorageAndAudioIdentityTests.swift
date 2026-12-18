@@ -101,6 +101,18 @@ import AVFoundation
         let convertedUSB=root.appendingPathComponent("ConvertedUSB");try fm.createDirectory(at:convertedUSB,withIntermediateDirectories:true)
         await floatStore.openUSB(convertedUSB,automaticOutbound:false)
         await floatStore.prepareExperimentalExport(profile);precondition(floatStore.error==nil)
+        let floatStage=floatStore.experimentalStage!
+        let floatManifest=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:Data(contentsOf:floatStage.appendingPathComponent("Recordbox-Experimental-Export.json")))
+        let origin=floatManifest.conversions![0]
+        var registry=AudioIdentityCache(file:floatPhone.appendingPathComponent("audio-identities.json"))
+        var colliding=floatManifest
+        var alternate=origin;alternate.sourceSHA256=String(repeating:"f",count:64)
+        colliding.conversions=[alternate]
+        try registry.recordConversions(colliding,under:floatStage)
+        let exportedIdentity=registry.knownIdentity(hash:origin.exportSHA256)
+        precondition(registry.originalForConverted(hash:origin.exportSHA256,source:origin.sourceSHA256,payload:exportedIdentity)==origin.sourceSHA256,"Another master with identical exported bytes must not replace this origin")
+        precondition(registry.originalForConverted(hash:origin.exportSHA256,source:String(repeating:"a",count:64),payload:exportedIdentity)==nil,"Unknown origin metadata must not identify a library track")
+        try registry.save()
         await floatStore.publishExperimentalExport(to:convertedUSB);precondition(floatStore.error==nil)
         let convertedLibrary=try OneLibrary.read(Data(contentsOf:convertedUSB.appendingPathComponent("PIONEER/rekordbox/exportLibrary.db")))
         let convertedFile=convertedUSB.appendingPathComponent(convertedLibrary.tracks[0].usbRelativePath!)
