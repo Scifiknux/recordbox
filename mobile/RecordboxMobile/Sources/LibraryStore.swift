@@ -7,7 +7,7 @@ import CryptoKit
 
 @MainActor final class LibraryStore: ObservableObject {
     @Published private(set) var library = Library()
-    @Published var error: String?
+    @Published var error: String? { didSet { persistOperationStatus(force:true) } }
     @Published private(set) var importing = false
     @Published private(set) var usbName: String?
     @Published private(set) var usbHasOneLibrary = false
@@ -16,15 +16,18 @@ import CryptoKit
     @Published private(set) var transferProgress = "" {
         didSet {
             if transferProgress.isEmpty { transferFraction=0 }
-            guard ready, transferProgress.isEmpty || Date().timeIntervalSince(lastProgressWrite) >= 1 else { return }
-            lastProgressWrite = Date()
-            struct Status: Encodable { var date: Date; var phase: String; var busy: Bool; var progress: Double }
-            if let data = try? JSONEncoder().encode(Status(date:Date(),phase:transferProgress,busy:importing,progress:transferFraction)) {
-                try? data.write(to:root.appendingPathComponent("usb-operation-status.json"),options:.atomic)
-            }
+            persistOperationStatus(force:transferProgress.isEmpty)
         }
     }
     private var lastProgressWrite = Date.distantPast
+    var usbOperationActive:Bool { importing || pairedSyncRunning }
+    private func persistOperationStatus(force:Bool) {
+        guard ready,force || Date().timeIntervalSince(lastProgressWrite)>=1 else { return }
+        lastProgressWrite=Date()
+        struct Status:Encodable { var date:Date;var phase:String;var busy:Bool;var progress:Double;var error:String? }
+        let status=Status(date:Date(),phase:transferProgress,busy:usbOperationActive,progress:transferFraction,error:error)
+        if let data=try? JSONEncoder().encode(status) { try? data.write(to:root.appendingPathComponent("usb-operation-status.json"),options:.atomic) }
+    }
     var phoneTracks: [Track] { library.tracks }
     @Published var notice: String?
     @Published private(set) var experimentalStage: URL?
@@ -42,7 +45,7 @@ import CryptoKit
     private var usbWorkers:[UUID:()->Void]=[:]
     private var manuallyDisconnected=false
     private var pairedSyncTask:Task<Void,Never>?
-    private var pairedSyncRunning=false
+    @Published private var pairedSyncRunning=false { didSet { persistOperationStatus(force:true) } }
     private var localStorageMaintained=false
     var connectedUSBIdentity:String? { usbDriveIdentity }
     var canForgetUSB:Bool { usbDriveIdentity != nil || FileManager.default.fileExists(atPath:root.appendingPathComponent("remembered-usb.json").path) }
@@ -488,13 +491,16 @@ import CryptoKit
             var manifest=try await withTaskCancellationHandler(operation:{ try await worker.value },onCancel:{ worker.cancel() })
             manifest.sourceFingerprint=fingerprint
             try JSONEncoder().encode(manifest).write(to:stage.appendingPathComponent("Recordbox-Experimental-Export.json"),options:.atomic)
+            let localRoot=root,retained=stage,names=Set(library.tracks.compactMap(\.hardwareWaveformFile))
+            try await runUSBWorker(priority:.utility) {
+                try MobileStorageMaintenance.prune(root:localRoot,keeping:retained,waveforms:names)
+                try ExperimentalUSBWriter.require(FileManager.default.fileExists(atPath:retained.appendingPathComponent("Recordbox-Experimental-Export.json").path),"Active export disappeared during cache cleanup")
+            }
             try stage.lastPathComponent.write(to:root.appendingPathComponent("last-experimental-export.txt"),atomically:true,encoding:.utf8)
             experimentalStage=stage;experimentalSummary="\(manifest.tracks) tracks · \(manifest.playlists) playlists"
             experimentalWarnings=manifest.warnings ?? []
             experimentalConversions=manifest.conversions ?? []
             try JSONEncoder().encode(experimentalConversions).write(to:root.appendingPathComponent("last-export-audio-adjustments.json"),options:.atomic)
-            let localRoot=root,retained=stage,names=Set(library.tracks.compactMap(\.hardwareWaveformFile))
-            try await runUSBWorker(priority:.utility) { try MobileStorageMaintenance.prune(root:localRoot,keeping:retained,waveforms:names) }
             notice=isUSBPaired ? nil : "Ready to sync." + (experimentalWarnings.isEmpty ? "" : " \(experimentalWarnings.count) artwork item(s) skipped; review Artwork warnings in the export screen.") + (experimentalConversions.isEmpty ? "" : " \(experimentalConversions.count) track(s) converted to 24-bit WAV for export; library originals kept.")
         } catch {
             let message=error.localizedDescription,canceled=error is CancellationError || Task.isCancelled
@@ -1779,7 +1785,12 @@ extension LibraryStore {
         guard !profile.selectedTrackIDs(in:library).isEmpty else { error="Choose playlists or All Tracks to sync.";return false }
         if currentExportMatches(profile) { error=nil;return true }
         await prepareExperimentalExport(profile)
-        return error==nil && currentExportMatches(profile)
+        guard error==nil else { return false }
+        guard currentExportMatches(profile) else {
+            error="The library or export candidate changed during preparation. No USB write started. Retry Sync using the current library."
+            return false
+        }
+        return true
     }
     func offerOutboundSyncIfNeeded() {
         guard !suppressAutomaticOutbound else { return }

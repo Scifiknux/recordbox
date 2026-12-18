@@ -359,6 +359,7 @@ struct WorkspaceView: View {
         }
         .sheet(isPresented: $ui.syncOpen) { DesktopSyncView() }
         .modifier(USBUpdatePrompt(enabled: !ui.usbTransferOpen))
+        .onChange(of:store.usbOperationActive,initial:true) { _,active in SyncIdleTimer.update(active) }
         .task {
             while !Task.isCancelled {
                 await store.reconnectKnownUSB()
@@ -1028,7 +1029,7 @@ private struct LibraryToUSBSyncView: View {
     @State private var choosingUSB=false
     @State private var working=false
     private var count:Int { profile.selectedTrackIDs(in:store.library).count }
-    private var busy:Bool { working || store.importing }
+    private var busy:Bool { working || store.usbOperationActive }
     private var dataCount:Int {
         var selected=profile;selected.useSelectedData=true
         let f=selected.usbExportFields
@@ -1647,5 +1648,20 @@ private struct LibraryStorageView:View {
             if store.importing { USBOperationProgress(text:store.transferProgress,fraction:store.transferFraction) }
         }.navigationTitle("iPhone Storage")
         .task { usage=await store.localStorageBreakdown() }
+    }
+}
+
+
+/// Keep a foreground USB job from being suspended by automatic screen lock.
+/// A single app-wide lease also handles multiple iPad workspace views.
+@MainActor private enum SyncIdleTimer {
+    private static var previous:Bool?
+    static func update(_ active:Bool) {
+        if active {
+            if previous==nil { previous=UIApplication.shared.isIdleTimerDisabled }
+            UIApplication.shared.isIdleTimerDisabled=true
+        } else if let restore=previous {
+            UIApplication.shared.isIdleTimerDisabled=restore;previous=nil
+        }
     }
 }

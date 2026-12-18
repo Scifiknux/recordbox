@@ -142,3 +142,23 @@ locally verified origins; a last-writer-wins cache cannot redirect the import to
 another source. Regression assertions cover both this collision and rejection of
 an unknown original hash, while retaining compatibility with an exact matching
 legacy single-origin record.
+
+## Active-candidate URL identity regression
+
+The first full 1,548-track physical preparation passed the headroom conversion
+but exposed a cleanup bug: the new candidate folder was deleted while its saved
+pointer remained, with no new outbound completion receipt. Comparing URL objects
+allowed file-style versus directory-style URLs (and parent path aliases) to be
+mistaken for different folders. Cleanup now compares canonical resolved directory
+paths, verifies the active path belongs to the owned cache, and never prunes that
+path. Regression coverage preserves the candidate through an aliased parent and
+both explicit directory and file-style URL forms.
+
+The ready pointer is now published only after cleanup has verified the candidate
+manifest still exists. A changed/missing candidate produces an explicit error
+rather than silently ending sync. Operation status includes errors and remains
+busy through paired-job routing/validation gaps, and manual Sync uses that same
+busy state to prevent concurrent starts. Foreground sync holds an app-wide idle-
+timer lease and restores the previous state afterward, so automatic screen lock
+does not suspend a long foreground export. Manual locking/background suspension
+still follows iOS policy; no lockscreen bypass is attempted.

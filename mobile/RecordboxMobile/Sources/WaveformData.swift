@@ -1664,12 +1664,21 @@ enum MobileStorageMaintenance {
         }
         return shared
     }
+    static func canonicalDirectory(_ url:URL) -> String {
+        var path=URL(fileURLWithPath:url.path,isDirectory:true).resolvingSymlinksInPath().standardizedFileURL.path
+        while path.count>1 && path.hasSuffix("/") { path.removeLast() }
+        return path
+    }
     static func prune(root:URL,keeping:URL?,waveforms:Set<String>) throws {
         let fm=FileManager.default,exports=root.appendingPathComponent("Experimental Exports")
+        let retained=keeping.map(canonicalDirectory)
+        if let retained {
+            try ExperimentalUSBWriter.require((retained as NSString).deletingLastPathComponent==canonicalDirectory(exports),"Active export is outside the owned cache; nothing was cleared")
+        }
         if fm.fileExists(atPath:exports.path) {
             try ExperimentalUSBWriter.require(try exports.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink != true,"Unsafe export cache path")
             for item in try fm.contentsOfDirectory(at:exports,includingPropertiesForKeys:[.isSymbolicLinkKey]) {
-                if item.standardizedFileURL==keeping?.standardizedFileURL { continue }
+                if canonicalDirectory(item)==retained { continue }
                 guard UUID(uuidString:item.deletingPathExtension().lastPathComponent) != nil,["stage","failed"].contains(item.pathExtension) else { continue }
                 guard try item.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink != true else { continue }
                 try fm.removeItem(at:item)
