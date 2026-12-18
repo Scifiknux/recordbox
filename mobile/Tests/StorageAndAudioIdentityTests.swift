@@ -5,8 +5,18 @@ import AVFoundation
     @MainActor static func main() async throws {
         let hot=CuePoint(seconds:0.5,hotSlot:0),memory=CuePoint(seconds:0.1,name:"Imported memory")
         let cues=CuePoint.settingPrimary(CuePoint.settingPrimary([hot,memory],seconds:1),seconds:1.5)
-        precondition(cues.filter { $0.name=="Main Cue" && $0.hotSlot==nil }.count==1 && cues.contains(hot) && cues.contains(memory))
+        precondition(cues.filter { $0.name=="Main Cue" && $0.hotSlot==nil }.count==1 && cues.contains(hot) && !cues.contains(memory))
         precondition(CuePoint.primary(in:cues)?.seconds==1.5)
+        precondition(CuePoint.clearingPrimary(cues)==[hot])
+        precondition(CuePoint.singlePrimary([memory,hot,CuePoint(seconds:0.8,name:"Later")]).filter { $0.hotSlot==nil }==[memory])
+        precondition(CuePoint.clearingPrimary(CuePoint.clearingPrimary(cues))==[hot])
+        precondition(CuePoint.settingPrimary(cues,seconds:Double.nan)==cues)
+        precondition(TrackCardMotion.destination(horizontal:5,vertical:-60,predictedVertical:-70)==true)
+        precondition(TrackCardMotion.destination(horizontal:5,vertical:70,predictedVertical:80)==false)
+        precondition(TrackCardMotion.destination(horizontal:100,vertical:20,predictedVertical:200)==nil)
+        precondition(TrackCardMotion.destination(horizontal:0,vertical:10,predictedVertical:20)==nil)
+        precondition(TrackCardMotion.destination(horizontal:0,vertical:20,predictedVertical:180)==false)
+        precondition(TrackCardMotion.destination(horizontal:0,vertical:-20,predictedVertical:-120)==true)
         let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("storage-identity-"+UUID().uuidString)
         try fm.createDirectory(at:root,withIntermediateDirectories:true)
         defer { try? fm.removeItem(at:root) }
@@ -83,6 +93,26 @@ import AVFoundation
         let migrated=try fm.attributesOfItem(atPath:staged.path)
         precondition((a[.systemFileNumber] as? NSNumber)==(migrated[.systemFileNumber] as? NSNumber),"Legacy candidate must migrate to shared audio without losing resume")
         await store.publishExperimentalExport(to:usb);precondition(store.error==nil && store.experimentalStage==nil && !fm.fileExists(atPath:stage.path))
+        // Browsing/copying an unpaired drive must not pair, alter the USB,
+        // create playlists, replace edits, or persist a sync configuration.
+        let copyPhone=root.appendingPathComponent("CopyPhone")
+        let copyStore=LibraryStore(root:copyPhone,usbRootInspector:{ .init(url:$0,name:"Copy USB",identity:"copy-fixture|"+$0.path,readOnly:false) })
+        let usbBefore=try ExperimentalUSBWriter.entries(under:usb,ignoreControlFiles:false)
+        await copyStore.openUSB(usb)
+        precondition(!copyStore.isUSBPaired && copyStore.library.tracks.isEmpty)
+        await copyStore.copyUSBMusicToLibrary(trackIDs:[])
+        precondition(copyStore.error==nil && copyStore.library.tracks.isEmpty)
+        await copyStore.copyUSBMusicToLibrary()
+        precondition(copyStore.error==nil && copyStore.library.tracks.count==1 && copyStore.library.playlists.isEmpty)
+        copyStore.change { $0.tracks[0].title="Keep my title";$0.tracks[0].cues=[CuePoint(seconds:0.7)] }
+        let kept=copyStore.library.tracks
+        await copyStore.copyUSBMusicToLibrary()
+        precondition(copyStore.error==nil && copyStore.library.tracks==kept && !copyStore.isUSBPaired)
+        let copyPreferences=copyPhone.appendingPathComponent("USB Preferences")
+        let preferenceFiles=(fm.enumerator(at:copyPreferences,includingPropertiesForKeys:nil)?.allObjects as? [URL]) ?? []
+        precondition(!preferenceFiles.contains { ["paired.json","simple-inbound-profile.json","sync-profile.json"].contains($0.lastPathComponent) })
+        let usbAfter=try ExperimentalUSBWriter.entries(under:usb,ignoreControlFiles:false)
+        precondition(usbBefore==usbAfter,"Copy-only import must never modify USB contents")
         let sourceAfter=try LibraryTransfer.hash(audio);precondition(sourceAfter==raw,"Removing candidate must preserve source audio")
         // Replace only the USB container tags. The importer must reuse the phone track.
         let catalog=try OneLibrary.read(Data(contentsOf:usb.appendingPathComponent("PIONEER/rekordbox/exportLibrary.db")))

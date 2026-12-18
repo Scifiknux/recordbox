@@ -6,14 +6,39 @@ Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared Rec
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
+### Track cards and USB connections (2026-12-18)
+
+The Library toolbar shows Export/Practice on the Library screen and Back inside
+track lists. Pull the collapsed card up to expand it; pull the expanded header
+down or swipe down on a waveform to return to the list. Horizontal waveform
+scrubbing remains separate. Cue is one non-hotcue position: tap an empty Cue to
+set it, tap a saved Cue to pause/return, and hold Cue to clear. Opening an editor
+consolidates older memory-cue lists to their named Main Cue or earliest valid cue;
+hotcues A–H are retained. Changes autosave. The separate memory flag/trash rows
+are removed. A folder-with-plus button beside play/pause adds the track to an
+existing or new playlist using the shared destination picker.
+
+A new USB can connect without pairing. **USB → Library → Copy to Library** imports
+all or selected tracks without changing USB contents, existing library edits,
+playlists, pairing, or saved sync choices. Audio-identity validation skips tracks
+already present. **Set up automatic sync** is a separate explicit confirmation;
+previously paired drives retain their automatic behavior. **Forget USB…** lists
+paired drives, including disconnected ones, with multi-selection and a final
+confirmation. Forgetting clears only selected drives' trust/preferences and keeps
+music; selecting the connected drive stops its work and disconnects app access.
+Older unnamed associations show a short identifier until reconnected. Temporary
+storage maintenance continues automatically; its development UI is hidden.
+
+See [validation and interaction limitations](Tests/CARD_CUE_USB_CONNECTION_VALIDATION.md).
+
 ### Current storage and duplicate validation (2026-12-18)
 
 Unused export candidates and unreferenced hardware waveform caches are removed
 automatically. Compatible audio in the one pending/interrupted candidate shares
 library storage; successful sync removes that candidate. USB files publish directly,
 with the database last, without moving whole directories through Files. Phone or
-provider cache capacity is never treated as confirmed USB capacity. **Sync Manager
-→ iPhone Storage** shows usage and temporary-data cleanup.
+provider cache capacity is never treated as confirmed USB capacity. Temporary-data
+cleanup runs automatically; its development storage screen is hidden.
 
 Metadata-only variants are matched by encoded audio payload and codec/trim data,
 not filenames or tag bytes, in USB and local imports. Copy checksums remain strict.

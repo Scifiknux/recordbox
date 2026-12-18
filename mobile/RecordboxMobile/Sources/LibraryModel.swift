@@ -642,8 +642,25 @@ extension CuePoint {
         let memory=cues.filter { $0.hotSlot==nil && $0.seconds.isFinite && $0.seconds>=0 }
         return memory.first { $0.name=="Main Cue" } ?? memory.min { $0.seconds<$1.seconds }
     }
+    static func singlePrimary(_ cues:[CuePoint]) -> [CuePoint] {
+        let primary=primary(in:cues)
+        return cues.filter { $0.hotSlot != nil || $0.id==primary?.id }
+    }
+    static func clearingPrimary(_ cues:[CuePoint]) -> [CuePoint] {
+        cues.filter { $0.hotSlot != nil }
+    }
     static func settingPrimary(_ cues:[CuePoint],seconds:Double) -> [CuePoint] {
         guard seconds.isFinite,seconds>=0 else { return cues }
-        return (cues.filter { !($0.hotSlot==nil && $0.name=="Main Cue") }+[CuePoint(seconds:seconds,name:"Main Cue")]).sorted { $0.seconds<$1.seconds }
+        return (cues.filter { $0.hotSlot != nil }+[CuePoint(seconds:seconds,name:"Main Cue")]).sorted { $0.seconds<$1.seconds }
+    }
+}
+
+/// Vertical card gestures must never consume horizontal waveform scrubbing.
+enum TrackCardMotion {
+    static func destination(horizontal:Double,vertical:Double,predictedVertical:Double)->Bool? {
+        guard horizontal.isFinite,vertical.isFinite,predictedVertical.isFinite,abs(vertical)>abs(horizontal) else { return nil }
+        if vertical < -35 || vertical<0 && predictedVertical < -100 { return true }
+        if vertical > 55 || vertical>0 && predictedVertical > 150 { return false }
+        return nil
     }
 }

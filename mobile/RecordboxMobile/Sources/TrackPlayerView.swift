@@ -30,10 +30,11 @@ struct TrackWaveformPanel: View {
     @EnvironmentObject private var player: PreviewPlayer
     let track: Track
     let bpm: Double?
+    var onCollapse:(()->Void)? = nil
     private var active: Bool { player.track?.id==track.id }
     var body: some View {
         VStack(spacing:8) {
-            TrackWaveforms(track:track,bpm:bpm,height:240)
+            TrackWaveforms(track:track,bpm:bpm,height:240,onCollapse:onCollapse)
             TimelineView(.periodic(from:.now,by:0.1)) { _ in
                 Text(TrackTime.label(active ? player.position : 0)+" / "+TrackTime.label(active ? player.duration : max(0,track.duration)))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.trailing)
@@ -49,17 +50,18 @@ struct TrackWaveforms: View {
     let track: Track
     let bpm: Double?
     var height: CGFloat = 240
+    var onCollapse:(()->Void)? = nil
     private let window = 16.0
     private var active: Bool { player.track?.id == track.id }
     private var duration: Double { active ? player.duration : max(0, track.duration) }
     var body: some View {
         VStack(spacing: 12) {
                 WaveformSurface(player: player, trackID: track.id, duration: duration, window: duration,
-                                overview: true, cues: track.cues ?? [], bpm: bpm,grid:track.preparationGrid)
+                                overview: true, cues: track.cues ?? [], bpm: bpm,grid:track.preparationGrid,onSwipeDown:onCollapse)
                     .frame(height: 44).background(.black)
 
                 WaveformSurface(player: player, trackID: track.id, duration: duration, window: window,
-                                overview: false, cues: track.cues ?? [], bpm: bpm, grid: track.preparationGrid)
+                                overview: false, cues: track.cues ?? [], bpm: bpm, grid: track.preparationGrid,onSwipeDown:onCollapse)
                     .frame(height: height).background(.black)
                     .overlay(alignment: .topLeading) {
                         if active && player.waveformLoading {
@@ -81,7 +83,9 @@ struct TrackTransport: View {
     let track: Track
     let bpm: Double?
     var onCue:(()->Void)? = nil
-    var onSetCue:(()->Void)? = nil
+    var onClearCue:(()->Void)? = nil
+    var onAddToPlaylist:(()->Void)? = nil
+    var hasCue=false
     var canRecordCue=true
     private var active: Bool { player.track?.id == track.id }
     private var canJump: Bool { active && (bpm.map { $0.isFinite && $0 > 0 } ?? false) && player.duration > 0 }
@@ -92,17 +96,18 @@ struct TrackTransport: View {
                 TransportHaptics.button()
                 player.prepare(track,url:store.audioURL(track));player.seek(0)
             } label: { Image(systemName:"backward.end.fill").frame(width:44,height:44) }
-                .accessibilityLabel("Return to start")
+                .accessibilityLabel("Return to start").disabled(store.audioURL(track)==nil)
             Spacer(minLength:0)
             HStack(spacing:6) {
                 if let onCue {
                     Button(action:onCue) {
                         Text("CUE").font(.system(size:10,weight:.bold))
                             .frame(width:36,height:36)
-                            .background(Theme.accent.opacity(0.18),in:Circle())
+                            .background((hasCue ? Color.orange : Theme.accent).opacity(hasCue ? 0.4 : 0.18),in:Circle())
                             .frame(width:44,height:44).contentShape(Circle())
-                    }.disabled(!canRecordCue).accessibilityLabel("Return to cue")
-                    .contextMenu { if let onSetCue { Button("Set cue here",action:onSetCue) } }
+                    }.disabled(!canRecordCue).accessibilityLabel(hasCue ? "Return to cue" : "Set cue")
+                    .highPriorityGesture(LongPressGesture(minimumDuration:0.5).onEnded { _ in if hasCue { onClearCue?() } })
+                    .accessibilityAction(named:"Clear cue") { if hasCue { onClearCue?() } }
                 }
                 Button {
                     player.toggle(track,url:store.audioURL(track))
@@ -111,6 +116,15 @@ struct TrackTransport: View {
                         .font(.title2).frame(width:64,height:64)
                         .background(Theme.accent,in:Circle()).foregroundStyle(.black)
                 }.accessibilityLabel(active && player.playing ? "Pause" : "Play")
+                    .disabled(store.audioURL(track)==nil)
+                if let onAddToPlaylist {
+                    Button(action:onAddToPlaylist) {
+                        Image(systemName:"folder.badge.plus").font(.system(size:17,weight:.semibold))
+                            .frame(width:36,height:36)
+                            .background(Theme.accent.opacity(0.18),in:Circle())
+                            .frame(width:44,height:44).contentShape(Circle())
+                    }.accessibilityLabel("Add track to playlist")
+                }
             }
             Spacer(minLength: 0)
             VStack(spacing: 3) {
@@ -126,7 +140,6 @@ struct TrackTransport: View {
         .buttonStyle(.plain).tint(Theme.accent)
         .padding(.horizontal, 20).padding(.vertical, 12)
         .background(Theme.surface)
-        .disabled(store.audioURL(track) == nil)
         .onAppear { TransportHaptics.prepareButtons() }
     }
 
@@ -152,12 +165,13 @@ struct WaveformSurface: UIViewRepresentable {
     var grid: BeatGrid? = nil
     var onTap: (() -> Void)? = nil
     var onSwipeUp: (() -> Void)? = nil
+    var onSwipeDown: (() -> Void)? = nil
     var accessibilityTitle = "Track waveform"
 
     func makeUIView(context: Context) -> NativeWaveformView { NativeWaveformView() }
     func updateUIView(_ view: NativeWaveformView, context: Context) {
         view.configure(player: player, trackID: trackID, duration: duration, visible: window,
-                       overview: overview, cues: cues, bpm: bpm, grid: grid, onTap: onTap, onSwipeUp: onSwipeUp, title: accessibilityTitle)
+                       overview: overview, cues: cues, bpm: bpm, grid: grid, onTap: onTap, onSwipeUp: onSwipeUp, onSwipeDown:onSwipeDown, title: accessibilityTitle)
     }
     static func dismantleUIView(_ view: NativeWaveformView, coordinator: ()) { view.stopDisplayLink() }
 }
@@ -181,6 +195,7 @@ struct WaveformSurface: UIViewRepresentable {
     private var grid: BeatGrid?
     private var onTap: (() -> Void)?
     private var onSwipeUp: (() -> Void)?
+    private var onSwipeDown: (() -> Void)?
     private let content = CALayer(), wave = CALayer()
     private let beats = CAShapeLayer(), bars = CAShapeLayer(), cueLines = CAShapeLayer(), cursor = CALayer()
     private var cueMarkers=[CAShapeLayer]()
@@ -190,7 +205,7 @@ struct WaveformSurface: UIViewRepresentable {
     private var rebuild = true
     private var dragging = false, dragAnchor = 0.0, dragPosition = 0.0
     private let pan = UIPanGestureRecognizer(), tap = UITapGestureRecognizer(), pinch = UIPinchGestureRecognizer()
-    private let swipeUp = UISwipeGestureRecognizer()
+    private let swipeUp = UISwipeGestureRecognizer(),swipeDown = UISwipeGestureRecognizer()
     private var requestedVisible = 16.0, pinchStart = 16.0
     private var momentum: ScrubMomentum?
     private var lastTick = 0.0, lastSeek = 0.0
@@ -218,6 +233,8 @@ struct WaveformSurface: UIViewRepresentable {
         tap.addTarget(self, action: #selector(tapped(_:))); tap.delegate = self
         pinch.addTarget(self, action: #selector(pinched(_:))); pinch.delegate = self
         swipeUp.direction = .up; swipeUp.delegate = self; swipeUp.addTarget(self, action: #selector(swipedUp(_:)))
+        swipeDown.direction = .down; swipeDown.delegate = self; swipeDown.addTarget(self, action: #selector(swipedDown(_:)))
+        addGestureRecognizer(swipeDown)
         addGestureRecognizer(pan); addGestureRecognizer(tap); addGestureRecognizer(pinch); addGestureRecognizer(swipeUp)
         isAccessibilityElement = true; accessibilityTraits = [.adjustable, .button]
         displayTarget.view = self
@@ -225,7 +242,7 @@ struct WaveformSurface: UIViewRepresentable {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func configure(player: PreviewPlayer, trackID: UUID, duration: Double, visible: Double, overview: Bool,
-                   cues: [CuePoint], bpm: Double?, grid: BeatGrid?, onTap: (() -> Void)?, onSwipeUp: (() -> Void)?, title: String) {
+                   cues: [CuePoint], bpm: Double?, grid: BeatGrid?, onTap: (() -> Void)?, onSwipeUp: (() -> Void)?, onSwipeDown:(() -> Void)?, title: String) {
         let active = player.track?.id == trackID
         let nextRevision = active ? player.waveformRevision : nil
         if !active { momentum = nil; dragging = false;beatCrossings.reset() }
@@ -244,7 +261,7 @@ struct WaveformSurface: UIViewRepresentable {
         }
         self.player = player; self.trackID = trackID
         self.duration = max(0, duration); self.visible = max(0.01, self.visible); self.overview = overview
-        self.cues = cues; self.bpm = bpm; self.grid = grid; self.onTap = onTap; self.onSwipeUp = onSwipeUp
+        self.cues = cues; self.bpm = bpm; self.grid = grid; self.onTap = onTap; self.onSwipeUp = onSwipeUp;self.onSwipeDown=onSwipeDown
         if revision != nextRevision { levels = active ? player.waveformLevels : []; revision = nextRevision }
         accessibilityLabel = title
         accessibilityHint = onTap == nil ? "Drag horizontally to scrub with momentum. Pinch to zoom." : "Double-tap to open the track editor; drag horizontally to scrub"
@@ -392,6 +409,7 @@ struct WaveformSurface: UIViewRepresentable {
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === swipeUp { return onSwipeUp != nil }
+        if gestureRecognizer === swipeDown { return onSwipeDown != nil }
         if gestureRecognizer === tap, onTap != nil { return true }
         guard player?.track?.id == trackID, duration > 0 else { return false }
         if gestureRecognizer === pinch { return !overview }
@@ -400,6 +418,9 @@ struct WaveformSurface: UIViewRepresentable {
             return abs(velocity.x) >= abs(velocity.y)
         }
         return true
+    }
+    func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRecognizeSimultaneouslyWith other:UIGestureRecognizer)->Bool {
+        (gestureRecognizer === swipeUp || gestureRecognizer === swipeDown) && other is UIPanGestureRecognizer
     }
     @objc private func panned(_ sender: UIPanGestureRecognizer) {
         guard let player, player.track?.id == trackID, duration > 0 else { return }
@@ -435,6 +456,7 @@ struct WaveformSurface: UIViewRepresentable {
         visible = min(120, max(2, pinchStart / max(0.01, sender.scale)))
         rebuild = true; displayLink?.isPaused = false; tick()
     }
+    @objc private func swipedDown(_ sender: UISwipeGestureRecognizer) { beatCrossings.reset();if momentum != nil { player?.scrub(dragPosition,finished:true) };momentum=nil;onSwipeDown?() }
     @objc private func swipedUp(_ sender: UISwipeGestureRecognizer) { beatCrossings.reset();if momentum != nil { player?.scrub(dragPosition,finished:true) };momentum = nil; onSwipeUp?() }
     @objc private func tapped(_ sender: UITapGestureRecognizer) {
         beatCrossings.reset()

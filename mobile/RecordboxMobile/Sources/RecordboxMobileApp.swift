@@ -184,10 +184,12 @@ struct WorkspaceView: View {
                             if playlist != nil || ui.destination == .library {
                                 Button { ui.destination = .playlists } label: { Image(systemName:"chevron.left") }.accessibilityLabel("Back to Library")
                             }
+                            if playlist == nil && ui.destination != .library {
                             Menu {
                                 Button("Export",systemImage:"externaldrive") { practiceMode=false }
                                 Button("Practice",systemImage:"headphones") { practiceMode=true }
                             } label: { HStack(spacing:4) { Text(practiceMode ? "Practice" : "Export");Image(systemName:"chevron.down").font(.caption2) }.font(.subheadline) }
+                            }
                             if !practiceMode {
                                 Button { ui.usbTransferOpen=true } label: {
                                     Image(systemName:"externaldrive.connected.to.line.below")
@@ -360,7 +362,6 @@ struct WorkspaceView: View {
             }
         }
         .sheet(isPresented: $ui.syncOpen) { DesktopSyncView() }
-        .modifier(USBUpdatePrompt(enabled: !ui.usbTransferOpen))
         .onChange(of:store.usbOperationActive,initial:true) { _,active in SyncIdleTimer.update(active) }
         .task {
             while !Task.isCancelled {
@@ -769,15 +770,19 @@ struct USBSyncManagerView: View {
     @State private var reviewingCue: HardwareCueConflict?
     @State private var choosingUSB = false
     @State private var desktopImport=false
+    @State private var confirmPairing=false
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     Label(store.usbName ?? "No USB connected", systemImage: "externaldrive")
                     if store.usbName == nil { Button("Connect USB") { choosingUSB = true } }
+                    if store.usbName != nil && !store.isUSBPaired {
+                        Text("Connected for copying. Automatic sync is off.").font(.caption).foregroundStyle(.secondary)
+                        Button("Set up automatic sync") { confirmPairing=true }.disabled(store.usbOperationActive)
+                    }
                     if store.canForgetUSB {
-                        Button("Forget USB",role:.destructive) { Task { await store.forgetUSB() } }
-                        Text("Stops sync and removes this drive’s pairing and saved selections. Music on the USB and in your library is kept.").font(.caption).foregroundStyle(.secondary)
+                        NavigationLink("Forget USB…") { ForgetUSBSelectionView() }
                     }
                     Text(store.usbName == nil ? "Select the USB drive itself under Locations. Local, cloud and network storage are not accepted." : (store.usbUsesOneLibrary ? "OneLibrary catalog" : (store.usbAudioOnly ? "Audio/preparation USB" : "Legacy DeviceSQL catalog")))
                         .font(.caption).foregroundStyle(.secondary)
@@ -796,9 +801,6 @@ struct USBSyncManagerView: View {
                         }.padding(.vertical,6) } icon: { Image(systemName: "externaldrive") }
                     }
                 }
-                Section("iPhone storage") {
-                    NavigationLink("Music and temporary storage") { LibraryStorageView() }
-                }
                 Section("Optional import") {
                     Button("Desktop / collection XML import") { desktopImport=true }
                     Text("Optional migration only. USB sync works entirely on this device.").font(.caption).foregroundStyle(.secondary)
@@ -810,6 +812,12 @@ struct USBSyncManagerView: View {
                     }
                 }
             }
+            .alert("Pair USB \(store.usbName ?? "drive")?",isPresented:$confirmPairing) {
+                Button("Pair & Sync",role:.destructive) {
+                    if let identity=store.connectedUSBIdentity { Task { await store.pairAndSyncUSB(expectedIdentity:identity) } }
+                }
+                Button("Cancel",role:.cancel) {}
+            } message: { Text("Enable automatic two-way sync for this drive. Saved selections may replace its library and remove unselected music. Copying music into the Library does not require pairing.") }
             .sheet(isPresented:$desktopImport) { DesktopSyncView() }
             .sheet(item: $reviewingCue) { conflict in
                 CueConflictReview(conflict: conflict)
@@ -821,7 +829,6 @@ struct USBSyncManagerView: View {
                 }
             }
             .navigationTitle(store.usbName.map { "USB Sync Manager [\($0)]" } ?? "USB Sync Manager")
-            .modifier(USBUpdatePrompt(enabled:true))
             .safeAreaInset(edge: .bottom) {
                 if store.importing {
                     USBOperationProgress(text:store.transferProgress.isEmpty ? "Working…" : store.transferProgress,fraction:store.transferFraction)
@@ -830,6 +837,49 @@ struct USBSyncManagerView: View {
             }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
         }
+    }
+}
+
+private struct ForgetUSBSelectionView:View {
+    @EnvironmentObject private var store:LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected=Set<String>()
+    @State private var confirming=false
+    @State private var working=false
+    var body:some View {
+        List {
+            ForEach(store.associatedUSBs) { drive in
+                Button {
+                    if selected.contains(drive.id) { selected.remove(drive.id) } else { selected.insert(drive.id) }
+                } label: {
+                    HStack {
+                        Image(systemName:selected.contains(drive.id) ? "checkmark.circle.fill" : "circle")
+                        VStack(alignment:.leading) {
+                            Text(drive.name).foregroundStyle(.primary)
+                            Text((drive.connected ? "Connected" : "Disconnected")+" · "+String(drive.id.prefix(8))).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.frame(minHeight:44)
+                }
+            }
+            Text("Forgetting removes pairing and saved sync choices. Music stays in the Library and on each USB.").font(.caption).foregroundStyle(.secondary)
+        }.navigationTitle("Forget USBs")
+        .toolbar { ToolbarItem(placement:.topBarTrailing) {
+            Button("Forget",role:.destructive) { confirming=true }.disabled(selected.isEmpty || working)
+        } }
+        .disabled(working)
+        .alert("Forget \(selected.count) USB drive(s)?",isPresented:$confirming) {
+            Button("Forget Selected USBs",role:.destructive) {
+                working=true
+                Task {
+                    await store.forgetUSB(ids:selected);working=false
+                    if store.error==nil { dismiss() }
+                }
+            }
+            Button("Cancel",role:.cancel) {}
+        } message: {
+            Text(store.associatedUSBs.filter { selected.contains($0.id) }.map(\.name).joined(separator:"\n")+"\nAutomatic sync will stop for these drives. Music will be kept.")
+        }
+        .overlay(alignment:.bottom) { if let error=store.error { Text(error).font(.caption).foregroundStyle(.orange).padding() } }
     }
 }
 
@@ -898,31 +948,36 @@ private struct SyncFieldToggles: View {
 
 private struct USBToLibrarySyncView: View {
     @EnvironmentObject private var store: LibraryStore
+    @State private var profile=USBImportProfile()
+    @State private var choosingTracks=false
     var body: some View {
         List {
-            Section {
-                Text("Checks all USB music, playlists, cues and supported analysis. You’ll be asked before your library changes.")
-                Button("Check for updates") { Task { await store.checkUSBForUpdates() } }.disabled(store.usbName == nil || store.importing)
-                if let notice=store.notice { Text(notice).font(.caption) }
-                if let error=store.error { Text(error).foregroundStyle(.orange) }
+            Section("Copy music") {
+                Text("Copy music into your Library without pairing or changing the USB. Existing tracks and edits are kept.").font(.caption).foregroundStyle(.secondary)
+                Button { profile.allTracks=true } label: { Label("All USB tracks",systemImage:profile.allTracks ? "checkmark.circle.fill" : "circle") }
+                Button {
+                    if profile.allTracks { profile.trackIDs=Set(store.usbLibrary.tracks.map(\.id)) }
+                    profile.allTracks=false;choosingTracks=true
+                } label: { Label("Selected tracks (\(profile.trackIDs.count))",systemImage:profile.allTracks ? "circle" : "checkmark.circle.fill") }
+                Button("Copy to Library") {
+                    let ids=profile.allTracks ? nil : profile.trackIDs
+                    Task { await store.copyUSBMusicToLibrary(trackIDs:ids) }
+                }.disabled(store.usbName==nil || store.usbOperationActive || store.usbLibrary.tracks.isEmpty || !profile.allTracks && profile.trackIDs.isEmpty)
+            }
+            if store.isUSBPaired {
+                Section("Sync data") {
+                    Button("Check for updates") { Task { await store.checkUSBForUpdates() } }.disabled(store.usbOperationActive)
+                }
+            }
+            if store.importing || store.notice != nil || store.error != nil {
+                Section {
+                    if store.importing { USBOperationProgress(text:store.transferProgress,fraction:store.transferFraction) }
+                    if let notice=store.notice { Text(notice).font(.caption) }
+                    if let error=store.error { Text(error).foregroundStyle(.orange) }
+                }
             }
         }.navigationTitle("USB → Library")
-    }
-}
-
-private struct USBUpdatePrompt: ViewModifier {
-    @EnvironmentObject private var store: LibraryStore
-    let enabled:Bool
-    func body(content:Content) -> some View {
-        let identity=store.connectedUSBIdentity
-        content.alert("Pair USB \(store.usbName ?? "drive")?",isPresented:Binding(get:{ enabled && !store.importing && store.usbName != nil && !store.isUSBPaired },set:{ _ in })) {
-            Button("Pair & Sync") {
-                if let identity { Task { await store.pairAndSyncUSB(expectedIdentity:identity) } }
-            }
-            Button("Cancel",role:.cancel) { Task { await store.stopAndDisconnectUSB() } }
-        } message: {
-            Text("This drive will sync automatically using your saved selections. USB updates, including cues, replace included library data first. Library sync may delete unselected playlists and replace existing drive contents without asking again. Your phone music is kept. You can forget this USB in Sync Manager.")
-        }
+        .navigationDestination(isPresented:$choosingTracks) { USBImportTrackSelection(profile:$profile) }
     }
 }
 private struct USBExclusionsView:View {
@@ -1208,10 +1263,12 @@ struct TrackEditor: View {
     @StateObject private var ui: EditorState
     @State private var attachAudio = false
     @State private var showInformation=false
+    @State private var addToPlaylist=false
     @State private var editingGrid=false
     @State private var originalDraft:Track
     @State private var originalTempo:String
     @State private var saveFailed=false
+    @GestureState private var pullDown:CGFloat=0
     @Environment(\.scenePhase) private var scenePhase
     private var onClose: (() -> Void)?
     fileprivate init(track: Track, state: EditorState? = nil, onClose: (() -> Void)? = nil) {
@@ -1234,9 +1291,11 @@ struct TrackEditor: View {
     private func returnToCue() {
         guard canRecordCue else { return }
         TransportHaptics.button()
-        player.pause()
-        let cue=CuePoint.primary(in:ui.track.cues ?? [])
-        player.seek(cue?.seconds ?? 0)
+        if let cue=CuePoint.primary(in:ui.track.cues ?? []) {
+            player.pause();player.seek(cue.seconds)
+        } else {
+            ui.track.cues=CuePoint.settingPrimary(ui.track.cues ?? [],seconds:player.position)
+        }
     }
     private var canRecordCue: Bool { player.track?.id == ui.track.id && player.duration > 0 && !ui.loadingCues && ui.cueError == nil }
 
@@ -1363,14 +1422,7 @@ struct TrackEditor: View {
                     .accessibilityLabel((cue == nil ? "Set hot cue " : "Jump to hot cue ")+letter)
                 }
             }
-            ForEach((ui.track.cues ?? []).filter { $0.hotSlot == nil }) { cue in
-                HStack {
-                    Button { player.seek(cue.seconds) } label: { Label(TrackTime.label(cue.seconds),systemImage:"flag.fill") }
-                    Text(cue.name).font(.caption).lineLimit(1)
-                    Spacer()
-                    Button(role:.destructive) { ui.track.cues?.removeAll { $0.id==cue.id } } label: { Image(systemName:"trash") }
-                }.buttonStyle(.borderless)
-            }
+
         }
     }
     private var metadata:some View {
@@ -1411,12 +1463,21 @@ struct TrackEditor: View {
                     }.frame(maxWidth:.infinity,alignment:.leading)
                     Button { showInformation.toggle() } label: { Image(systemName:showInformation ? "info.circle.fill" : "info.circle").frame(width:36,height:40) }.accessibilityLabel("Metadata and tags")
                 }.padding(.horizontal,12).padding(.vertical,6).background(Theme.surface)
+                    .contentShape(Rectangle()).simultaneousGesture(
+                        DragGesture(minimumDistance:12)
+                            .updating($pullDown) { value,state,_ in
+                                if value.translation.height>abs(value.translation.width) { state=value.translation.height }
+                            }
+                            .onEnded { value in
+                                if TrackCardMotion.destination(horizontal:value.translation.width,vertical:value.translation.height,predictedVertical:value.predictedEndTranslation.height)==false { close() }
+                            }
+                    )
                 if saveFailed { Text(store.error ?? "Changes could not be saved.").font(.caption).foregroundStyle(.orange).padding(8) }
                 if showInformation { metadata }
                 else {
                     ScrollView {
                         VStack(spacing:14) {
-                            TrackWaveformPanel(track:ui.track,bpm:effectiveBPM)
+                            TrackWaveformPanel(track:ui.track,bpm:effectiveBPM,onCollapse:close)
                             HStack {
                                 Spacer()
                                 Button(editingGrid ? "Done editing beatgrid" : "Edit beatgrid",systemImage:"slider.horizontal.3") { editingGrid.toggle() }.font(.caption)
@@ -1427,9 +1488,10 @@ struct TrackEditor: View {
                 }
             }
             .safeAreaInset(edge:.bottom,spacing:0) {
-                TrackTransport(track:ui.track,bpm:effectiveBPM,onCue:{ returnToCue() },onSetCue:{ recordCue(slot:nil) },canRecordCue:canRecordCue)
+                TrackTransport(track:ui.track,bpm:effectiveBPM,onCue:{ returnToCue() },onClearCue:{ TransportHaptics.button();ui.track.cues=CuePoint.clearingPrimary(ui.track.cues ?? []) },onAddToPlaylist:{ addToPlaylist=true },hasCue:CuePoint.primary(in:ui.track.cues ?? []) != nil,canRecordCue:canRecordCue)
             }
             .toolbar(.hidden,for:.navigationBar)
+            .sheet(isPresented:$addToPlaylist) { PlaylistDestinationPicker(tracks:[ui.track]) }
             .fileImporter(isPresented: $attachAudio, allowedContentTypes: [.audio]) { result in
                 if case .success(let url) = result {
                     Task {
@@ -1448,6 +1510,7 @@ struct TrackEditor: View {
                 }
             }
             .onAppear {
+                if let cues=ui.track.cues { ui.track.cues=CuePoint.singlePrimary(cues) }
                 if let grid = ui.track.beatGrid { ui.track.beatGrid = fittedGrid(grid) }
                 player.prepare(ui.track, url: store.audioURL(ui.track))
                 if ui.track.audioAnalysis == nil, (ui.track.bpm == nil || ui.track.key.isEmpty), store.audioURL(ui.track) != nil {
@@ -1513,9 +1576,11 @@ struct TrackEditor: View {
                 defer { ui.loadingCues = false }
                 do {
                     let cues = try await store.originalCues(ui.track)
-                    if !Task.isCancelled { ui.track.cues = cues }
+                    if !Task.isCancelled { ui.track.cues = cues.map(CuePoint.singlePrimary) }
                 } catch { ui.cueError = "Could not read existing USB cues. Original analysis is unchanged." }
             }
+            .offset(y:pullDown)
+            .animation(.spring(response:0.3,dampingFraction:0.88),value:pullDown==0)
             .onDisappear {
                 _=persistEdits()
                 if let saved = store.library.tracks.first(where: { $0.id == ui.track.id }) { player.refreshWaveform(saved, url: store.audioURL(saved)) }
@@ -1567,9 +1632,7 @@ struct ExpandingTrackCard: View {
                 dragY = expanded ? max(0,value.translation.height) : min(0,value.translation.height)
             }
             .onEnded { value in
-                guard abs(value.translation.height) > abs(value.translation.width) else { dragY = 0; return }
-                if value.translation.height < -35 || value.predictedEndTranslation.height < -100 { setExpanded(true) }
-                else if value.translation.height > 55 || value.predictedEndTranslation.height > 150 { setExpanded(false) }
+                if let destination=TrackCardMotion.destination(horizontal:value.translation.width,vertical:value.translation.height,predictedVertical:value.predictedEndTranslation.height) { setExpanded(destination) }
                 else { withAnimation(.spring(response: 0.3)) { dragY = 0 } }
             }
     }
@@ -1600,7 +1663,7 @@ struct ExpandingTrackCard: View {
                         .accessibilityLabel(expanded ? "Collapse track editor" : "Expand track editor")
                 }
             }.padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 7)
-                .contentShape(Rectangle()).simultaneousGesture(headerDrag)
+                .contentShape(Rectangle())
             }
             if expanded {
                 TrackEditor(track: track, state: editor, onClose: closeEditor)
@@ -1613,6 +1676,8 @@ struct ExpandingTrackCard: View {
             }
         }
         .frame(height: height)
+        .contentShape(Rectangle())
+        .simultaneousGesture(expanded ? nil : headerDrag)
         .background { TrackArtworkBackdrop(url: store.audioURL(track)) }
         .clipShape(UnevenRoundedRectangle(topLeadingRadius:expanded ? 0 : 18,topTrailingRadius:expanded ? 0 : 18))
         .frame(maxWidth:.infinity)

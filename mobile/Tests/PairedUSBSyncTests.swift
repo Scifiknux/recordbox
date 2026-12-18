@@ -48,6 +48,19 @@ import AVFoundation
         precondition(store.library.tracks.first { $0.id==a.id }?.bpm==124 && store.library.tracks.first { $0.id==a.id }?.cues?.first?.hotSlot==0,"Paired USB analysis and cues must sync without review")
         let hardwareDat=try Data(contentsOf:path);precondition(hardwareDat==analysis.0[0],"Import must not immediately overwrite hardware data")
         let libraryBefore=store.library,usbBefore=try LibraryTransfer.hash(catalog)
+        // Multiple stored drives can be forgotten without disconnecting or
+        // changing the active, unselected USB. Selection uses volume IDs, not names.
+        var otherIDs=Set<String>()
+        for volume in ["other-volume","third-volume"] {
+            let id=ExperimentalUSBWriter.sha(Data(volume.utf8));otherIDs.insert(id)
+            let preference=phone.appendingPathComponent("USB Preferences").appendingPathComponent(id)
+            try fm.createDirectory(at:preference,withIntermediateDirectories:true)
+            try JSONEncoder().encode(["identity":volume+"|fixture","name":"Same USB name"]).write(to:preference.appendingPathComponent("paired.json"))
+        }
+        precondition(store.associatedUSBs.count==3 && store.associatedUSBs.filter { $0.connected }.count==1)
+        await store.forgetUSB(ids:otherIDs.union(["../../not-owned"]))
+        precondition(store.error==nil && store.associatedUSBs.count==1 && store.isUSBPaired && store.usbName != nil && store.library==libraryBefore)
+        let usbAfterOtherRemoval=try LibraryTransfer.hash(catalog);precondition(usbAfterOtherRemoval==usbBefore)
         await store.forgetUSB()
         precondition(!store.isUSBPaired && !store.canForgetUSB && store.usbName==nil && store.library==libraryBefore)
         let usbAfter=try LibraryTransfer.hash(catalog);precondition(usbBefore==usbAfter)

@@ -48,7 +48,26 @@ import CryptoKit
     @Published private var pairedSyncRunning=false { didSet { persistOperationStatus(force:true) } }
     private var localStorageMaintained=false
     var connectedUSBIdentity:String? { usbDriveIdentity }
-    var canForgetUSB:Bool { usbDriveIdentity != nil || FileManager.default.fileExists(atPath:root.appendingPathComponent("remembered-usb.json").path) }
+    var canForgetUSB:Bool { !associatedUSBs.isEmpty }
+    struct AssociatedUSB:Identifiable,Hashable { var id:String;var name:String;var connected:Bool }
+    private func preferenceID(_ identity:String)->String {
+        ExperimentalUSBWriter.sha(Data(String(identity.split(separator:"|").first ?? Substring(identity)).utf8))
+    }
+    var associatedUSBs:[AssociatedUSB] {
+        let fm=FileManager.default,folder=root.appendingPathComponent("USB Preferences")
+        let current=usbDriveIdentity.map(preferenceID)
+        let directories=(try? fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:[.isSymbolicLinkKey])) ?? []
+        return directories.compactMap { directory -> AssociatedUSB? in
+            let id=directory.lastPathComponent
+            guard id.count==64,id.allSatisfy({ $0.isHexDigit }),
+                  (try? directory.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink) != true,
+                  fm.fileExists(atPath:directory.appendingPathComponent("paired.json").path) || fm.fileExists(atPath:directory.appendingPathComponent("last-outbound-fingerprint.txt").path) else { return nil }
+            let record=(try? Data(contentsOf:directory.appendingPathComponent("paired.json"))).flatMap { try? JSONDecoder().decode([String:String].self,from:$0) }
+            let info=(try? Data(contentsOf:directory.appendingPathComponent("volume-info.json"))).flatMap { try? JSONDecoder().decode([String:String].self,from:$0) }
+            let name=(current==id ? usbName : nil) ?? record?["name"] ?? info?["name"] ?? "USB " + String(id.prefix(8))
+            return AssociatedUSB(id:id,name:name,connected:current==id)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
     var isUSBPaired:Bool {
         guard let preferences=usbPreferencesFolder else { return false }
         // A previous successful publication already required drive authorization.
@@ -307,6 +326,12 @@ import CryptoKit
             usbRoot = folder; usbScoped = scoped; usbFile = draft
             usbName = prepared.6.name
             usbDriveIdentity=prepared.6.identity;usbConnection=UUID();usbSyncOffer=nil;usbOutboundOffer=nil
+            if let preferences=usbPreferencesFolder {
+                try? FileManager.default.createDirectory(at:preferences,withIntermediateDirectories:true)
+                if let info=try? JSONEncoder().encode(["name":prepared.6.name,"identity":prepared.6.identity]) {
+                    try? info.write(to:preferences.appendingPathComponent("volume-info.json"),options:.atomic)
+                }
+            }
             manuallyDisconnected=false
             if let bookmark=try? folder.bookmarkData(options:[],includingResourceValuesForKeys:nil,relativeTo:nil) {
                 try? JSONEncoder().encode(RememberedUSB(bookmark:bookmark,identity:prepared.6.identity)).write(to:root.appendingPathComponent("remembered-usb.json"),options:.atomic)
@@ -618,14 +643,22 @@ import CryptoKit
         } catch { self.error = error.localizedDescription }
     }
 
+    /// One-way music import: no pairing, saved sync profile, or USB publication.
+    func copyUSBMusicToLibrary(trackIDs:Set<UUID>?=nil) async {
+        guard !usbOperationActive else { return }
+        var profile=USBImportProfile();profile.playlists=false
+        if let trackIDs { profile.allTracks=false;profile.trackIDs=trackIDs }
+        await syncUSBToLibrary(profile,copyOnly:true)
+    }
+
     /// Explicit inbound sync honors selected fields and never invokes an all-fields refresh afterward.
-    func syncUSBToLibrary(_ profile: USBImportProfile,approval: USBInboundOffer? = nil) async {
+    func syncUSBToLibrary(_ profile: USBImportProfile,approval: USBInboundOffer? = nil,copyOnly:Bool=false) async {
         guard ready, !importing, let usbRoot else { return }
         importing = true; defer { importing = false; transferProgress = ""; schedulePreload() }
         preloadTask?.cancel(); preloadIdentity = ""
         transferProgress = "Reading USB analysis…"
         error = nil; notice = nil
-        saveUSBImportProfile(profile)
+        if !copyOnly { saveUSBImportProfile(profile) }
         if let approval,approval.connection != usbConnection { error="This USB connection changed. Check for updates again.";return }
         lastInboundSuccessfulIDs=[];lastInboundPlaylistsSucceeded=false
         let source = usbLibrary, ids = profile.selectedIDs(in: source)
@@ -680,6 +713,7 @@ import CryptoKit
                     // Existing duplicate records must not cause another import or
                     // block updates. Prefer the record with preparation edits.
                     matches=AudioIdentityCache.preferred(matches).map { [$0] } ?? []
+                    if copyOnly,!matches.isEmpty { skipped+=1;continue }
                     if let expected=approval?.hashes[path],expected != hash { throw ExperimentalUSBWriter.Failure.invalid("USB audio changed after the sync prompt") }
                     let applyChanges=approval==nil || approval!.changedIDs.contains(original.id) || matches.isEmpty
                     if matches.isEmpty && (!profile.audio || (approval != nil && !approval!.changedIDs.contains(original.id))) { skipped+=1;continue }
@@ -761,7 +795,7 @@ import CryptoKit
                 USBInboundComparison.mergePlaylists(selected,mapping:mapping,into:&next,origins:approval.playlistOrigins,ownExport:approval.ownExport,authoritative:profile.allTracks)
                 try JSONEncoder().encode(next).write(to:file,options:.atomic);library=next;lastInboundPlaylistsSucceeded=selected.playlists.allSatisfy { $0.trackIDs.allSatisfy { mapping[$0] != nil } }
             }
-            notice = isUSBPaired ? nil : "Updated \(updated), copied \(copied), skipped \(skipped). Both audio copies are kept." + (approval == nil ? " \(cueConflicts.count) cue difference(s) need review." : "")
+            notice = copyOnly ? "Copied \(copied) track(s); \(skipped) already present or unavailable. USB files and existing library edits were kept." : isUSBPaired ? nil : "Updated \(updated), copied \(copied), skipped \(skipped). Both audio copies are kept." + (approval == nil ? " \(cueConflicts.count) cue difference(s) need review." : "")
             if !failures.isEmpty { error = "\(failures.count) failed; completed updates are saved.\n" + failures.prefix(5).joined(separator: "\n") }
         } catch { self.error = "USB → Library sync failed: " + error.localizedDescription }
     }
@@ -1820,24 +1854,29 @@ extension LibraryStore {
         catch { self.error="Could not pair USB: "+error.localizedDescription }
     }
     func forgetUSB() async {
-        let fm=FileManager.default
         let remembered=(try? Data(contentsOf:root.appendingPathComponent("remembered-usb.json"))).flatMap { try? JSONDecoder().decode(RememberedUSB.self,from:$0) }
-        let identity=usbDriveIdentity ?? remembered?.identity
-        let draftProfile=usbFile?.deletingLastPathComponent().appendingPathComponent("sync-profile.json")
-        await stopAndDisconnectUSB()
+        guard let identity=usbDriveIdentity ?? remembered?.identity else { return }
+        await forgetUSB(ids:[preferenceID(identity)])
+    }
+    func forgetUSB(ids:Set<String>) async {
+        let fm=FileManager.default
+        let allowed=Set(associatedUSBs.map(\.id)),selected=ids.intersection(allowed)
+        guard !selected.isEmpty else { return }
+        let remembered=(try? Data(contentsOf:root.appendingPathComponent("remembered-usb.json"))).flatMap { try? JSONDecoder().decode(RememberedUSB.self,from:$0) }
+        let forgetConnected=usbDriveIdentity.map { selected.contains(preferenceID($0)) } ?? false
+        let forgetRemembered=remembered.map { selected.contains(preferenceID($0.identity)) } ?? false
+        let draftProfile=forgetConnected ? usbFile?.deletingLastPathComponent().appendingPathComponent("sync-profile.json") : nil
+        if forgetConnected { await stopAndDisconnectUSB() }
         do {
-            var files=[root.appendingPathComponent("remembered-usb.json"),root.appendingPathComponent("last-sync-profile.json")]
-            if let identity {
-                let volume=String(identity.split(separator:"|").first ?? Substring(identity))
-                files.append(root.appendingPathComponent("USB Preferences").appendingPathComponent(ExperimentalUSBWriter.sha(Data(volume.utf8))))
-            }
+            var files=[URL]()
+            if forgetRemembered { files.append(root.appendingPathComponent("remembered-usb.json")) }
+            if forgetConnected || forgetRemembered { files.append(root.appendingPathComponent("last-sync-profile.json")) }
             if let draftProfile { files.append(draftProfile) }
             for file in files where fm.fileExists(atPath:file.path) { try fm.removeItem(at:file) }
-            // Explicit empty defaults prevent legacy draft/global fallbacks from
-            // resurrecting this forgotten volume's previous playlist selection.
-            if let identity {
-                let volume=String(identity.split(separator:"|").first ?? Substring(identity))
-                let preferences=root.appendingPathComponent("USB Preferences").appendingPathComponent(ExperimentalUSBWriter.sha(Data(volume.utf8)))
+            for id in selected {
+                let preferences=root.appendingPathComponent("USB Preferences").appendingPathComponent(id)
+                if fm.fileExists(atPath:preferences.path) { try fm.removeItem(at:preferences) }
+                // Empty per-volume choices block legacy global/draft fallbacks.
                 try fm.createDirectory(at:preferences,withIntermediateDirectories:true)
                 try JSONEncoder().encode(USBSyncProfile()).write(to:preferences.appendingPathComponent("sync-profile.json"),options:.atomic)
                 try JSONEncoder().encode(USBImportProfile()).write(to:preferences.appendingPathComponent("simple-inbound-profile.json"),options:.atomic)
