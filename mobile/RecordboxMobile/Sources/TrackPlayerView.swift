@@ -32,37 +32,32 @@ struct TrackWaveformPanel: View {
     let bpm: Double?
     private var active: Bool { player.track?.id==track.id }
     var body: some View {
-        VStack(spacing:12) {
-            TrackWaveforms(track:track,bpm:bpm)
-            HStack {
-                stat(track.estimatedKey ? "KEY · EST" : "KEY",track.preparationKey.isEmpty ? "—" : track.preparationKey)
-                Spacer()
-                stat(track.estimatedBPM ? "BPM · EST" : "BPM",bpm.map { String(format:"%.1f",$0) } ?? "—")
-                Spacer()
-                TimelineView(.periodic(from:.now,by:0.1)) { _ in
-                    stat("POSITION",TrackTime.label(active ? player.position : 0)+" / "+TrackTime.label(active ? player.duration : max(0,track.duration)))
-                }
+        VStack(spacing:8) {
+            TrackWaveforms(track:track,bpm:bpm,height:240)
+            TimelineView(.periodic(from:.now,by:0.1)) { _ in
+                Text(TrackTime.label(active ? player.position : 0)+" / "+TrackTime.label(active ? player.duration : max(0,track.duration)))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.trailing)
             }
         }
     }
-    private func stat(_ name: String,_ value: String) -> some View {
-        VStack(alignment:.leading,spacing:4) {
-            Text(name).font(.system(size:10,weight:.semibold)).foregroundStyle(.secondary)
-            Text(value).font(.caption.monospacedDigit().weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
-        }
-    }
+
+
 }
 
 struct TrackWaveforms: View {
     @EnvironmentObject private var player: PreviewPlayer
     let track: Track
     let bpm: Double?
-    var height: CGFloat = 90
+    var height: CGFloat = 240
     private let window = 16.0
     private var active: Bool { player.track?.id == track.id }
     private var duration: Double { active ? player.duration : max(0, track.duration) }
     var body: some View {
         VStack(spacing: 12) {
+                WaveformSurface(player: player, trackID: track.id, duration: duration, window: duration,
+                                overview: true, cues: track.cues ?? [], bpm: bpm,grid:track.preparationGrid)
+                    .frame(height: 44).background(.black)
+
                 WaveformSurface(player: player, trackID: track.id, duration: duration, window: window,
                                 overview: false, cues: track.cues ?? [], bpm: bpm, grid: track.preparationGrid)
                     .frame(height: height).background(.black)
@@ -74,9 +69,7 @@ struct TrackWaveforms: View {
                                 .font(.caption).foregroundStyle(.secondary).padding(12).allowsHitTesting(false)
                         }
                     }
-                WaveformSurface(player: player, trackID: track.id, duration: duration, window: duration,
-                                overview: true, cues: track.cues ?? [], bpm: bpm,grid:track.preparationGrid)
-                    .frame(height: 44).background(.black)
+
 
         }
     }
@@ -88,6 +81,7 @@ struct TrackTransport: View {
     let track: Track
     let bpm: Double?
     var onCue:(()->Void)? = nil
+    var onSetCue:(()->Void)? = nil
     var canRecordCue=true
     private var active: Bool { player.track?.id == track.id }
     private var canJump: Bool { active && (bpm.map { $0.isFinite && $0 > 0 } ?? false) && player.duration > 0 }
@@ -107,7 +101,8 @@ struct TrackTransport: View {
                             .frame(width:36,height:36)
                             .background(Theme.accent.opacity(0.18),in:Circle())
                             .frame(width:44,height:44).contentShape(Circle())
-                    }.disabled(!canRecordCue).accessibilityLabel("Set memory cue")
+                    }.disabled(!canRecordCue).accessibilityLabel("Return to cue")
+                    .contextMenu { if let onSetCue { Button("Set cue here",action:onSetCue) } }
                 }
                 Button {
                     player.toggle(track,url:store.audioURL(track))
@@ -188,6 +183,7 @@ struct WaveformSurface: UIViewRepresentable {
     private var onSwipeUp: (() -> Void)?
     private let content = CALayer(), wave = CALayer()
     private let beats = CAShapeLayer(), bars = CAShapeLayer(), cueLines = CAShapeLayer(), cursor = CALayer()
+    private var cueMarkers=[CAShapeLayer]()
     private var tiles: [Int: CALayer] = [:]
     private var range: ClosedRange<Int>?
     private var level = 0, spacing = 1.0
@@ -315,12 +311,17 @@ struct WaveformSurface: UIViewRepresentable {
         level = 0
         while level + 1 < levels.count && Double(levels[level + 1].count) * seconds / max(0.01, duration) >= target { level += 1 }
         spacing = levels.indices.contains(level) ? duration / Double(max(1, levels[level].count)) * bounds.width / seconds : 1
-        let marks = CGMutablePath()
-        for cue in cues where cue.seconds.isFinite && cue.seconds >= 0 && cue.seconds <= duration {
-            let x = cue.seconds / seconds * bounds.width
-            marks.move(to: CGPoint(x: x, y: 0)); marks.addLine(to: CGPoint(x: x, y: bounds.height))
+        cueMarkers.forEach { $0.removeFromSuperlayer() };cueMarkers=[]
+        for cue in cues where cue.seconds.isFinite && cue.seconds>=0 && cue.seconds<=duration {
+            let x=cue.seconds/seconds*bounds.width,mark=CAShapeLayer(),path=CGMutablePath()
+            path.move(to:CGPoint(x:x,y:0));path.addLine(to:CGPoint(x:x,y:bounds.height))
+            path.move(to:CGPoint(x:x-5,y:0));path.addLine(to:CGPoint(x:x+5,y:0));path.addLine(to:CGPoint(x:x,y:8));path.closeSubpath()
+            let color=cue.hotSlot.map { CuePalette.uiColor($0) } ?? UIColor.orange
+            mark.path=path;mark.strokeColor=color.cgColor;mark.fillColor=color.cgColor;mark.lineWidth=2
+            mark.actions=["position":NSNull(),"bounds":NSNull()]
+            content.addSublayer(mark);cueMarkers.append(mark)
         }
-        cueLines.path = marks
+        cueLines.path=nil
     }
 
     private func drawGrid(start: Double, seconds: Double) {
@@ -495,4 +496,11 @@ struct TrackRowHold: UIViewRepresentable {
         }
         return true
     }
+}
+
+/// Shared by hotcue pads and both waveform marker displays.
+enum CuePalette {
+    static let rgb:[(Double,Double,Double)]=[(0.30,0.88,0.58),(1,0.62,0.24),(0.24,0.78,0.98),(0.98,0.43,0.67),(0.74,0.55,0.98),(0.98,0.82,0.26),(0.30,0.85,0.80),(0.98,0.42,0.39)]
+    static func uiColor(_ slot:Int)->UIColor { let c=rgb[min(7,max(0,slot))];return UIColor(red:c.0,green:c.1,blue:c.2,alpha:1) }
+    static func color(_ slot:Int)->Color { Color(uiColor:uiColor(slot)) }
 }

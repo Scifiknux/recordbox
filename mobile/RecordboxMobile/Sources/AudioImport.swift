@@ -1,5 +1,7 @@
 import Foundation
 import AVFoundation
+import AudioToolbox
+import CryptoKit
 
 enum AudioImport {
     struct Details {
@@ -102,5 +104,90 @@ extension AudioImport {
             }
         }
         guard reader.status == .completed,total>0 else { throw reader.error ?? DecodeFailure(message:"The audio stream is incomplete or empty.") }
+    }
+}
+
+/// Audio packets only: ID3/MP4/FLAC/RIFF metadata and container artwork are
+/// deliberately excluded. A title/duration match alone is never an identity.
+enum AudioPayloadIdentity {
+    static func fingerprint(_ url:URL) throws -> String {
+        var opened:AudioFileID?
+        guard AudioFileOpenURL(url as CFURL,.readPermission,0,&opened)==noErr,let file=opened else { throw CocoaError(.fileReadCorruptFile) }
+        defer { AudioFileClose(file) }
+        var format=AudioStreamBasicDescription(),size=UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioFileGetProperty(file,kAudioFilePropertyDataFormat,&size,&format)==noErr else { throw CocoaError(.fileReadCorruptFile) }
+        var maximum:UInt32=0;size=4
+        guard AudioFileGetProperty(file,kAudioFilePropertyPacketSizeUpperBound,&size,&maximum)==noErr,maximum>0,maximum<=4*1024*1024 else { throw CocoaError(.fileReadCorruptFile) }
+        let batch=max(1,min(format.mBytesPerPacket==0 ? 512 : 262144,Int(1024*1024/maximum)))
+        var data=Data(count:batch*Int(maximum)),descriptions=[AudioStreamPacketDescription](repeating:.init(),count:format.mBytesPerPacket==0 ? batch : 1)
+        var hash=SHA256(),packet:Int64=0
+        hash.update(data:Data("payload-v1|\(format.mFormatID)|\(format.mSampleRate)|\(format.mChannelsPerFrame)|\(format.mBitsPerChannel)|\(format.mFormatFlags)|".utf8))
+        var table=AudioFilePacketTableInfo();size=UInt32(MemoryLayout<AudioFilePacketTableInfo>.size)
+        if AudioFileGetProperty(file,kAudioFilePropertyPacketTableInfo,&size,&table)==noErr {
+            hash.update(data:Data("trim|\(table.mNumberValidFrames)|\(table.mPrimingFrames)|\(table.mRemainderFrames)|".utf8))
+        }
+        var cookieSize:UInt32=0
+        if AudioFileGetPropertyInfo(file,kAudioFilePropertyMagicCookieData,&cookieSize,nil)==noErr,cookieSize>0,cookieSize<=1024*1024 {
+            var cookie=Data(count:Int(cookieSize))
+            let status=cookie.withUnsafeMutableBytes { AudioFileGetProperty(file,kAudioFilePropertyMagicCookieData,&cookieSize,$0.baseAddress!) }
+            if status==noErr { hash.update(data:cookie.prefix(Int(cookieSize))) }
+        }
+        while true {
+            try Task.checkCancellation()
+            var bytes=UInt32(data.count),count=UInt32(batch)
+            let status=data.withUnsafeMutableBytes { raw in
+                descriptions.withUnsafeMutableBufferPointer { descriptions in
+                    AudioFileReadPacketData(file,false,&bytes,format.mBytesPerPacket==0 ? descriptions.baseAddress : nil,packet,&count,raw.baseAddress!)
+                }
+            }
+            guard status==noErr || status==kAudioFileEndOfFileError else { throw CocoaError(.fileReadCorruptFile) }
+            if count==0 { break }
+            guard bytes>0,bytes<=data.count else { throw CocoaError(.fileReadCorruptFile) }
+            hash.update(data:data.prefix(Int(bytes)));packet+=Int64(count)
+        }
+        guard packet>0 else { throw CocoaError(.fileReadCorruptFile) }
+        return "payload-v1:"+hash.finalize().map { String(format:"%02x",$0) }.joined()
+    }
+}
+
+struct AudioIdentityCache {
+    let file:URL
+    private var values:[String:String]
+    init(file:URL) { self.file=file;values=(try? Data(contentsOf:file)).flatMap { try? JSONDecoder().decode([String:String].self,from:$0) } ?? [:] }
+    mutating func identity(_ url:URL,hash:String) throws -> String? {
+        if let cached=values[hash] { return cached }
+        do { let identity=try AudioPayloadIdentity.fingerprint(url);values[hash]=identity;return identity }
+        catch is CancellationError { throw CancellationError() }
+        catch { return nil }
+    }
+    mutating func index(_ tracks:[Track],audio:URL) throws -> [String:[Track]] {
+        var result=[String:[Track]]()
+        for track in tracks {
+            try Task.checkCancellation()
+            guard let name=track.localFile,name==URL(fileURLWithPath:name).lastPathComponent else { continue }
+            let url=audio.appendingPathComponent(name)
+            guard let hash=track.transferHash ?? (try? LibraryTransfer.hash(url)),let identity=try identity(url,hash:hash) else { continue }
+            result[identity,default:[]].append(track)
+        }
+        return result
+    }
+    mutating func recordConversions(_ manifest:ExperimentalUSBWriter.Manifest,under stage:URL) throws {
+        for conversion in manifest.conversions ?? [] {
+            let url=try DeviceLibrary.resolve(conversion.path,under:stage)
+            if try identity(url,hash:conversion.exportSHA256) != nil { values["origin|"+conversion.exportSHA256]=conversion.sourceSHA256 }
+        }
+    }
+    func knownIdentity(hash:String) -> String? { values[hash] }
+    func originalForConverted(hash:String,payload:String?) -> String? {
+        guard let payload,values[hash]==payload else { return nil }
+        return values["origin|"+hash]
+    }
+    func save() throws { try JSONEncoder().encode(values).write(to:file,options:.atomic) }
+    static func preferred(_ tracks:[Track]) -> Track? {
+        tracks.sorted {
+            let a=($0.cues?.count ?? 0)*10+($0.beatGrid==nil ? 0 : 5)+($0.notes.isEmpty ? 0 : 1)
+            let b=($1.cues?.count ?? 0)*10+($1.beatGrid==nil ? 0 : 5)+($1.notes.isEmpty ? 0 : 1)
+            return a==b ? $0.id.uuidString<$1.id.uuidString : a>b
+        }.first
     }
 }

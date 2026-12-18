@@ -578,11 +578,16 @@ struct WorkspaceView: View {
     }
 
     private var selectionBar: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 8) {
             Button(role: .destructive) { requestRemoval(ui.selectedTrackIDs) } label: {
                 Image(systemName: "trash.fill").frame(width: 36, height: 36)
             }.disabled(ui.selectedTrackIDs.isEmpty).accessibilityLabel("Remove selected tracks")
-            Text("\(ui.selectedTrackIDs.count) selected").font(.subheadline.monospacedDigit())
+            Text("\(ui.selectedTrackIDs.count) selected").font(.caption.monospacedDigit())
+            Button(ui.selectedTrackIDs.isSuperset(of:Set(visible.map(\.id))) ? "Deselect All" : "Select All") {
+                let ids=Set(visible.map(\.id))
+                if ui.selectedTrackIDs.isSuperset(of:ids) { ui.selectedTrackIDs.subtract(ids) }
+                else { ui.selectedTrackIDs.formUnion(ids) }
+            }.font(.caption.weight(.semibold)).frame(minHeight:44).disabled(visible.isEmpty)
             Spacer(minLength: 0)
             Button { ui.showSelectedPlaylistPicker = true } label: {
                 Image(systemName: "plus").font(.headline).frame(width: 36, height: 36)
@@ -590,7 +595,7 @@ struct WorkspaceView: View {
             Button("Done") { clearSelection() }.font(.subheadline.weight(.semibold))
         }
         .buttonStyle(.plain).tint(Theme.accent)
-        .padding(.horizontal, 16).padding(.vertical, 3)
+        .padding(.horizontal, 12).padding(.vertical, 3)
         .background(.regularMaterial, in: Capsule()).shadow(color: .black.opacity(0.35), radius: 8, y: 3)
     }
 
@@ -777,6 +782,9 @@ struct USBSyncManagerView: View {
                         }.padding(.vertical,6) } icon: { Image(systemName: "externaldrive") }
                     }
                 }
+                Section("iPhone storage") {
+                    NavigationLink("Music and temporary storage") { LibraryStorageView() }
+                }
                 Section("Optional import") {
                     Button("Desktop / collection XML import") { desktopImport=true }
                     Text("Optional migration only. USB sync works entirely on this device.").font(.caption).foregroundStyle(.secondary)
@@ -950,6 +958,9 @@ private struct USBImportTrackSelection: View {
             }
         }
         .navigationTitle("Choose tracks").navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement:.topBarTrailing) {
+            Button("Select All") { profile.trackIDs.formUnion(store.usbLibrary.tracks.filter { $0.matches(search) }.map(\.id)) }
+        } }
         .searchable(text: $search, prompt: "Search USB tracks")
         .disabled(store.importing)
     }
@@ -1205,11 +1216,13 @@ struct TrackEditor: View {
         if let onClose { onClose() } else { dismiss() }
     }
     private var effectiveBPM: Double? { ui.track.preparationGrid?.bpm ?? Double(ui.tempo) ?? ui.track.audioAnalysis?.bpm }
-    private func hotCueColor(_ slot: Int) -> Color {
-        [Color(red:0.30,green:0.88,blue:0.58),Color(red:1,green:0.62,blue:0.24),
-         Color(red:0.24,green:0.78,blue:0.98),Color(red:0.98,green:0.43,blue:0.67),
-         Color(red:0.74,green:0.55,blue:0.98),Color(red:0.98,green:0.82,blue:0.26),
-         Color(red:0.30,green:0.85,blue:0.80),Color(red:0.98,green:0.42,blue:0.39)][slot]
+    private func hotCueColor(_ slot:Int)->Color { CuePalette.color(slot) }
+    private func returnToCue() {
+        guard canRecordCue else { return }
+        TransportHaptics.button()
+        player.pause()
+        let cue=CuePoint.primary(in:ui.track.cues ?? [])
+        player.seek(cue?.seconds ?? 0)
     }
     private var canRecordCue: Bool { player.track?.id == ui.track.id && player.duration > 0 && !ui.loadingCues && ui.cueError == nil }
 
@@ -1217,7 +1230,7 @@ struct TrackEditor: View {
         guard canRecordCue else { return }
         TransportHaptics.button()
         let timestamp = player.position
-        ui.track.cues = CuePoint.recording(ui.track.cues ?? [], seconds: timestamp, hotSlot: slot)
+        ui.track.cues = slot==nil ? CuePoint.settingPrimary(ui.track.cues ?? [],seconds:timestamp) : CuePoint.recording(ui.track.cues ?? [], seconds: timestamp, hotSlot: slot)
     }
 
     private var latestAnalysis: TrackAnalysis? {
@@ -1373,7 +1386,15 @@ struct TrackEditor: View {
             VStack(spacing:0) {
                 HStack(spacing:12) {
                     Button(action:close) { Image(systemName:"chevron.down").frame(width:36,height:40) }.accessibilityLabel("Close track editor")
-                    Text(ui.track.title).font(.headline).lineLimit(1).frame(maxWidth:.infinity,alignment:.leading)
+                    TrackArtwork(url:store.audioURL(ui.track),size:68)
+                    VStack(alignment:.leading,spacing:5) {
+                        Text(ui.track.title).font(.headline).lineLimit(1)
+                        Text(ui.track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        HStack(spacing:12) {
+                            Text((ui.track.estimatedBPM ? "~ " : "")+(effectiveBPM.map { String(format:"%.2f BPM",$0) } ?? "— BPM"))
+                            Text(ui.track.preparationKey.isEmpty ? "—" : ui.track.preparationKey)
+                        }.font(.caption.monospacedDigit())
+                    }.frame(maxWidth:.infinity,alignment:.leading)
                     Button { showInformation.toggle() } label: { Image(systemName:showInformation ? "info.circle.fill" : "info.circle").frame(width:36,height:40) }.accessibilityLabel("Metadata and tags")
                 }.padding(.horizontal,12).padding(.vertical,6).background(Theme.surface)
                 if saveFailed { Text(store.error ?? "Changes could not be saved.").font(.caption).foregroundStyle(.orange).padding(8) }
@@ -1392,7 +1413,7 @@ struct TrackEditor: View {
                 }
             }
             .safeAreaInset(edge:.bottom,spacing:0) {
-                TrackTransport(track:ui.track,bpm:effectiveBPM,onCue:{ recordCue(slot:nil) },canRecordCue:canRecordCue)
+                TrackTransport(track:ui.track,bpm:effectiveBPM,onCue:{ returnToCue() },onSetCue:{ recordCue(slot:nil) },canRecordCue:canRecordCue)
             }
             .toolbar(.hidden,for:.navigationBar)
             .fileImporter(isPresented: $attachAudio, allowedContentTypes: [.audio]) { result in
@@ -1596,5 +1617,35 @@ private struct USBOutboundSyncReview:View {
             LibraryToUSBSyncView(automaticOffer:offer,onCompleted:{dismiss()})
                 .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Later") { dismiss() }.disabled(store.importing) } }
         }.interactiveDismissDisabled(store.importing)
+    }
+}
+
+
+private struct LibraryStorageView:View {
+    @EnvironmentObject private var store:LibraryStore
+    @State private var usage:[(String,Int64)]=[]
+    var body:some View {
+        List {
+            ForEach(usage.indices,id:\.self) { i in
+                LabeledContent(usage[i].0,value:ByteCountFormatter.string(fromByteCount:usage[i].1,countStyle:.file))
+            }
+            Text("Compatible audio is shared with the library while an export is pending. Completed export candidates are removed automatically. Only the current pending or interrupted export is retained for resume.").font(.caption).foregroundStyle(.secondary)
+            Button("Remove unused temporary data") {
+                Task { await store.maintainLocalStorage();usage=await store.localStorageBreakdown() }
+            }.disabled(store.importing)
+            Text("Library songs and edits are kept.").font(.caption).foregroundStyle(.secondary)
+            if !store.experimentalConversions.isEmpty {
+                DisclosureGroup("Last export audio adjustments (\(store.experimentalConversions.count))") {
+                    ForEach(store.experimentalConversions,id:\.trackID) { item in
+                        VStack(alignment:.leading,spacing:4) {
+                            Text(item.title).font(.caption)
+                            Text(item.reason).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if store.importing { USBOperationProgress(text:store.transferProgress,fraction:store.transferFraction) }
+        }.navigationTitle("iPhone Storage")
+        .task { usage=await store.localStorageBreakdown() }
     }
 }

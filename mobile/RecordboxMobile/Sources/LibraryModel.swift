@@ -635,3 +635,15 @@ struct ScrubBeatCrossings {
         return max(0,Int(b>a ? floor(b)-floor(a) : ceil(a)-ceil(b)))
     }
 }
+
+
+extension CuePoint {
+    static func primary(in cues:[CuePoint]) -> CuePoint? {
+        let memory=cues.filter { $0.hotSlot==nil && $0.seconds.isFinite && $0.seconds>=0 }
+        return memory.first { $0.name=="Main Cue" } ?? memory.min { $0.seconds<$1.seconds }
+    }
+    static func settingPrimary(_ cues:[CuePoint],seconds:Double) -> [CuePoint] {
+        guard seconds.isFinite,seconds>=0 else { return cues }
+        return (cues.filter { !($0.hotSlot==nil && $0.name=="Main Cue") }+[CuePoint(seconds:seconds,name:"Main Cue")]).sorted { $0.seconds<$1.seconds }
+    }
+}

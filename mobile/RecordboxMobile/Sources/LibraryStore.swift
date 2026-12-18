@@ -43,6 +43,7 @@ import CryptoKit
     private var manuallyDisconnected=false
     private var pairedSyncTask:Task<Void,Never>?
     private var pairedSyncRunning=false
+    private var localStorageMaintained=false
     var connectedUSBIdentity:String? { usbDriveIdentity }
     var canForgetUSB:Bool { usbDriveIdentity != nil || FileManager.default.fileExists(atPath:root.appendingPathComponent("remembered-usb.json").path) }
     var isUSBPaired:Bool {
@@ -82,6 +83,7 @@ import CryptoKit
                 library = try JSONDecoder().decode(Library.self, from: Data(contentsOf: file))
             }
             ready = true
+            if let data=try? Data(contentsOf:root.appendingPathComponent("last-export-audio-adjustments.json")),let adjustments=try? JSONDecoder().decode([ExperimentalUSBWriter.AudioConversion].self,from:data) { experimentalConversions=adjustments }
             applyRequestedPlaylistRepair()
             let pointer=root.appendingPathComponent("last-experimental-export.txt")
             if let name=try? String(contentsOf:pointer,encoding:.utf8),name==URL(fileURLWithPath:name).lastPathComponent {
@@ -141,9 +143,20 @@ import CryptoKit
         guard ready else { error = "Library is unavailable. Existing data is protected."; return }
         var next = library
         update(&next)
+        let removedIDs=Set(library.tracks.map(\.id)).subtracting(next.tracks.map(\.id))
+        let referenced=Set(next.tracks.compactMap(\.localFile))
+        let discarded=Set(library.tracks.filter { removedIDs.contains($0.id) }.compactMap(\.localFile)).subtracting(referenced)
         do {
             try JSONEncoder().encode(next).write(to: file, options: .atomic)
             library = next
+            // An explicit library deletion must release its app-owned audio once
+            // no surviving track references it. Playlist removal keeps the track.
+            if (try? audioFolder.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink) != true {
+                for name in discarded where name==URL(fileURLWithPath:name).lastPathComponent {
+                    let url=audioFolder.appendingPathComponent(name)
+                    if FileManager.default.fileExists(atPath:url.path) { try? FileManager.default.removeItem(at:url) }
+                }
+            }
             schedulePreload()
         } catch { self.error = "Could not save: \(error.localizedDescription)" }
     }
@@ -421,6 +434,7 @@ import CryptoKit
         defer { importing=false;transferProgress="";schedulePreload() }
         let fingerprint=try? outboundFingerprint(profile)
         let selected=profile.selectedLibrary(library),audioFolder=audioFolder,usbRoot=usbRoot,usb=usbLibrary
+        let identityFile=root.appendingPathComponent("audio-identities.json")
         let catalogBackup=usbFile?.deletingLastPathComponent().appendingPathComponent("original-exportLibrary.db")
         let stage=root.appendingPathComponent("Experimental Exports").appendingPathComponent(UUID().uuidString+".stage")
         let report: @Sendable (Int,Int,String)->Void = { [weak self] i,n,title in
@@ -464,7 +478,9 @@ import CryptoKit
                 if !exportProfile.fields.memoryCues && !exportProfile.fields.hotCues { track.cues=[] }
                 sources.append(.init(track:track,audio:url,analysis:analysis,artwork:artwork,preserveGrid:exportProfile.fields.beatgrid,includeKey:exportProfile.fields.key))
             }
-            return try await ExperimentalUSBWriter.stage(sources,library:selected,at:stage,progress:report)
+            let manifest=try await ExperimentalUSBWriter.stage(sources,library:selected,at:stage,progress:report)
+            var cache=AudioIdentityCache(file:identityFile);try cache.recordConversions(manifest,under:stage);try cache.save()
+            return manifest
         }
         let workerID=UUID();usbWorkers[workerID]={ worker.cancel() }
         defer { usbWorkers.removeValue(forKey:workerID) }
@@ -476,6 +492,9 @@ import CryptoKit
             experimentalStage=stage;experimentalSummary="\(manifest.tracks) tracks · \(manifest.playlists) playlists"
             experimentalWarnings=manifest.warnings ?? []
             experimentalConversions=manifest.conversions ?? []
+            try JSONEncoder().encode(experimentalConversions).write(to:root.appendingPathComponent("last-export-audio-adjustments.json"),options:.atomic)
+            let localRoot=root,retained=stage,names=Set(library.tracks.compactMap(\.hardwareWaveformFile))
+            try await runUSBWorker(priority:.utility) { try MobileStorageMaintenance.prune(root:localRoot,keeping:retained,waveforms:names) }
             notice=isUSBPaired ? nil : "Ready to sync." + (experimentalWarnings.isEmpty ? "" : " \(experimentalWarnings.count) artwork item(s) skipped; review Artwork warnings in the export screen.") + (experimentalConversions.isEmpty ? "" : " \(experimentalConversions.count) track(s) converted to 24-bit WAV for export; library originals kept.")
         } catch {
             let message=error.localizedDescription,canceled=error is CancellationError || Task.isCancelled
@@ -528,8 +547,11 @@ import CryptoKit
             let report: @Sendable (Int,Int,String)->Void = { [weak self] i,n,path in
                 guard let owner=self else { return };Task { @MainActor in guard owner.importing else { return };owner.transferFraction=Double(i)/Double(max(1,n));owner.transferProgress="\(i)/\(n) · \(path)" }
             }
+            let identityFile=root.appendingPathComponent("audio-identities.json")
             let publishedBaseline:USBInboundBaseline? = rollback ? nil : try await runUSBWorker(priority:.utility) {
-                try USBInboundFingerprint.exportedBaseline(under:stage)
+                let manifest=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:Data(contentsOf:stage.appendingPathComponent("Recordbox-Experimental-Export.json")))
+                var cache=AudioIdentityCache(file:identityFile);try cache.recordConversions(manifest,under:stage);try cache.save()
+                return try USBInboundFingerprint.exportedBaseline(under:stage)
             }
             let inspector=usbRootInspector
             try await runUSBWorker(priority:.utility) {
@@ -543,7 +565,7 @@ import CryptoKit
                         let manifest=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:Data(contentsOf:stage.appendingPathComponent("Recordbox-Experimental-Export.json")))
                         try ExperimentalUSBWriter.validate(manifest,under:stage)
                         let required=try ExperimentalUSBWriter.exportPayloadBytes(manifest)
-                        if let capacity=try? folder.resourceValues(forKeys:[.volumeTotalCapacityKey]).volumeTotalCapacity {
+                        if let capacity=USBStorageCapacity.trusted(folder)?.total {
                             try ExperimentalUSBWriter.require(Int64(capacity)>=required+16*1024*1024,"This USB's total capacity is smaller than the staged export.")
                         }
                         report(0,1,"Replacing confirmed USB contents…")
@@ -551,18 +573,29 @@ import CryptoKit
                         try ExperimentalUSBWriter.require(current.identity==confirmedIdentity && !current.readOnly,"The USB changed before replacement. Nothing was reset.")
                         try ExperimentalUSBWriter.eraseDisposableContents(folder,progress:report)
                         let fresh=URL(fileURLWithPath:folder.path)
-                        if let available=try? fresh.resourceValues(forKeys:[.volumeAvailableCapacityKey]).volumeAvailableCapacity {
+                        if let available=USBStorageCapacity.trusted(fresh)?.available {
                             try ExperimentalUSBWriter.require(Int64(available)>=required+16*1024*1024,"The export needs "+ByteCountFormatter.string(fromByteCount:required,countStyle:.file)+"; the USB still has only "+ByteCountFormatter.string(fromByteCount:Int64(available),countStyle:.file)+" free after clearing previous libraries. The staged export is retained.")
                         }
                     }
                     try ExperimentalUSBWriter.publish(stage:stage,to:folder,progress:report)
                 }
             }
+            let completedFingerprint=currentExportManifest()?.sourceFingerprint
             notice=rollback ? "Interrupted sync rolled back." : nil
-            if !rollback,let fingerprint=currentExportManifest()?.sourceFingerprint,let preferences=usbPreferencesFolder,folder.standardizedFileURL==usbRoot?.standardizedFileURL {
-                try FileManager.default.createDirectory(at:preferences,withIntermediateDirectories:true)
-                if let publishedBaseline { try saveInboundBaseline(publishedBaseline) }
-                try fingerprint.write(to:preferences.appendingPathComponent("last-outbound-fingerprint.txt"),atomically:true,encoding:.utf8)
+            if !rollback {
+                // Reclaim completed scratch space before small local sync-state
+                // writes, which can otherwise fail on an almost-full phone.
+                do { try FileManager.default.removeItem(at:stage) }
+                catch { self.error="USB was written, but temporary export cleanup failed: "+error.localizedDescription }
+                try? FileManager.default.removeItem(at:root.appendingPathComponent("last-experimental-export.txt"))
+                experimentalStage=nil;experimentalSummary=""
+            }
+            if !rollback,let fingerprint=completedFingerprint,let preferences=usbPreferencesFolder,folder.standardizedFileURL==usbRoot?.standardizedFileURL {
+                do {
+                    try FileManager.default.createDirectory(at:preferences,withIntermediateDirectories:true)
+                    if let publishedBaseline { try saveInboundBaseline(publishedBaseline) }
+                    try fingerprint.write(to:preferences.appendingPathComponent("last-outbound-fingerprint.txt"),atomically:true,encoding:.utf8)
+                } catch { self.error="USB was written, but the iPhone could not save its sync history: "+error.localizedDescription }
             }
         } catch { self.error="USB sync did not complete: "+error.localizedDescription.trimmingCharacters(in:CharacterSet(charactersIn:". "))+". Your prepared export is retained. Tap Sync again to continue or restart after confirmation." }
     }
@@ -609,6 +642,12 @@ import CryptoKit
                 let hash = try? await runUSBWorker(priority: .utility) { try LibraryTransfer.hash(url) }
                 if let hash { change { $0.tracks[index].transferHash = hash } }
             }
+            let identityFile=root.appendingPathComponent("audio-identities.json")
+            let localTracks=library.tracks,localAudio=audioFolder
+            var payloadLocals=try await runUSBWorker(priority:.utility) {
+                var cache=AudioIdentityCache(file:identityFile)
+                let index=try cache.index(localTracks,audio:localAudio);try cache.save();return index
+            }
             for (number, original) in source.tracks.filter({ ids.contains($0.id) }).enumerated() {
                 if disconnectRequested { throw CancellationError() }
                 transferFraction=0.15+0.85*Double(number)/Double(max(1,ids.count))
@@ -619,8 +658,22 @@ import CryptoKit
                     let url = try DeviceLibrary.resolve(path, under: usbRoot)
                     let hash = try await runUSBWorker(priority: .utility) { try LibraryTransfer.hash(url) }
                     let origin = origins[path].flatMap { $0.exportSHA256 == hash ? $0.sourceSHA256 : nil }
-                    let matches = library.tracks.filter { $0.transferHash == hash || (origin != nil && $0.transferHash == origin) }
-                    guard matches.count <= 1 else { skipped += 1; continue }
+                    var matches = library.tracks.filter { $0.transferHash == hash || (origin != nil && $0.transferHash == origin) }
+                    var payload:String?
+                    if matches.isEmpty {
+                        let conversion=origins[path]
+                        let identity=try await runUSBWorker(priority:.utility) {
+                            var cache=AudioIdentityCache(file:identityFile);let value=try cache.identity(url,hash:hash)
+                            let original=conversion.flatMap { cache.originalForConverted(hash:$0.exportSHA256,payload:value) }
+                            try cache.save();return (value,original)
+                        }
+                        payload=identity.0
+                        if let original=identity.1 { matches=library.tracks.filter { $0.transferHash==original } }
+                        if matches.isEmpty,let payload { matches=payloadLocals[payload] ?? [] }
+                    }
+                    // Existing duplicate records must not cause another import or
+                    // block updates. Prefer the record with preparation edits.
+                    matches=AudioIdentityCache.preferred(matches).map { [$0] } ?? []
                     if let expected=approval?.hashes[path],expected != hash { throw ExperimentalUSBWriter.Failure.invalid("USB audio changed after the sync prompt") }
                     let applyChanges=approval==nil || approval!.changedIDs.contains(original.id) || matches.isEmpty
                     if matches.isEmpty && (!profile.audio || (approval != nil && !approval!.changedIDs.contains(original.id))) { skipped+=1;continue }
@@ -683,6 +736,7 @@ import CryptoKit
                         var filter = USBSyncProfile(); filter.fields = profile.fields
                         let clean = filter.preparationTrack(incoming)
                         destinationID = LibraryTransfer.mergeTrack(clean, hash: hash, localFile: copy.url.lastPathComponent, usbPath: nil, into: &next)
+                        if let payload,let added=next.tracks.first(where:{ $0.id==destinationID }) { payloadLocals[payload,default:[]].append(added) }
                     }
                     var proposed = mapping; proposed[original.id] = destinationID
                     if profile.playlists && approval==nil { LibraryTransfer.mergePlaylists(source, mapping: proposed, into: &next) }
@@ -990,6 +1044,10 @@ import CryptoKit
         var failures: [String] = []
         var importedCount = 0
         var playlistsByFolder: [URL: UUID] = [:]
+        let identityFile=root.appendingPathComponent("audio-identities.json"),localTracks=library.tracks,localAudio=audioFolder
+        var payloadLocals:[String:[Track]]=(try? await runUSBWorker(priority:.utility) {
+            var cache=AudioIdentityCache(file:identityFile);let index=try cache.index(localTracks,audio:localAudio);try cache.save();return index
+        }) ?? [:]
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -1020,27 +1078,37 @@ import CryptoKit
                             destination=prepared.url;filename=prepared.url.lastPathComponent
                         }
                         let details=prepared.details
-                        let track = Track(title: details.title.isEmpty ? url.deletingPathExtension().lastPathComponent : details.title,
+                        var track = Track(title: details.title.isEmpty ? url.deletingPathExtension().lastPathComponent : details.title,
                                           artist: details.artist, album: details.album, duration: details.duration,
                                           localFile: relativePath == nil ? filename : nil,
                                           usbRelativePath: relativePath)
+                        let inspected=destination
+                        let identity=try await runUSBWorker(priority:.utility) {
+                            let hash=try LibraryTransfer.hash(inspected)
+                            var cache=AudioIdentityCache(file:identityFile);let payload=try cache.identity(inspected,hash:hash);try cache.save();return (hash,payload)
+                        }
+                        track.transferHash=identity.0
+                        let candidates=library.tracks.filter { $0.transferHash==identity.0 }+(identity.1.flatMap { payloadLocals[$0] } ?? [])
+                        let existing=AudioIdentityCache.preferred(candidates),selected=existing ?? track
                         var createdPlaylist: UUID?
                         change { library in
-                            library.tracks.append(track)
+                            if existing==nil { library.tracks.append(track) }
                             if let name = playlistNames[url], let group = playlistGroups[url] {
                                 let id = playlistsByFolder[group] ?? UUID()
                                 if let index = library.playlists.firstIndex(where: { $0.id == id }) {
-                                    library.playlists[index].trackIDs.append(track.id)
+                                    if !library.playlists[index].trackIDs.contains(selected.id) { library.playlists[index].trackIDs.append(selected.id) }
                                 } else {
-                                    library.playlists.append(Playlist(id: id, name: name, trackIDs: [track.id]))
+                                    library.playlists.append(Playlist(id: id, name: name, trackIDs: [selected.id]))
                                 }
                                 createdPlaylist = id
                             }
                         }
-                        if !library.tracks.contains(where: { $0.id == track.id }) {
+                        if !library.tracks.contains(where: { $0.id == selected.id }) {
                             try? FileManager.default.removeItem(at: destination)
                             failures.append(url.lastPathComponent)
                         } else {
+                            if existing != nil { try? FileManager.default.removeItem(at:destination) }
+                            else if let payload=identity.1 { payloadLocals[payload,default:[]].append(track) }
                             importedCount += 1
                             if let id = createdPlaylist, let group = playlistGroups[url] { playlistsByFolder[group] = id }
                         }
@@ -1175,6 +1243,10 @@ import CryptoKit
     func play(_ candidate: Track, url: URL?) {
         guard track?.id != candidate.id || !playing else { return }
         toggle(candidate, url: url)
+    }
+
+    func pause() {
+        transport?.pause();playing=false;motionChanged.send()
     }
 
     func toggle(_ candidate: Track, url: URL?) {
@@ -1452,6 +1524,7 @@ extension LibraryStore {
     private func detectUSBUpdates() async throws {
         guard let usbRoot else { return }
         let sourceCatalog=hardwareCatalog,draft=usbLibrary,phone=library,audio=audioFolder,connection=usbConnection
+        let identityFile=root.appendingPathComponent("audio-identities.json")
         let digest=try await runUSBWorker(priority:.utility) { try USBInboundFingerprint.catalog(under:usbRoot) }
         let baseline=inboundBaselineFile.flatMap { try? Data(contentsOf:$0) }.flatMap { try? JSONDecoder().decode(USBInboundBaseline.self,from:$0) } ?? USBInboundBaseline()
         let progress: @Sendable (String,Double)->Void = { [weak self] text,fraction in
@@ -1487,6 +1560,9 @@ extension LibraryStore {
                 let hash=track.transferHash ?? track.localFile.flatMap { name in name==URL(fileURLWithPath:name).lastPathComponent ? try? LibraryTransfer.hash(audio.appendingPathComponent(name)) : nil }
                 if let hash { locals[hash,default:[]].append(track) }
             }
+            var identityCache=AudioIdentityCache(file:identityFile)
+            let payloadLocals=try identityCache.index(phone.tracks,audio:audio)
+            defer { try? identityCache.save() }
             let references=try DeviceAnalysis.hardwareIndex(under:usbRoot)
             let byPath=Dictionary(uniqueKeysWithValues:references.map { ($0.audioPath,$0) })
             let origins=try ExperimentalUSBWriter.conversionOrigins(under:usbRoot)
@@ -1506,12 +1582,15 @@ extension LibraryStore {
                     let fingerprint=try USBInboundFingerprint.track(track,hash:hash,revision:reference?.revision ?? "")
                     fingerprints.tracks[path]=fingerprint
                     let origin=origins[path].flatMap { $0.exportSHA256==hash ? $0.sourceSHA256 : nil }
-                    let candidates=(locals[hash] ?? [])+(origin.flatMap { locals[$0] } ?? [])
-                    let unique=Dictionary(grouping:candidates,by:\.id)
-                    guard unique.count<=1 else { return }
-                    if let local=unique.values.first?.first { mapping[track.id]=local.id }
+                    var candidates=(locals[hash] ?? [])+(origin.flatMap { locals[$0] } ?? [])
+                    if candidates.isEmpty,let payload=try identityCache.identity(url,hash:hash) {
+                        if let conversion=origins[path],let original=identityCache.originalForConverted(hash:conversion.exportSHA256,payload:payload) { candidates=locals[original] ?? [] }
+                        if candidates.isEmpty { candidates=payloadLocals[payload] ?? [] }
+                    }
+                    let localMatch=AudioIdentityCache.preferred(candidates)
+                    if let local=localMatch { mapping[track.id]=local.id }
                     if baseline.tracks[path]==fingerprint { return }
-                    guard let local=unique.values.first?.first else { changed.insert(track.id);newHashes.insert(hash);return }
+                    guard let local=localMatch else { changed.insert(track.id);newHashes.insert(hash);return }
                     var incoming=track
                     if let reference {
                         let file=try reference.load(under:usbRoot)
@@ -1562,6 +1641,7 @@ extension LibraryStore {
         do { try saveInboundBaseline(baseline) } catch { self.error="Sync completed, but its revision record could not be saved: "+error.localizedDescription }
         if error==nil {
             if outboundWasClean { markOutboundCurrent() }
+            await maintainLocalStorage()
             offerOutboundSyncIfNeeded()
         }
     }
@@ -1592,6 +1672,7 @@ extension LibraryStore {
     func reconnectKnownUSB() async {
         guard ready,!importing else { return }
         await cleanupUSBBackupsIfRequested()
+        if !localStorageMaintained { await maintainLocalStorage() }
         guard !importing else { return }
         if let usbRoot {
             if await clearUSBFromRequest(usbRoot) { return }
@@ -1788,8 +1869,10 @@ extension LibraryStore {
         guard error==nil else { return false }
         guard usbSyncOffer==nil else { error="Pair this USB before syncing.";return false }
         guard outboundIsCurrent() else { return false }
-        let inspector=usbRootInspector
+        let inspector=usbRootInspector,identityFile=root.appendingPathComponent("audio-identities.json")
         let intact=(try? await runUSBWorker(priority:.utility) {
+            var identityCache=AudioIdentityCache(file:identityFile)
+            defer { try? identityCache.save() }
             let drive=try inspector(folder)
             guard drive.identity==expectedIdentity else { return false }
             let manifest=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:Data(contentsOf:folder.appendingPathComponent("Recordbox-Experimental-Export.json")))
@@ -1801,7 +1884,10 @@ extension LibraryStore {
                 // Hardware can legitimately resize its catalog and ANLZ data.
                 // Audio payloads must still match the published size; the inbound
                 // scan above also hashes their content when checking for changes.
-                if entry.path.hasPrefix("Contents/"),(values.fileSize ?? -1) != entry.bytes { return false }
+                if entry.path.hasPrefix("Contents/"),(values.fileSize ?? -1) != entry.bytes {
+                    guard let expected=identityCache.knownIdentity(hash:entry.sha256),
+                          let actual=try identityCache.identity(url,hash:LibraryTransfer.hash(url)),actual==expected else { return false }
+                }
             }
             return true
         }) ?? false
@@ -1987,11 +2073,38 @@ extension LibraryStore {
             let system:Set<String>=[".Spotlight-V100",".fseventsd",".TemporaryItems"]
             let files=try fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
             let empty=files.allSatisfy { system.contains($0.lastPathComponent) }
-            if empty,let manifest,let available=try? folder.resourceValues(forKeys:[.volumeAvailableCapacityKey]).volumeAvailableCapacity {
+            if empty,let manifest,let available=USBStorageCapacity.trusted(folder)?.available {
                 let required=try ExperimentalUSBWriter.exportPayloadBytes(manifest)
                 try ExperimentalUSBWriter.require(Int64(available)>=required+16*1024*1024,"The selected music needs "+ByteCountFormatter.string(fromByteCount:required,countStyle:.file)+", but the USB has only "+ByteCountFormatter.string(fromByteCount:Int64(available),countStyle:.file)+" free. Select fewer playlists or use a larger USB.")
             }
             return (drive,empty ? .writeEmpty : .replace)
         }
+    }
+}
+
+
+extension LibraryStore {
+    func maintainLocalStorage() async {
+        guard ready,!importing else { return }
+        importing=true;transferProgress="Removing unused temporary exports…"
+        defer { importing=false;transferProgress="" }
+        let localRoot=root,retained=experimentalStage,names=Set(library.tracks.compactMap(\.hardwareWaveformFile)),tracks=library.tracks,audio=audioFolder
+        do { try await runUSBWorker(priority:.utility) {
+            let exports=localRoot.appendingPathComponent("Experimental Exports"),cache=localRoot.appendingPathComponent("Hardware Waveforms")
+            let beforeExport=MobileStorageMaintenance.bytes(exports),beforeCache=MobileStorageMaintenance.bytes(cache)
+            try MobileStorageMaintenance.prune(root:localRoot,keeping:retained,waveforms:names)
+            let shared=try retained.map { try MobileStorageMaintenance.shareAudio(in:$0,tracks:tracks,audio:audio) } ?? 0
+            let report:[String:Any]=["beforeExportBytes":beforeExport,"afterExportLogicalBytes":MobileStorageMaintenance.bytes(exports),"beforeCacheBytes":beforeCache,"afterCacheBytes":MobileStorageMaintenance.bytes(cache),"sharedAudioLinks":shared,"retainedCandidate":retained?.lastPathComponent ?? "none"]
+            try JSONSerialization.data(withJSONObject:report,options:.sortedKeys).write(to:localRoot.appendingPathComponent("local-storage-maintenance.json"),options:.atomic)
+        }
+            localStorageMaintained=true
+        }
+        catch { self.error="Temporary storage cleanup failed: "+error.localizedDescription }
+    }
+    func localStorageBreakdown() async -> [(String,Int64)] {
+        let localRoot=root
+        return (try? await runUSBWorker(priority:.utility) {
+            ["Audio","Experimental Exports","Hardware Waveforms"].map { ($0,MobileStorageMaintenance.bytes(localRoot.appendingPathComponent($0))) }
+        }) ?? []
     }
 }

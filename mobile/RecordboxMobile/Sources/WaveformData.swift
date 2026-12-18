@@ -5,6 +5,7 @@ import CryptoKit
 import SQLite3
 import ImageIO
 import AudioToolbox
+import Darwin
 
 struct WaveformBin: Sendable {
     var peak: Float = 0
@@ -750,29 +751,61 @@ extension ExperimentalUSBWriter {
         try require(info.sampleRate>0,"Invalid FLAC sample rate")
         return info
     }
-    /// Only an export copy is quantized; no resampling, gain change or source writes.
-    static func convertPCM24(_ source: URL, to target: URL, title: String) throws {
+    struct PCMConversionReport {
+        var peak:Double
+        var gain:Double
+        var repairedSamples:Int64
+        var reason:String {
+            var value="24-bit PCM export; original preserved"
+            if gain<1 { value+=String(format:"; uniform attenuation %.3f dB",20*log10(gain)) }
+            if repairedSamples>0 { value+="; replaced \(repairedSamples) nonfinite sample(s) with silence" }
+            return value
+        }
+    }
+    /// Two streaming passes preserve dynamics and timing: measure the complete
+    /// signal first, then apply one gain to every channel/sample of the copy.
+    @discardableResult static func convertPCM24(_ source: URL, to target: URL, title: String) throws -> PCMConversionReport {
         try require(!FileManager.default.fileExists(atPath:target.path),"Conversion destination already exists")
         var complete=false
         defer { if !complete { try? FileManager.default.removeItem(at:target) } }
         let before=try LibraryTransfer.hash(source)
         var frames:AVAudioFramePosition=0,rate=0.0,channels:AVAudioChannelCount=0
+        var report=PCMConversionReport(peak:0,gain:1,repairedSamples:0)
         do {
             let input=try AVAudioFile(forReading:source,commonFormat:.pcmFormatFloat32,interleaved:false)
             rate=input.processingFormat.sampleRate;channels=input.processingFormat.channelCount
             try require([44100,48000,88200,96000].contains(rate) && (1...2).contains(channels),"Cannot convert sample rate/channels without resampling: "+title)
-            let output=try AVAudioFile(forWriting:target,settings:[AVFormatIDKey:kAudioFormatLinearPCM,AVSampleRateKey:rate,AVNumberOfChannelsKey:channels,AVLinearPCMBitDepthKey:24,AVLinearPCMIsFloatKey:false,AVLinearPCMIsNonInterleaved:false],commonFormat:.pcmFormatFloat32,interleaved:false)
             guard let buffer=AVAudioPCMBuffer(pcmFormat:input.processingFormat,frameCapacity:8192) else { throw Failure.invalid("Cannot allocate conversion buffer: "+title) }
+            var measured:AVAudioFramePosition=0
+            while input.framePosition<input.length {
+                try Task.checkCancellation();try input.read(into:buffer)
+                guard buffer.frameLength>0,let samples=buffer.floatChannelData else { throw Failure.invalid("Short audio read: "+title) }
+                for channel in 0..<Int(channels) { for i in 0..<Int(buffer.frameLength) {
+                    let value=Double(samples[channel][i])
+                    if value.isFinite { report.peak=max(report.peak,abs(value)) }
+                    else { report.repairedSamples+=1 }
+                } }
+                measured+=AVAudioFramePosition(buffer.frameLength)
+            }
+            try require(measured==input.length,"Conversion scan frame count differs: "+title)
+            // Sparse corrupt samples can be explicitly repaired in the export
+            // copy. A substantially corrupt signal must not turn into a silent
+            // 'successful' export. Originals are never repaired or rewritten.
+            let totalSamples=Int64(measured)*Int64(channels)
+            try require(report.repairedSamples<totalSamples && report.repairedSamples<=max(32,totalSamples/1000),"Audio contains too many nonfinite samples (\(report.repairedSamples)/\(totalSamples)): "+title)
+            if report.peak>1 { report.gain=(1-1/8_388_608.0)/report.peak }
+            input.framePosition=0
+            let output=try AVAudioFile(forWriting:target,settings:[AVFormatIDKey:kAudioFormatLinearPCM,AVSampleRateKey:rate,AVNumberOfChannelsKey:channels,AVLinearPCMBitDepthKey:24,AVLinearPCMIsFloatKey:false,AVLinearPCMIsNonInterleaved:false],commonFormat:.pcmFormatFloat32,interleaved:false)
             while input.framePosition<input.length {
                 try Task.checkCancellation()
                 try autoreleasepool {
                     try input.read(into:buffer)
                     guard buffer.frameLength>0,let samples=buffer.floatChannelData else { throw Failure.invalid("Short audio read: "+title) }
                     for channel in 0..<Int(channels) { for i in 0..<Int(buffer.frameLength) {
-                        let value=samples[channel][i]
-                        guard value.isFinite && abs(value)<=1 else { throw Failure.invalid("Cannot convert without clipping or replacing nonfinite samples: "+title) }
+                        let value=Double(samples[channel][i])
+                        samples[channel][i]=value.isFinite ? Float(value*report.gain) : 0
                     } }
-                    try output.write(from:buffer);frames += AVAudioFramePosition(buffer.frameLength)
+                    try output.write(from:buffer);frames+=AVAudioFramePosition(buffer.frameLength)
                 }
             }
             try require(frames==input.length,"Conversion frame count differs: "+title)
@@ -780,7 +813,7 @@ extension ExperimentalUSBWriter {
         let check=try AVAudioFile(forReading:target),description=check.fileFormat.streamDescription.pointee
         try require(check.length==frames && check.processingFormat.sampleRate==rate && check.processingFormat.channelCount==channels && description.mBitsPerChannel==24 && description.mFormatFlags & kAudioFormatFlagIsFloat==0,"Converted audio verification failed: "+title)
         let after=try LibraryTransfer.hash(source);try require(before==after,"Source changed during conversion: "+title)
-        complete=true
+        complete=true;return report
     }
     /// A hash is checked by the caller against actual audio before using any recorded origin.
     static func conversionOrigins(under root: URL) throws -> [String:AudioConversion] {
@@ -883,7 +916,9 @@ extension ExperimentalUSBWriter {
                 let folder=root.appendingPathComponent("Conversion Work")
                 try fm.createDirectory(at:folder,withIntermediateDirectories:true)
                 let converted=folder.appendingPathComponent(source.track.id.uuidString+".wav")
-                try convertPCM24(source.audio,to:converted,title:source.track.title)
+                let conversion=try convertPCM24(source.audio,to:converted,title:source.track.title)
+                conversionReason=(conversionReason ?? "PCM conversion")+"; "+conversion.reason
+                if conversion.repairedSamples>0 { artworkWarnings.append(source.track.title+": "+conversion.reason) }
                 if let analysis=source.analysis {
                     let dat=try read(analysis),extURL=analysis.deletingPathExtension().appendingPathExtension("EXT")
                     let extended=fm.fileExists(atPath:extURL.path) ? try read(extURL) : Data()
@@ -894,6 +929,7 @@ extension ExperimentalUSBWriter {
                     if source.track.preparationGrid==nil { source.track.beatGrid=try DeviceAnalysis.grid(dat,extended:extended) }
                 }
                 source.audio=converted;source.analysis=nil // Rebuild seek-dependent tags for the new PCM bytes.
+                source.track.hardwareWaveformFile=nil;source.track.useLocalWaveform=true // Match the attenuated/repaired export signal.
                 audio=try AVAudioFile(forReading:converted);ext="wav";type=11
             }
             let format=audio.processingFormat
@@ -919,9 +955,12 @@ extension ExperimentalUSBWriter {
                 analysisPath=Self.analysisPath(for:audioPath)
             }
             let audioFolder=root.appendingPathComponent("Contents")
-            let copied=try LibraryTransfer.copy(source.audio,into:audioFolder), target=audioFolder.appendingPathComponent(filename)
-            try fm.moveItem(at:copied.url,to:target)
-            try require(try LibraryTransfer.hash(target)==copied.hash,"Copied audio checksum mismatch")
+            let target=audioFolder.appendingPathComponent(filename)
+            // Candidates share immutable app-owned audio, rather than retaining
+            // a second full library. Removing a candidate only unlinks its name.
+            try fm.createDirectory(at:audioFolder,withIntermediateDirectories:true)
+            try fm.linkItem(at:source.audio,to:target)
+            let copied=LibraryTransfer.Copied(url:target,hash:try LibraryTransfer.hash(target))
             if let conversionHash,let conversionReason {
                 conversions.append(AudioConversion(trackID:source.track.id,title:source.track.title,sourceSHA256:conversionHash,exportSHA256:copied.hash,path:String(audioPath.dropFirst()),reason:conversionReason))
             }
@@ -1070,31 +1109,34 @@ extension ExperimentalUSBWriter {
             try require(!fm.fileExists(atPath:partial.path),"Unmarked staging directory already exists")
             try data.write(to:marker,options:.atomic)
         }
-        try fm.createDirectory(at:partial,withIntermediateDirectories:true)
-        for (index,entry) in manifest.files.enumerated() {
-            try Task.checkCancellation(); progress(index,manifest.files.count,entry.path)
-            let top=entry.path.split(separator:"/").first.map(String.init) ?? ""
-            if fm.fileExists(atPath:target.appendingPathComponent(top).path) { continue }
-            let source=try DeviceLibrary.resolve(entry.path,under:stage),destination=try DeviceLibrary.resolve(entry.path,under:partial)
+        let catalog="PIONEER/rekordbox/exportLibrary.db"
+        let ordered=manifest.files.sorted { a,b in
+            if (a.path==catalog) != (b.path==catalog) { return b.path==catalog }
+            return a.path<b.path
+        }
+        for (index,entry) in ordered.enumerated() {
+            try Task.checkCancellation();progress(index,ordered.count,entry.path)
+            let source=try DeviceLibrary.resolve(entry.path,under:stage)
+            let destination=try DeviceLibrary.resolve(entry.path,under:target)
             if fm.fileExists(atPath:destination.path) {
-                try require(try LibraryTransfer.hash(destination)==entry.sha256,"Interrupted staging file changed"); continue
+                try require(try LibraryTransfer.hash(destination)==entry.sha256,"Interrupted USB file changed: "+entry.path)
+                continue
             }
             try fm.createDirectory(at:destination.deletingLastPathComponent(),withIntermediateDirectories:true)
-            try copyFile(source,to:destination,expected:entry.sha256)
-        }
-        // Publish the audio directory first and the complete catalog/analysis tree last.
-        for top in ["Contents","PIONEER"] {
-            if fm.fileExists(atPath:target.appendingPathComponent(top).path) { try validate(manifest,under:target,prefix:top+"/") }
-            else {
-                try validate(manifest,under:partial,prefix:top+"/")
-                try fm.moveItem(at:partial.appendingPathComponent(top),to:target.appendingPathComponent(top))
-            }
+            // Migrate an old interrupted directory-staged export one file at a
+            // time. Never move a complete directory through a Files provider.
+            let old=try DeviceLibrary.resolve(entry.path,under:partial)
+            if fm.fileExists(atPath:old.path) {
+                try require(try LibraryTransfer.hash(old)==entry.sha256,"Interrupted staging file changed")
+                try copyFile(old,to:destination,expected:entry.sha256);try fm.removeItem(at:old)
+            } else { try copyFile(source,to:destination,expected:entry.sha256) }
         }
         try validate(manifest,under:target)
         let final=target.appendingPathComponent("Recordbox-Experimental-Export.json")
         if fm.fileExists(atPath:final.path) { try require(try Data(contentsOf:final)==data,"Export manifest changed") }
         else { try data.write(to:final,options:.atomic) }
-        try fm.removeItem(at:partial); try fm.removeItem(at:marker)
+        if fm.fileExists(atPath:partial.path) { try fm.removeItem(at:partial) }
+        try fm.removeItem(at:marker)
         progress(manifest.files.count,manifest.files.count,"Experimental export ready for XDJ-AZ testing")
     }
     /// Rollback is limited to a marked, writer-owned export. It never removes pre-existing data.
@@ -1105,7 +1147,13 @@ extension ExperimentalUSBWriter {
         let owned=try JSONDecoder().decode(Manifest.self,from:Data(contentsOf:marker))
         try require(owned==manifest,"Rollback transaction does not match")
         for top in ["PIONEER","Contents"] where fm.fileExists(atPath:target.appendingPathComponent(top).path) {
-            try validate(manifest,under:target,prefix:top+"/")
+            let allowed=Dictionary(uniqueKeysWithValues:manifest.files.map { ($0.path,$0) })
+            for entry in try entries(under:target.appendingPathComponent(top)) {
+                let path=top+"/"+entry.path
+                let completed=path.hasSuffix(".partial") ? String(path.dropLast(8)) : path
+                guard let expected=allowed[completed] else { throw Failure.invalid("Unknown file in interrupted USB export") }
+                if !path.hasSuffix(".partial") { try require(entry.sha256==expected.sha256,"Interrupted USB file changed") }
+            }
         }
         let partial=target.appendingPathComponent(".Recordbox-Export-"+manifest.id)
         if fm.fileExists(atPath:partial.path) {
@@ -1588,5 +1636,72 @@ enum USBBackupStorage {
             try fm.removeItem(at:quarantine)
         }
         return bytes
+    }
+}
+
+/// Only app-owned scratch/cache directories are pruned. Never library audio.
+enum MobileStorageMaintenance {
+    @discardableResult static func shareAudio(in candidate:URL,tracks:[Track],audio:URL) throws -> Int {
+        guard let data=try? Data(contentsOf:candidate.appendingPathComponent("Recordbox-Experimental-Export.json")),let manifest=try? JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:data) else { return 0 }
+        var shared=0
+        let fm=FileManager.default,byID=Dictionary(grouping:tracks,by: \.id)
+        for entry in manifest.files where entry.path.hasPrefix("Contents/") {
+            try Task.checkCancellation()
+            let id=UUID(uuidString:URL(fileURLWithPath:entry.path).deletingPathExtension().lastPathComponent)
+            guard let id,let track=byID[id]?.first,let name=track.localFile,name==URL(fileURLWithPath:name).lastPathComponent else { continue }
+            let source=audio.appendingPathComponent(name),target=try DeviceLibrary.resolve(entry.path,under:candidate)
+            guard let sourceInfo=try? fm.attributesOfItem(atPath:source.path),let targetInfo=try? fm.attributesOfItem(atPath:target.path) else { continue }
+            if let inode=sourceInfo[.systemFileNumber] as? NSNumber,let device=sourceInfo[.systemNumber] as? NSNumber,
+               inode==targetInfo[.systemFileNumber] as? NSNumber,device==targetInfo[.systemNumber] as? NSNumber { continue }
+            guard (sourceInfo[.size] as? NSNumber)?.intValue==entry.bytes,try LibraryTransfer.hash(source)==entry.sha256 else { continue }
+            let link=URL(fileURLWithPath:target.path+".shared-link")
+            try? fm.removeItem(at:link)
+            try fm.linkItem(at:source,to:link)
+            defer { try? fm.removeItem(at:link) }
+            let status=link.path.withCString { from in target.path.withCString { to in Darwin.rename(from,to) } }
+            guard status==0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
+            shared+=1
+        }
+        return shared
+    }
+    static func prune(root:URL,keeping:URL?,waveforms:Set<String>) throws {
+        let fm=FileManager.default,exports=root.appendingPathComponent("Experimental Exports")
+        if fm.fileExists(atPath:exports.path) {
+            try ExperimentalUSBWriter.require(try exports.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink != true,"Unsafe export cache path")
+            for item in try fm.contentsOfDirectory(at:exports,includingPropertiesForKeys:[.isSymbolicLinkKey]) {
+                if item.standardizedFileURL==keeping?.standardizedFileURL { continue }
+                guard UUID(uuidString:item.deletingPathExtension().lastPathComponent) != nil,["stage","failed"].contains(item.pathExtension) else { continue }
+                guard try item.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink != true else { continue }
+                try fm.removeItem(at:item)
+            }
+        }
+        let folder=root.appendingPathComponent("Hardware Waveforms")
+        if fm.fileExists(atPath:folder.path),try folder.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink != true {
+            for item in try fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:[.isSymbolicLinkKey]) where item.pathExtension=="rbw" && !waveforms.contains(item.lastPathComponent) {
+                if try item.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink != true { try fm.removeItem(at:item) }
+            }
+        }
+    }
+    static func bytes(_ folder:URL) -> Int64 {
+        guard let files=FileManager.default.enumerator(at:folder,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]) else { return 0 }
+        var total:Int64=0
+        for case let file as URL in files {
+            guard let info=try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),info.isRegularFile==true,info.isSymbolicLink != true else { continue }
+            total+=Int64(info.fileSize ?? 0)
+        }
+        return total
+    }
+}
+
+/// Files-provider URLs can report the phone/cache volume's capacity. Such a
+/// value must never reject an otherwise writable external USB destination.
+enum USBStorageCapacity {
+    struct Values { var total:Int64?;var available:Int64? }
+    static func trusted(_ url:URL) -> Values? {
+        var fresh=URL(fileURLWithPath:url.path);fresh.removeAllCachedResourceValues()
+        guard !url.path.contains("/LiveFiles/"),!url.path.contains("/File Provider Storage/"),
+              let info=try? fresh.resourceValues(forKeys:[.volumeIsInternalKey,.volumeIsLocalKey,.volumeTotalCapacityKey,.volumeAvailableCapacityKey]),
+              info.volumeIsInternal==false,info.volumeIsLocal==true else { return nil }
+        return Values(total:info.volumeTotalCapacity.map(Int64.init),available:info.volumeAvailableCapacity.map(Int64.init))
     }
 }

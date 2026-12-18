@@ -6,6 +6,26 @@ Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared Rec
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
+### Current storage and duplicate validation (2026-12-18)
+
+Unused export candidates and unreferenced hardware waveform caches are removed
+automatically. Compatible audio in the one pending/interrupted candidate shares
+library storage; successful sync removes that candidate. USB files publish directly,
+with the database last, without moving whole directories through Files. Phone or
+provider cache capacity is never treated as confirmed USB capacity. **Sync Manager
+→ iPhone Storage** shows usage and temporary-data cleanup.
+
+Metadata-only variants are matched by encoded audio payload and codec/trim data,
+not filenames or tag bytes, in USB and local imports. Copy checksums remain strict.
+Known converted exports retain their original identity even after tag-only changes.
+Other encodings/masters are not perceptually deduplicated, and existing unverified
+duplicates are preserved. The editor now places the overview above a
+larger detail waveform, shares hotcue pad/marker colors, groups artwork and track
+info in the header, and provides a primary Cue return/set action. Track selection
+includes Select All scoped to visible results.
+
+See [validation and limitations](Tests/STORAGE_IDENTITY_EDITOR_VALIDATION.md).
+
 ### Current USB storage policy
 
 Automatic full-USB backups are disabled. One-time named-drive pairing authorizes removal of existing USB contents without retaining another full copy on the phone or USB. The phone music library and edits are kept. The staged export and small transaction records remain for resuming an interrupted write; they do not restore the previous USB library. Temporary-build maintenance is kept out of the normal sync page; legacy USB backup copies have been removed separately from music and current exports. Older backup descriptions below are historical and superseded by this policy.
@@ -304,7 +324,7 @@ Saved hot-cue pads now use distinct A–H colors with dark text; empty pads are 
 
 ### Compatible PCM export copies and progress
 
-Float/unsupported-bit-depth linear PCM WAV/AIFF is converted locally to 24-bit integer WAV for the export copy only. Sample rate, channels, frame count, cue/grid timing and the library original stay unchanged. This changes sample precision; it does not normalize gain or resample. Over-range/nonfinite samples are rejected rather than silently clipped. Seek-dependent analysis is rebuilt for the new audio bytes, so original phrase/vocal data and container-only markers/tags are not copied into the new WAV. Source metadata/artwork and modeled cues/grids remain in the export catalog/analysis. Other unsupported formats/sample rates/channels are still rejected.
+Float/unsupported-bit-depth linear PCM WAV/AIFF is converted locally to 24-bit integer WAV for the export copy only. Sample rate, channels, frame count, cue/grid timing and the library original stay unchanged. This changes sample precision without resampling. A complete-signal scan measures headroom first; over-range float audio receives one uniform, stereo-linked attenuation before 24-bit quantization. Sparse nonfinite samples are counted and repaired in the export copy with a persistent conversion report; substantially corrupt signals are rejected. In-range audio retains unity gain. Seek-dependent analysis is rebuilt for the new audio bytes, so original phrase/vocal data and container-only markers/tags are not copied into the new WAV. Source metadata/artwork and modeled cues/grids remain in the export catalog/analysis. Other unsupported formats/sample rates/channels are still rejected.
 
 Review **Converted audio** under the last validated export. The manifest records source/export audio hashes and paths. A returning USB's conversion record is considered only when the actual audio hash matches its recorded export hash and matching manifest entry; this lets the app update the existing original track instead of copying a duplicate. Modified audio or ambiguous identities are not automatically treated as that original. Cue differences still require consent. Keep the export manifest on the USB for this matching; moving/reorganizing converted audio outside the recorded paths is not supported yet.
 

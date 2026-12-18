@@ -1,0 +1,117 @@
+import Foundation
+import AVFoundation
+
+@main struct StorageAndAudioIdentityTests {
+    @MainActor static func main() async throws {
+        let hot=CuePoint(seconds:0.5,hotSlot:0),memory=CuePoint(seconds:0.1,name:"Imported memory")
+        let cues=CuePoint.settingPrimary(CuePoint.settingPrimary([hot,memory],seconds:1),seconds:1.5)
+        precondition(cues.filter { $0.name=="Main Cue" && $0.hotSlot==nil }.count==1 && cues.contains(hot) && cues.contains(memory))
+        precondition(CuePoint.primary(in:cues)?.seconds==1.5)
+        let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("storage-identity-"+UUID().uuidString)
+        try fm.createDirectory(at:root,withIntermediateDirectories:true)
+        defer { try? fm.removeItem(at:root) }
+        let phone=root.appendingPathComponent("Phone"),folder=phone.appendingPathComponent("Audio"),usb=root.appendingPathComponent("USB")
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true);try fm.createDirectory(at:usb,withIntermediateDirectories:true)
+        let audio=folder.appendingPathComponent("original.wav"),format=AVAudioFormat(standardFormatWithSampleRate:44100,channels:1)!
+        do {
+            let file=try AVAudioFile(forWriting:audio,settings:[AVFormatIDKey:kAudioFormatLinearPCM,AVSampleRateKey:44100,AVNumberOfChannelsKey:1,AVLinearPCMBitDepthKey:16,AVLinearPCMIsFloatKey:false],commonFormat:.pcmFormatFloat32,interleaved:false)
+            let buffer=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:88200)!;buffer.frameLength=88200
+            for i in 0..<88200 { buffer.floatChannelData![0][i]=Float(0.25*sin(Double(i)*0.11)) }
+            try file.write(from:buffer)
+        }
+        var bytes=try Data(contentsOf:audio)
+        let tagged=root.appendingPathComponent("tagged.wav")
+        bytes.append(Data("LIST".utf8));bytes.append(contentsOf:[4,0,0,0]);bytes.append(Data("INFO".utf8))
+        var size=UInt32(bytes.count-8).littleEndian
+        withUnsafeBytes(of:&size) { bytes.replaceSubrange(4..<8,with:$0) };try bytes.write(to:tagged)
+        let raw=try LibraryTransfer.hash(audio),taggedRaw=try LibraryTransfer.hash(tagged)
+        let payload=try AudioPayloadIdentity.fingerprint(audio),taggedPayload=try AudioPayloadIdentity.fingerprint(tagged)
+        precondition(raw != taggedRaw && payload==taggedPayload,"Container metadata must not create a new audio identity")
+        var changed=bytes
+        let samples=bytes.range(of:Data("data".utf8))!.upperBound+4
+        changed[samples+1000] ^= 127
+        let different=root.appendingPathComponent("different.wav");try changed.write(to:different)
+        let other=try AudioPayloadIdentity.fingerprint(different);precondition(other != payload,"Different audio must not merge based on name/duration")
+        if CommandLine.arguments.count>1 {
+            let mp3=URL(fileURLWithPath:CommandLine.arguments[1]),copy=root.appendingPathComponent("tagged.mp3")
+            var tagged=try Data(contentsOf:mp3);tagged.append(Data("TAG".utf8));tagged.append(Data(repeating:0,count:125));try tagged.write(to:copy)
+            let originalID=try AudioPayloadIdentity.fingerprint(mp3),taggedID=try AudioPayloadIdentity.fingerprint(copy)
+            precondition(originalID==taggedID,"MP3 ID3 metadata must not change identity")
+        }
+        let aac=root.appendingPathComponent("original.m4a"),aacTagged=root.appendingPathComponent("tagged.m4a")
+        do {
+            let file=try AVAudioFile(forWriting:aac,settings:[AVFormatIDKey:kAudioFormatMPEG4AAC,AVSampleRateKey:44100,AVNumberOfChannelsKey:1,AVEncoderBitRateKey:128000],commonFormat:.pcmFormatFloat32,interleaved:false)
+            let input=try AVAudioFile(forReading:audio),buffer=AVAudioPCMBuffer(pcmFormat:input.processingFormat,frameCapacity:88200)!
+            try input.read(into:buffer);try file.write(from:buffer)
+        }
+        var aacBytes=try Data(contentsOf:aac);aacBytes.append(contentsOf:[0,0,0,8]);aacBytes.append(Data("free".utf8));try aacBytes.write(to:aacTagged)
+        let aacID=try AudioPayloadIdentity.fingerprint(aac),aacTaggedID=try AudioPayloadIdentity.fingerprint(aacTagged)
+        precondition(aacID==aacTaggedID,"MP4 container atoms must not change audio identity")
+        let track=Track(title:"Original",bpm:120,localFile:"original.wav",transferHash:raw)
+        let store=LibraryStore(root:phone,usbRootInspector:{ .init(url:$0,name:"Test USB",identity:"storage-fixture|"+$0.path,readOnly:false) })
+        store.change { $0.tracks=[track];$0.playlists=[Playlist(name:"One",trackIDs:[track.id])] }
+        await store.openUSB(usb,automaticOutbound:false)
+        var profile=USBSyncProfile();profile.entireLibrary=true
+        await store.prepareExperimentalExport(profile);precondition(store.error==nil,store.error ?? "")
+        let stage=store.experimentalStage!,entries=try ExperimentalUSBWriter.entries(under:stage,ignoreControlFiles:true)
+        let staged=stage.appendingPathComponent(entries.first { $0.path.hasPrefix("Contents/") }!.path)
+        let a=try fm.attributesOfItem(atPath:audio.path),b=try fm.attributesOfItem(atPath:staged.path)
+        precondition((a[.systemFileNumber] as? NSNumber)==(b[.systemFileNumber] as? NSNumber),"Candidate audio must share the original inode")
+        // Migrate a previous-version candidate that retained a real audio copy.
+        let oldBytes=try Data(contentsOf:staged);try fm.removeItem(at:staged);try oldBytes.write(to:staged)
+        let stale=phone.appendingPathComponent("Experimental Exports/"+UUID().uuidString+".stage")
+        try fm.createDirectory(at:stale,withIntermediateDirectories:true);try Data("old".utf8).write(to:stale.appendingPathComponent("old.bin"))
+        await store.maintainLocalStorage();precondition(!fm.fileExists(atPath:stale.path) && fm.fileExists(atPath:staged.path))
+        let migrated=try fm.attributesOfItem(atPath:staged.path)
+        precondition((a[.systemFileNumber] as? NSNumber)==(migrated[.systemFileNumber] as? NSNumber),"Legacy candidate must migrate to shared audio without losing resume")
+        await store.publishExperimentalExport(to:usb);precondition(store.error==nil && store.experimentalStage==nil && !fm.fileExists(atPath:stage.path))
+        let sourceAfter=try LibraryTransfer.hash(audio);precondition(sourceAfter==raw,"Removing candidate must preserve source audio")
+        // Replace only the USB container tags. The importer must reuse the phone track.
+        let catalog=try OneLibrary.read(Data(contentsOf:usb.appendingPathComponent("PIONEER/rekordbox/exportLibrary.db")))
+        let target=usb.appendingPathComponent(catalog.tracks[0].usbRelativePath!)
+        try bytes.write(to:target)
+        await store.openUSB(usb,automaticOutbound:false)
+        if let offer=store.usbSyncOffer { await store.applyUSBUpdates(offer,profile:USBImportProfile()) }
+        precondition(store.error==nil && store.library.tracks.count==1 && store.library.tracks[0].id==track.id,"Tag-only changes must update instead of copying")
+        let newAudioFiles=try fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
+        precondition(newAudioFiles.count==1 && store.library.playlists.count==1)
+        let current=await store.refreshUSBForOutboundSync(profile,expectedIdentity:"storage-fixture|"+usb.path)
+        precondition(current,"Accepted tag-only size changes must not force another USB rewrite")
+        await store.importFiles([tagged]);precondition(store.error==nil && store.library.tracks.count==1,"File imports must also reuse metadata-only duplicates")
+        await store.importFiles([different]);precondition(store.error==nil && store.library.tracks.count==2,"Distinct payloads must remain separate tracks")
+        let alias=Track(title:"Shared reference",localFile:"original.wav")
+        store.change { $0.tracks.append(alias) };store.change { $0.removeTrack(alias.id) }
+        precondition(fm.fileExists(atPath:audio.path),"Deleting one reference must preserve another track's audio")
+        let removed=store.library.tracks.first { $0.id != track.id }!
+        let removedFile=folder.appendingPathComponent(removed.localFile!)
+        store.change { $0.removeTrack(removed.id) }
+        precondition(!fm.fileExists(atPath:removedFile.path) && fm.fileExists(atPath:audio.path),"Explicit library deletion must release its unreferenced audio")
+        // Conversion origins remain valid when the exported container is retagged:
+        // original float/gain and USB integer payloads are intentionally different.
+        let floatPhone=root.appendingPathComponent("FloatPhone"),floatAudio=floatPhone.appendingPathComponent("Audio")
+        try fm.createDirectory(at:floatAudio,withIntermediateDirectories:true)
+        let floatSource=floatAudio.appendingPathComponent("float.wav")
+        do {
+            let file=try AVAudioFile(forWriting:floatSource,settings:format.settings),buffer=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:88200)!
+            buffer.frameLength=88200;buffer.floatChannelData![0].initialize(repeating:1.2,count:88200);try file.write(from:buffer)
+        }
+        let floatStore=LibraryStore(root:floatPhone,usbRootInspector:{ .init(url:$0,name:"Converted USB",identity:"converted-fixture|"+$0.path,readOnly:false) })
+        let floatTrack=Track(title:"Float",bpm:120,localFile:"float.wav")
+        floatStore.change { $0.tracks=[floatTrack] }
+        let convertedUSB=root.appendingPathComponent("ConvertedUSB");try fm.createDirectory(at:convertedUSB,withIntermediateDirectories:true)
+        await floatStore.openUSB(convertedUSB,automaticOutbound:false)
+        await floatStore.prepareExperimentalExport(profile);precondition(floatStore.error==nil)
+        await floatStore.publishExperimentalExport(to:convertedUSB);precondition(floatStore.error==nil)
+        let convertedLibrary=try OneLibrary.read(Data(contentsOf:convertedUSB.appendingPathComponent("PIONEER/rekordbox/exportLibrary.db")))
+        let convertedFile=convertedUSB.appendingPathComponent(convertedLibrary.tracks[0].usbRelativePath!)
+        var convertedData=try Data(contentsOf:convertedFile);convertedData.append(Data("LIST".utf8));convertedData.append(contentsOf:[4,0,0,0]);convertedData.append(Data("INFO".utf8))
+        var convertedSize=UInt32(convertedData.count-8).littleEndian
+        withUnsafeBytes(of:&convertedSize) { convertedData.replaceSubrange(4..<8,with:$0) };try convertedData.write(to:convertedFile)
+        await floatStore.openUSB(convertedUSB,automaticOutbound:false)
+        if let offer=floatStore.usbSyncOffer { await floatStore.applyUSBUpdates(offer,profile:USBImportProfile()) }
+        precondition(floatStore.error==nil && floatStore.library.tracks.count==1 && floatStore.library.tracks[0].id==floatTrack.id,"Retagged converted audio must reuse its original float source")
+        let convertedCurrent=await floatStore.refreshUSBForOutboundSync(profile,expectedIdentity:"converted-fixture|"+convertedUSB.path)
+        precondition(convertedCurrent,"Retagged converted payload must remain up to date")
+        print("PASS: audio payload identity ignores tags; different audio stays distinct; shared candidate audio; old candidates pruned; successful export removed; direct publication and metadata-only USB import deduplicate")
+    }
+}
