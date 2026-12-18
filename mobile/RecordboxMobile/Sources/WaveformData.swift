@@ -1043,7 +1043,7 @@ extension ExperimentalUSBWriter {
         manifest.conversions=conversions.isEmpty ? nil : conversions
         manifest.playlistOrigins=playlistOrigins
         try JSONEncoder().encode(manifest).write(to:root.appendingPathComponent("Recordbox-Experimental-Export.json"),options:.atomic)
-        try fm.removeItem(at:root.appendingPathComponent("BUILDING.txt")); progress(sources.count,sources.count,"Validated experimental export")
+        try fm.removeItem(at:root.appendingPathComponent("BUILDING.txt")); progress(sources.count,sources.count,"USB sync prepared")
         return manifest
     }
 }
@@ -1077,7 +1077,7 @@ extension ExperimentalUSBWriter {
         try fm.moveItem(at:partial,to:destination)
     }
     static func validate(_ manifest: Manifest, under root: URL, prefix: String? = nil) throws {
-        try require((1...5).contains(manifest.version) && manifest.state=="validated-experimental-unverified-hardware" && manifest.tracks>0 && !manifest.files.isEmpty,"Invalid experimental export manifest")
+        try require((1...5).contains(manifest.version) && manifest.state=="validated-experimental-unverified-hardware" && manifest.tracks>0 && !manifest.files.isEmpty,"Invalid USB sync manifest")
         try require(Set(manifest.files.map(\.path)).count==manifest.files.count && manifest.files.allSatisfy { ($0.path.hasPrefix("Contents/") || $0.path.hasPrefix("PIONEER/")) && $0.bytes>=0 },"Invalid or duplicate manifest paths")
         try require(manifest.files.contains { $0.path=="PIONEER/rekordbox/exportLibrary.db" },"Manifest has no OneLibrary catalog")
         for entry in manifest.files where prefix == nil || entry.path.hasPrefix(prefix!) {
@@ -1096,16 +1096,16 @@ extension ExperimentalUSBWriter {
     static func publish(stage: URL, to target: URL, progress: @Sendable (Int,Int,String)->Void = { _,_,_ in }) throws {
         let fm=FileManager.default, manifestURL=stage.appendingPathComponent("Recordbox-Experimental-Export.json")
         let data=try Data(contentsOf:manifestURL),manifest=try JSONDecoder().decode(Manifest.self,from:data)
-        try require(manifest.version >= 5,"This export was built by the earlier experimental writer. Build a new export before writing; the old stage is retained for recovery.")
+        try require(manifest.version >= 5,"This USB sync was prepared by an older app version. Prepare it again before writing; the previous candidate is retained for recovery.")
         try validate(manifest,under:stage)
         let marker=target.appendingPathComponent(".recordbox-export-transaction.json"), partial=target.appendingPathComponent(".Recordbox-Export-"+manifest.id)
         let visible=try fm.contentsOfDirectory(at:target,includingPropertiesForKeys:nil).filter { !$0.lastPathComponent.hasPrefix(".") }
         if fm.fileExists(atPath:marker.path) {
             let existing=try JSONDecoder().decode(Manifest.self,from:Data(contentsOf:marker))
             try require(existing==manifest,"A different interrupted export owns this USB")
-            try require(visible.allSatisfy { ["Contents","PIONEER","Recordbox-Experimental-Export.json"].contains($0.lastPathComponent) },"Unknown files appeared on this test USB")
+            try require(visible.allSatisfy { ["Contents","PIONEER","Recordbox-Experimental-Export.json"].contains($0.lastPathComponent) },"Unexpected files appeared on this USB drive")
         } else {
-            try require(visible.isEmpty,"Choose an EMPTY disposable USB/folder. Existing libraries are protected.")
+            try require(visible.isEmpty,"This USB drive is not empty. Pair it in Sync Manager before replacing its contents.")
             try require(!fm.fileExists(atPath:partial.path),"Unmarked staging directory already exists")
             try data.write(to:marker,options:.atomic)
         }
@@ -1137,7 +1137,7 @@ extension ExperimentalUSBWriter {
         else { try data.write(to:final,options:.atomic) }
         if fm.fileExists(atPath:partial.path) { try fm.removeItem(at:partial) }
         try fm.removeItem(at:marker)
-        progress(manifest.files.count,manifest.files.count,"Experimental export ready for XDJ-AZ testing")
+        progress(manifest.files.count,manifest.files.count,"USB sync complete")
     }
     /// Rollback is limited to a marked, writer-owned export. It never removes pre-existing data.
     static func rollback(stage: URL, target: URL) throws {
@@ -1588,19 +1588,19 @@ extension ExperimentalUSBWriter {
     static func eraseDisposableContents(_ target:URL,progress:@Sendable (Int,Int,String)->Void = {_,_,_ in}) throws {
         let fm=FileManager.default
         let root=try target.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
-        try require(root.isDirectory==true && root.isSymbolicLink != true,"Invalid disposable USB root")
+        try require(root.isDirectory==true && root.isSymbolicLink != true,"Invalid USB drive root")
         let system:Set<String>=[".Spotlight-V100",".fseventsd",".TemporaryItems"]
         let entries=try fm.contentsOfDirectory(at:target,includingPropertiesForKeys:nil).filter { !system.contains($0.lastPathComponent) }
         for (i,entry) in entries.enumerated() {
             try Task.checkCancellation()
             try require(entry.deletingLastPathComponent().standardizedFileURL==target.standardizedFileURL,"Unsafe USB erase path")
-            progress(i,entries.count,"Clearing disposable USB · "+entry.lastPathComponent)
+            progress(i,entries.count,"Clearing USB drive · "+entry.lastPathComponent)
             // Removing a symlink removes only the link, never its destination.
             try fm.removeItem(at:entry)
         }
         let remaining=try fm.contentsOfDirectory(atPath:target.path)
-        try require(remaining.allSatisfy { system.contains($0) },"Some disposable USB files could not be cleared")
-        progress(entries.count,entries.count,"Disposable USB cleared")
+        try require(remaining.allSatisfy { system.contains($0) },"Some USB files could not be cleared")
+        progress(entries.count,entries.count,"USB drive cleared")
     }
 }
 

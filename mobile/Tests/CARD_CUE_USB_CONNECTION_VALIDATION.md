@@ -71,3 +71,13 @@ Full-card correction validation: storage/audio identity integration suite passed
 with the new card-height assertions. Signed device and arm64/x86_64 simulator
 builds passed. Installed on CJiPhone; launch was blocked because the phone had
 locked, so updated physical gesture/toolbar verification remains outstanding.
+
+## Sync terminology cleanup
+
+Normal writer progress/error messages now refer to USB drives and USB sync,
+removing disposable/test/experimental wording from routine preparation,
+replacement and completion. Protocol marker names, manifest versions and
+recognition states remain byte-compatible. Explicit development-only reset
+restrictions retain their technical terminology. Signed iPhone build passed.
+Installation was deferred because CJiPhone reported an active USB file write;
+the running transfer was not interrupted.
