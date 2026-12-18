@@ -1,32 +1,298 @@
 // !$*UTF8*$!
-{ archiveVersion = 1; classes = {}; objectVersion = 56; objects = {
-00000000000000000000000A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionXML.swift; sourceTree = "<group>"; };
-00000000000000000000000B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
-00000000000000000000000C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
-00000000000000000000000D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordboxMobileApp.swift; sourceTree = "<group>"; };
-00000000000000000000006E = {isa = PBXBuildFile; fileRef = 00000000000000000000000A; };
-00000000000000000000006F = {isa = PBXBuildFile; fileRef = 00000000000000000000000B; };
-000000000000000000000070 = {isa = PBXBuildFile; fileRef = 00000000000000000000000C; };
-000000000000000000000071 = {isa = PBXBuildFile; fileRef = 00000000000000000000000D; };
-00000000000000000000000E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySync.swift; sourceTree = "<group>"; };
-000000000000000000000072 = {isa = PBXBuildFile; fileRef = 00000000000000000000000E; };
-00000000000000000000000F = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSyncClient.swift; sourceTree = "<group>"; };
-000000000000000000000073 = {isa = PBXBuildFile; fileRef = 00000000000000000000000F; };
-000000000000000000000010 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSyncView.swift; sourceTree = "<group>"; };
-000000000000000000000074 = {isa = PBXBuildFile; fileRef = 000000000000000000000010; };
-000000000000000000000002 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = RecordboxMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
-000000000000000000000003 = {isa = PBXGroup; children = (000000000000000000000004, 000000000000000000000005); sourceTree = "<group>"; };
-000000000000000000000004 = {isa = PBXGroup; children = (00000000000000000000000A, 00000000000000000000000B, 00000000000000000000000C, 00000000000000000000000D, 00000000000000000000000E, 00000000000000000000000F, 000000000000000000000010); path = Sources; sourceTree = "<group>"; };
-000000000000000000000005 = {isa = PBXGroup; children = (000000000000000000000002); name = Products; sourceTree = "<group>"; };
-000000000000000000000006 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (00000000000000000000006E, 00000000000000000000006F, 000000000000000000000070, 000000000000000000000071, 000000000000000000000072, 000000000000000000000073, 000000000000000000000074); runOnlyForDeploymentPostprocessing = 0; };
-000000000000000000000007 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-000000000000000000000008 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-000000000000000000000009 = {isa = PBXNativeTarget; buildConfigurationList = 0000000000000000000000C9; buildPhases = (000000000000000000000006, 000000000000000000000007, 000000000000000000000008); buildRules = (); dependencies = (); name = RecordboxMobile; productName = RecordboxMobile; productReference = 000000000000000000000002; productType = "com.apple.product-type.application"; };
-000000000000000000000001 = {isa = PBXProject; attributes = {LastUpgradeCheck = 2720; TargetAttributes = {000000000000000000000009 = {CreatedOnToolsVersion = 27.2; }; }; }; buildConfigurationList = 0000000000000000000000C8; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = 000000000000000000000003; productRefGroup = 000000000000000000000005; projectDirPath = ""; projectRoot = ""; targets = (000000000000000000000009); };
-0000000000000000000000C8 = {isa = XCConfigurationList; buildConfigurations = (0000000000000000000000CA, 0000000000000000000000CB); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-0000000000000000000000C9 = {isa = XCConfigurationList; buildConfigurations = (0000000000000000000000CC, 0000000000000000000000CD); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-0000000000000000000000CA = {isa = XCBuildConfiguration; buildSettings = {}; name = Debug; };
-0000000000000000000000CB = {isa = XCBuildConfiguration; buildSettings = {}; name = Release; };
-0000000000000000000000CC = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; CODE_SIGN_STYLE = Automatic; PRODUCT_BUNDLE_IDENTIFIER = com.scifiknux.recordbox.mobile; PRODUCT_NAME = "$(TARGET_NAME)"; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = Info.plist; INFOPLIST_KEY_CFBundleDisplayName = "Recordbox Mobile"; INFOPLIST_KEY_LSRequiresIPhoneOS = YES; INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your paired Recordbox desktop to import tracks and playlists."; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; TARGETED_DEVICE_FAMILY = "1,2"; MARKETING_VERSION = 0.2.0; CURRENT_PROJECT_VERSION = 2; ENABLE_USER_SCRIPT_SANDBOXING = YES; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; DEBUG_INFORMATION_FORMAT = dwarf; }; name = Debug; };
-0000000000000000000000CD = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; CODE_SIGN_STYLE = Automatic; PRODUCT_BUNDLE_IDENTIFIER = com.scifiknux.recordbox.mobile; PRODUCT_NAME = "$(TARGET_NAME)"; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = Info.plist; INFOPLIST_KEY_CFBundleDisplayName = "Recordbox Mobile"; INFOPLIST_KEY_LSRequiresIPhoneOS = YES; INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your paired Recordbox desktop to import tracks and playlists."; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; TARGETED_DEVICE_FAMILY = "1,2"; MARKETING_VERSION = 0.2.0; CURRENT_PROJECT_VERSION = 2; ENABLE_USER_SCRIPT_SANDBOXING = YES; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; name = Release; };
-}; rootObject = 000000000000000000000001; }
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 70;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		00000000000000000000006E /* CollectionXML.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000000A /* CollectionXML.swift */; };
+		00000000000000000000006F /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000000B /* LibraryModel.swift */; };
+		000000000000000000000070 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000000C /* LibraryStore.swift */; };
+		000000000000000000000071 /* RecordboxMobileApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000000D /* RecordboxMobileApp.swift */; };
+		000000000000000000000072 /* LibrarySync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000000E /* LibrarySync.swift */; };
+		000000000000000000000073 /* DesktopSyncClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000000F /* DesktopSyncClient.swift */; };
+		000000000000000000000074 /* DesktopSyncView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000010 /* DesktopSyncView.swift */; };
+		000000000000000000000075 /* DeviceLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000011 /* DeviceLibrary.swift */; };
+		90179EF830D11D62004C3994 /* AudioAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90179EF730D11D62004C3994 /* AudioAnalysis.swift */; };
+		90179EFA30D11F39004C3994 /* FolderImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90179EF930D11F39004C3994 /* FolderImport.swift */; };
+		90179EFC30D120EE004C3994 /* MusicFolderPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90179EFB30D120EE004C3994 /* MusicFolderPicker.swift */; };
+		9017A19A30D1F09E004C3994 /* WaveformData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9017A19930D1F09E004C3994 /* WaveformData.swift */; };
+		9017A19C30D1F0C5004C3994 /* TrackPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9017A19B30D1F0C5004C3994 /* TrackPlayerView.swift */; };
+		9017A19E30D1F0FA004C3994 /* AudioImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9017A19D30D1F0FA004C3994 /* AudioImport.swift */; };
+		9017A1A030D1F231004C3994 /* TrackArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9017A19F30D1F231004C3994 /* TrackArtwork.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		000000000000000000000002 /* RecordboxMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = RecordboxMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		00000000000000000000000A /* CollectionXML.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionXML.swift; sourceTree = "<group>"; };
+		00000000000000000000000B /* LibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
+		00000000000000000000000C /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
+		00000000000000000000000D /* RecordboxMobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordboxMobileApp.swift; sourceTree = "<group>"; };
+		00000000000000000000000E /* LibrarySync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySync.swift; sourceTree = "<group>"; };
+		00000000000000000000000F /* DesktopSyncClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSyncClient.swift; sourceTree = "<group>"; };
+		000000000000000000000010 /* DesktopSyncView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSyncView.swift; sourceTree = "<group>"; };
+		000000000000000000000011 /* DeviceLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceLibrary.swift; sourceTree = "<group>"; };
+		90179EF730D11D62004C3994 /* AudioAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioAnalysis.swift; sourceTree = "<group>"; };
+		90179EF930D11F39004C3994 /* FolderImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderImport.swift; sourceTree = "<group>"; };
+		90179EFB30D120EE004C3994 /* MusicFolderPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicFolderPicker.swift; sourceTree = "<group>"; };
+		9017A19930D1F09E004C3994 /* WaveformData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformData.swift; sourceTree = "<group>"; };
+		9017A19B30D1F0C5004C3994 /* TrackPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackPlayerView.swift; sourceTree = "<group>"; };
+		9017A19D30D1F0FA004C3994 /* AudioImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioImport.swift; sourceTree = "<group>"; };
+		9017A19F30D1F231004C3994 /* TrackArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackArtwork.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		90D9851E30D11C8C00321B59 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Assets.xcassets,
+			);
+			target = 000000000000000000000009 /* RecordboxMobile */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		90179EF030D11C06004C3994 /* Resources */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (90D9851E30D11C8C00321B59 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); path = Resources; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		000000000000000000000007 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		000000000000000000000003 = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000004 /* Sources */,
+				000000000000000000000005 /* Products */,
+				90179EF030D11C06004C3994 /* Resources */,
+			);
+			sourceTree = "<group>";
+		};
+		000000000000000000000004 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				00000000000000000000000A /* CollectionXML.swift */,
+				00000000000000000000000B /* LibraryModel.swift */,
+				00000000000000000000000C /* LibraryStore.swift */,
+				00000000000000000000000D /* RecordboxMobileApp.swift */,
+				00000000000000000000000E /* LibrarySync.swift */,
+				00000000000000000000000F /* DesktopSyncClient.swift */,
+				000000000000000000000010 /* DesktopSyncView.swift */,
+				000000000000000000000011 /* DeviceLibrary.swift */,
+				90179EF730D11D62004C3994 /* AudioAnalysis.swift */,
+				90179EF930D11F39004C3994 /* FolderImport.swift */,
+				90179EFB30D120EE004C3994 /* MusicFolderPicker.swift */,
+				9017A19930D1F09E004C3994 /* WaveformData.swift */,
+				9017A19B30D1F0C5004C3994 /* TrackPlayerView.swift */,
+				9017A19D30D1F0FA004C3994 /* AudioImport.swift */,
+				9017A19F30D1F231004C3994 /* TrackArtwork.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		000000000000000000000005 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000002 /* RecordboxMobile.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		000000000000000000000009 /* RecordboxMobile */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0000000000000000000000C9 /* Build configuration list for PBXNativeTarget "RecordboxMobile" */;
+			buildPhases = (
+				000000000000000000000006 /* Sources */,
+				000000000000000000000007 /* Frameworks */,
+				000000000000000000000008 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = RecordboxMobile;
+			productName = RecordboxMobile;
+			productReference = 000000000000000000000002 /* RecordboxMobile.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		000000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					000000000000000000000009 = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = 0000000000000000000000C8 /* Build configuration list for PBXProject "RecordboxMobile" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 000000000000000000000003;
+			productRefGroup = 000000000000000000000005 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				000000000000000000000009 /* RecordboxMobile */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		000000000000000000000008 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		000000000000000000000006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				00000000000000000000006E /* CollectionXML.swift in Sources */,
+				90179EF830D11D62004C3994 /* AudioAnalysis.swift in Sources */,
+				00000000000000000000006F /* LibraryModel.swift in Sources */,
+				90179EFC30D120EE004C3994 /* MusicFolderPicker.swift in Sources */,
+				000000000000000000000070 /* LibraryStore.swift in Sources */,
+				000000000000000000000071 /* RecordboxMobileApp.swift in Sources */,
+				000000000000000000000072 /* LibrarySync.swift in Sources */,
+				9017A19C30D1F0C5004C3994 /* TrackPlayerView.swift in Sources */,
+				000000000000000000000073 /* DesktopSyncClient.swift in Sources */,
+				000000000000000000000074 /* DesktopSyncView.swift in Sources */,
+				90179EFA30D11F39004C3994 /* FolderImport.swift in Sources */,
+				9017A19A30D1F09E004C3994 /* WaveformData.swift in Sources */,
+				000000000000000000000075 /* DeviceLibrary.swift in Sources */,
+				9017A19E30D1F0FA004C3994 /* AudioImport.swift in Sources */,
+				9017A1A030D1F231004C3994 /* TrackArtwork.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		0000000000000000000000CA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		0000000000000000000000CB /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			};
+			name = Release;
+		};
+		0000000000000000000000CC /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = KUXBMU9W4Y;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Recordbox Mobile";
+				INFOPLIST_KEY_LSRequiresIPhoneOS = YES;
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your paired Recordbox desktop to import tracks and playlists.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.3.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.scifiknux.recordbox.mobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		0000000000000000000000CD /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				DEVELOPMENT_TEAM = KUXBMU9W4Y;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Recordbox Mobile";
+				INFOPLIST_KEY_LSRequiresIPhoneOS = YES;
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your paired Recordbox desktop to import tracks and playlists.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.3.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.scifiknux.recordbox.mobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		0000000000000000000000C8 /* Build configuration list for PBXProject "RecordboxMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0000000000000000000000CA /* Debug */,
+				0000000000000000000000CB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		0000000000000000000000C9 /* Build configuration list for PBXNativeTarget "RecordboxMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0000000000000000000000CC /* Debug */,
+				0000000000000000000000CD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 000000000000000000000001 /* Project object */;
+}

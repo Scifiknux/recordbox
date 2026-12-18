@@ -2,6 +2,66 @@ import Foundation
 
 @main struct CoreTests {
     static func main() throws {
+        let memory = CuePoint(seconds: 2.123, name: "Original memory")
+        let originalHot = CuePoint(seconds: 5, hotSlot: 0, loopEnd: 8)
+        let otherHot = CuePoint(seconds: 12, hotSlot: 1)
+        let live = CuePoint.recording([memory, originalHot, otherHot], seconds: 7.345, hotSlot: 0)
+        precondition(live.contains(memory) && live.contains(otherHot) && !live.contains(originalHot))
+        precondition(live.first(where: { $0.hotSlot == 0 })?.seconds == 7.345)
+        let paused = CuePoint.recording(live, seconds: 9.876, hotSlot: nil)
+        precondition(paused.count == 4 && paused.contains(where: { $0.seconds == 9.876 && $0.hotSlot == nil }))
+        precondition(CuePoint.recording(paused, seconds: .nan, hotSlot: 0) == paused)
+        let initial = BeatGrid(bpm: 120, downbeat: 0.2)
+        let firstAnchor = initial.adding(beat: 4, seconds: 2.2)!
+        let corrected = firstAnchor.adding(beat: 240, seconds: 121.3)!
+        precondition(corrected.time(for: 0) == 0.2 && corrected.time(for: 4) == 2.2)
+        precondition(abs(corrected.time(for: 240) - 121.3) < 0.0001)
+        precondition(abs(corrected.beat(at: corrected.time(for: 120)) - 120) < 0.0001)
+        precondition(corrected.time(for: 120) > initial.time(for: 120))
+        let following = corrected.addingTap(seconds: 121.8, previous: .init(beat: 240, seconds: 121.3))!
+        precondition(following.1.beat == 241)
+        precondition(corrected.addingTap(seconds: 121.32, previous: .init(beat: 240, seconds: 121.3)) == nil)
+        precondition(corrected.adding(beat: 241, seconds: 121.31) == nil)
+        let smoothed = corrected.adding(beat: 240, seconds: 121.32)!.adding(beat: 240, seconds: 121.28)!
+        precondition(abs(smoothed.time(for: 240) - 121.3) < 0.0001)
+        let legacyGrid = try JSONDecoder().decode(BeatGrid.self, from: Data("{\"bpm\":120,\"downbeat\":0.2,\"machineAligned\":false}".utf8))
+        precondition(legacyGrid.valid && legacyGrid.time(for: 4) == 2.2)
+        var global = BeatGrid(bpm: 119.5, downbeat: 0.2)
+        for beat in [0, 1, 2, 3, 60, 61, 62, 120, 121] {
+            let jitter = beat % 2 == 0 ? 0.018 : -0.018
+            global = global.adding(beat: beat, seconds: 0.2 + Double(beat) * 0.5 + jitter)!
+        }
+        global = global.adding(beat: 40, seconds: 20.45)!.fittingSteadyTempo()
+        precondition(global.steadyTempo == true && abs(global.bpm - 120) < 0.15)
+        precondition(abs(global.time(for: 160) - 80.2) < 0.05)
+        let locked = global.settingFirstBeat(at: 30.2)!
+        precondition(abs(locked.time(for: 0) - 30.2) < 0.00001 && locked.firstBeatSeconds == 30.2)
+        precondition(abs(locked.time(for: 100) - 80.2) < 0.05)
+        var stableAnalysis = TrackAnalysis(bpm: 120, tempoStrength: 0.9, key: nil, keyStrength: 0, sections: [], analyzedDuration: 180)
+        stableAnalysis.tempoRegions = [.init(seconds: 0, bpm: 120, strength: 0.9), .init(seconds: 60, bpm: 60, strength: 0.9), .init(seconds: 120, bpm: 120, strength: 0.9)]
+        precondition(stableAnalysis.tempoSpread(reference: 120) == 0)
+        stableAnalysis.tempoRegions?[2].bpm = 125
+        precondition(stableAnalysis.tempoSpread(reference: 120) == 5)
+        stableAnalysis.tempoRegions?[2].strength = 0.2
+        precondition(stableAnalysis.tempoSpread(reference: 120) == nil)
+        var syncSource = Track(title: "Sync source", key: "8A", notes: "new notes", cues: [CuePoint(seconds: 1), CuePoint(seconds: 2, hotSlot: 0)], tags: "new tag", playCount: 3)
+        syncSource.beatGrid = BeatGrid(bpm: 120, downbeat: 0)
+        let targetCue = CuePoint(seconds: 9, hotSlot: 0)
+        let syncTarget = Track(title: "target", key: "9B", notes: "keep notes", localFile: "keep.mp3", cues: [targetCue], tags: "keep tag", playCount: 17)
+        var fields = USBSyncFields(); fields.hotCues = false; fields.key = false; fields.playCount = false; fields.tags = false
+        let selectivelySynced = fields.applying(syncSource, to: syncTarget)
+        precondition(selectivelySynced.localFile == "keep.mp3" && selectivelySynced.key == "9B" && selectivelySynced.playCount == 17)
+        precondition(selectivelySynced.cues?.contains(targetCue) == true && selectivelySynced.cues?.contains(where: { $0.seconds == 1 }) == true)
+        precondition(selectivelySynced.notes == "keep notes" && selectivelySynced.tags == "keep tag")
+        var syncProfile = USBSyncProfile(); syncProfile.fields = fields
+        let payload = syncProfile.preparationTrack(syncSource)
+        precondition(payload.key.isEmpty && payload.playCount == nil && payload.cues?.allSatisfy({ $0.hotSlot == nil }) == true)
+        var playlistSource = Library(); playlistSource.tracks = [syncSource, syncTarget]
+        let chosen = Playlist(name: "Chosen", trackIDs: [syncSource.id, syncSource.id])
+        playlistSource.playlists = [chosen, Playlist(name: "Other", trackIDs: [syncTarget.id])]
+        syncProfile.playlistIDs = [chosen.id]
+        precondition(syncProfile.selectedTrackIDs(in: playlistSource) == [syncSource.id])
+        precondition(syncProfile.selectedLibrary(playlistSource).playlists.count == 1)
         let input = """
         <?xml version="1.0" encoding="UTF-8"?>
         <DJ_PLAYLISTS Version="1.0.0">
@@ -18,6 +78,18 @@ import Foundation
         precondition(imported.tracks[0].bpm == 126.5 && imported.tracks[0].matches("night 8A"))
         precondition(imported.playlists[0].name == "Gig / Opening")
         precondition(imported.tracks(in: imported.playlists[0]).map(\.title) == ["Afterglow", "Night & Day"])
+
+        var batch = imported
+        let batchIDs = Set(batch.tracks.map(\.id))
+        let otherPlaylist = batch.addPlaylist("Keep membership")!
+        for track in batch.tracks { batch.add(track.id, to: otherPlaylist) }
+        batch.removeTracks(batchIDs, from: batch.playlists[0].id)
+        precondition(batch.tracks.count == 2 && batch.playlists[0].trackIDs.isEmpty)
+        precondition(Set(batch.playlists[1].trackIDs) == batchIDs)
+        let removed = batch.tracks[0].id
+        batch.removeTracks([removed])
+        precondition(batch.tracks.count == 1 && !batch.playlists[1].trackIDs.contains(removed))
+        precondition(batch.playlists[1].trackIDs == [batch.tracks[0].id])
 
         var local = imported
         let id = local.playlists[0].id
@@ -40,6 +112,39 @@ import Foundation
         precondition(roundtrip.tracks(in: roundtrip.playlists[0]).map(\.title) == ["Night & Day", "Afterglow"])
         precondition(roundtrip.tracks[0].notes == "Mobile edit")
         let demo = Library.example
+        precondition(PlaylistDrag.isRemovalSwipe(x: -100, y: 5))
+        precondition(!PlaylistDrag.isRemovalSwipe(x: 100, y: 5))
+        precondition(!PlaylistDrag.isRemovalSwipe(x: -70, y: 100))
+        precondition(!PlaylistDrag.isRemovalSwipe(x: .nan, y: 0))
+        precondition(PlaylistDrag.destination(from: 0, dropY: 130, rowCenters: [0: 25, 1: 75, 2: 125]) == 3)
+        precondition(PlaylistDrag.destination(from: 2, dropY: 0, rowCenters: [0: 25, 1: 75, 2: 125]) == 0)
+        precondition(PlaylistDrag.destination(from: 0, dropY: .nan, rowCenters: [0: 25, 1: 75]) == nil)
+        precondition(PlaylistDrag.destination(from: 0, dropY: 30, rowCenters: [0: 25]) == nil)
+        var playlistRemoval = demo
+        let selectedTrack = demo.tracks[0].id
+        let selectedPlaylist = demo.playlists[0].id
+        let secondPlaylist = Playlist(name: "Keep", trackIDs: [selectedTrack])
+        playlistRemoval.playlists.append(secondPlaylist)
+        playlistRemoval.playlists[0].trackIDs.append(selectedTrack)
+        playlistRemoval.removeTrack(selectedTrack, from: selectedPlaylist)
+        precondition(playlistRemoval.tracks == demo.tracks)
+        precondition(playlistRemoval.playlists[0].trackIDs == demo.playlists[0].trackIDs.filter { $0 != selectedTrack })
+        precondition(playlistRemoval.playlists[1] == secondPlaylist)
+        let unchangedRemoval = playlistRemoval
+        playlistRemoval.removeTrack(selectedTrack, from: UUID())
+        precondition(playlistRemoval == unchangedRemoval)
+        var removable = demo
+        let removedID = removable.tracks[0].id
+        let retainedTracks = removable.tracks.filter { $0.id != removedID }
+        removable.playlists[0].trackIDs.append(removedID)
+        removable.removeTrack(removedID)
+        precondition(removable.tracks == retainedTracks)
+        precondition(removable.playlists.allSatisfy { !$0.trackIDs.contains(removedID) })
+        let afterRemoval = removable
+        removable.removeTrack(UUID())
+        precondition(removable == afterRemoval)
+        let restoredRemoval = try JSONDecoder().decode(Library.self, from: JSONEncoder().encode(removable))
+        precondition(restoredRemoval == removable)
         precondition(CollectionXML.write(playlist: demo.playlists[0], library: demo).1 == 4)
 
         let persisted = try JSONDecoder().decode(Library.self, from: JSONEncoder().encode(local))
