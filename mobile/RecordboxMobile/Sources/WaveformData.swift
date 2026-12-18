@@ -1140,6 +1140,7 @@ extension ExperimentalUSBWriter {
                 } else { try copyFile(source,to:destination,expected:entry.sha256) }
             }
         }
+        progress(0,1,"Validating USB files…")
         try validate(manifest,under:target)
         let final=target.appendingPathComponent("Recordbox-Experimental-Export.json")
         if fm.fileExists(atPath:final.path) { try require(try Data(contentsOf:final)==data,"Export manifest changed") }

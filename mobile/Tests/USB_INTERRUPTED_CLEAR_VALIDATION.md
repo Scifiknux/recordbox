@@ -45,3 +45,20 @@ after that restored USB comparison; no additional full USB backup was created.
 The physical inbound retry completed with 1,548 updated records, zero copied audio
 files and zero failures; the independent Contents listing contained all 1,548 audio
 files. The app remained running (peak RSS about 258 MB during this check).
+
+The subsequent complete Library-to-USB publication finished at 2026-12-18
+23:38:54 UTC with no error and an idle operation status (peak RSS 301,645,824
+bytes). The final signed build was then installed and launched. The drive reopened
+at 23:39:51 UTC; the final status at 23:40:14 was idle with zero deep checks and no
+error. Volume-info/bookmark modification times establish that the drive actually
+reconnected. The last outbound fingerprint (23:38:42) and comparison receipt
+(23:38:54) stayed unchanged, and no staged-export pointer existed. This verifies a
+physical unchanged reconnect without rebuilding or publishing another export.
+The phone library still contained 1,548 tracks and 35 playlists.
+
+Publication now reports an explicit final-validation phase instead of holding on
+the last copied filename while checksums are read. The final iOS build passed and
+was installed after the active USB operation became idle. Real power loss was not
+induced on hardware; clear/publication interruption recovery is regression-tested
+with disposable fixtures, while physical missing-audio restoration and both sync
+directions completed on the device.
