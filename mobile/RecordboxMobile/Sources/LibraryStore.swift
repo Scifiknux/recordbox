@@ -268,7 +268,7 @@ import Darwin
                 let plus = try DeviceLibrary.resolve("PIONEER/rekordbox/exportLibrary.db", under: folder)
                 let hasPlus = FileManager.default.fileExists(atPath: plus.path)
                 let catalog = hasPlus ? plus : database
-                guard FileManager.default.fileExists(atPath: catalog.path) else {
+                guard FileManager.default.fileExists(atPath: catalog.path), !FileManager.default.fileExists(atPath:folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path) else {
                     let identity = SHA256.hash(data: Data(folder.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
                     return (Data(), Library(), "audio-" + identity, hasPlus, true, Data(),drive)
                 }
@@ -346,7 +346,26 @@ import Darwin
             schedulePreload()
             keepAccess = true
             hardwareCatalog = prepared.1
-            do { try await detectUSBUpdates(forceDeep:forceDeepCheck) }
+            do {
+                let pendingReplacement=FileManager.default.fileExists(atPath:folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path)
+                let pendingExport=FileManager.default.fileExists(atPath:folder.appendingPathComponent(".recordbox-export-transaction.json").path)
+                if !pendingReplacement && !pendingExport {
+                    if automaticOutbound && isUSBPaired {
+                        let tracks=self.library.tracks,audio=audioFolder,candidate=experimentalStage,identity=prepared.6.identity
+                        let report:@Sendable(Int,Int,String)->Void={ [weak self] i,n,_ in Task { @MainActor in self?.transferProgress="Restoring USB audio \(i+1)/\(n)";self?.transferFraction=Double(i)/Double(max(1,n)) } }
+                        let restored=try await runUSBWorker(priority:.utility) {
+                            let current=try inspector(folder)
+                            try ExperimentalUSBWriter.require(current.identity==identity && !current.readOnly,"USB changed before audio recovery")
+                            return try ExperimentalUSBWriter.restoreMissingAudio(under:folder,tracks:tracks,audio:audio,candidate:candidate,progress:report)
+                        }
+                        if restored>0 {
+                            let receipt:[String:Any]=["restored":restored,"date":Date().timeIntervalSince1970,"usb":prepared.6.name,"preservedCatalogAndAnalysis":true]
+                            if let data=try? JSONSerialization.data(withJSONObject:receipt) { try? data.write(to:root.appendingPathComponent("usb-audio-recovery.json"),options:.atomic) }
+                        }
+                    }
+                    try await detectUSBUpdates(forceDeep:forceDeepCheck)
+                }
+            }
             catch { self.error = "USB connected, but checking updates failed: \(error.localizedDescription)" }
         } catch {
             self.error = "Could not open USB catalog: \(error.localizedDescription)"
@@ -595,7 +614,7 @@ import Darwin
                 if replaceExisting || confirmedIdentity != nil { try ExperimentalUSBWriter.require(confirmedIdentity==drive.identity,"The selected USB changed. Choose it again before syncing.") }
                 if rollback { try ExperimentalUSBWriter.rollback(stage:stage,target:folder) }
                 else {
-                    if replaceExisting {
+                    if replaceExisting || FileManager.default.fileExists(atPath:folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path) {
                         report(0,1,"Checking staged export…")
                         let manifest=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:Data(contentsOf:stage.appendingPathComponent("Recordbox-Experimental-Export.json")))
                         try ExperimentalUSBWriter.validate(manifest,under:stage)
@@ -606,13 +625,20 @@ import Darwin
                         report(0,1,"Replacing confirmed USB contents…")
                         let current=try inspector(folder)
                         try ExperimentalUSBWriter.require(current.identity==confirmedIdentity && !current.readOnly,"The USB changed before replacement. Nothing was reset.")
-                        try ExperimentalUSBWriter.eraseDisposableContents(folder,progress:report)
-                        let fresh=URL(fileURLWithPath:folder.path)
-                        if let available=USBStorageCapacity.trusted(fresh)?.available {
-                            try ExperimentalUSBWriter.require(Int64(available)>=required+16*1024*1024,"The export needs "+ByteCountFormatter.string(fromByteCount:required,countStyle:.file)+"; the USB still has only "+ByteCountFormatter.string(fromByteCount:Int64(available),countStyle:.file)+" free after clearing previous libraries. The staged export is retained.")
+                        if try ExperimentalUSBWriter.beginReplacement(manifest,under:folder) {
+                            try ExperimentalUSBWriter.eraseDisposableContents(folder,preserving:[ExperimentalUSBWriter.replacementMarker],progress:report)
+                            try ExperimentalUSBWriter.markReplacementCleared(manifest,under:folder)
+                            let fresh=URL(fileURLWithPath:folder.path)
+                            if let available=USBStorageCapacity.trusted(fresh)?.available {
+                                try ExperimentalUSBWriter.require(Int64(available)>=required+16*1024*1024,"The export needs "+ByteCountFormatter.string(fromByteCount:required,countStyle:.file)+"; the USB still has only "+ByteCountFormatter.string(fromByteCount:Int64(available),countStyle:.file)+" free after clearing previous libraries. The staged export is retained.")
+                            }
                         }
+                        // A publishing-phase resume already occupies USB space;
+                        // do not require room for another complete payload.
                     }
                     try ExperimentalUSBWriter.publish(stage:stage,to:folder,progress:report)
+                    let replacement=folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker)
+                    if FileManager.default.fileExists(atPath:replacement.path) { try FileManager.default.removeItem(at:replacement) }
                 }
             }
             let completedFingerprint=currentExportManifest()?.sourceFingerprint
@@ -667,6 +693,7 @@ import Darwin
         if let approval,approval.connection != usbConnection { error="This USB connection changed. Check for updates again.";return }
         lastInboundSuccessfulIDs=[];lastInboundPlaylistsSucceeded=false
         let source = usbLibrary, ids = profile.selectedIDs(in: source)
+        var diagnosticFailures = [[String:String]]()
         var mapping = [UUID:UUID](), updated = 0, copied = 0, skipped = 0, failures = [String]()
         do {
             let backup = root.appendingPathComponent("Transfer Backups")
@@ -697,9 +724,11 @@ import Darwin
                 transferFraction=0.15+0.85*Double(number)/Double(max(1,ids.count))
                 transferProgress = "USB → Library \(number+1)/\(ids.count)"
                 var newCopy: URL?
+                var readStage="resolve audio", resolvedAudio=""
                 do {
                     guard let path = original.usbRelativePath else { skipped += 1; continue }
                     let url = try DeviceLibrary.resolve(path, under: usbRoot)
+                    resolvedAudio=url.path;readStage="hash USB audio"
                     let hash = try await runUSBWorker(priority: .utility) { try LibraryTransfer.hash(url) }
                     let origin = origins[path].flatMap { $0.exportSHA256 == hash ? $0.sourceSHA256 : nil }
                     var matches = library.tracks.filter { $0.transferHash == hash || (origin != nil && $0.transferHash == origin) }
@@ -722,6 +751,7 @@ import Darwin
                     if let expected=approval?.hashes[path],expected != hash { throw ExperimentalUSBWriter.Failure.invalid("USB audio changed after the sync prompt") }
                     let applyChanges=approval==nil || approval!.changedIDs.contains(original.id) || matches.isEmpty
                     if matches.isEmpty && (!profile.audio || (approval != nil && !approval!.changedIDs.contains(original.id))) { skipped+=1;continue }
+                    readStage="read USB analysis"
                     var incoming = original
                     if applyChanges, let reference = files.first(where: { $0.audioPath == path }) {
                         let metadata = incoming, fields = profile.fields, waveformFolder = root.appendingPathComponent("Hardware Waveforms")
@@ -749,6 +779,7 @@ import Darwin
                             }
                         }
                     }
+                    readStage="save library update"
                     incoming.confirmedAnalysis = ConfirmedAnalysis(bpm: incoming.bpm, key: incoming.key, grid: incoming.beatGrid)
                     var next = library
                     let destinationID: UUID
@@ -792,6 +823,8 @@ import Darwin
                     if newCopy != nil { copied += 1 } else { updated += 1 }; newCopy = nil
                 } catch {
                     if let newCopy { try? FileManager.default.removeItem(at: newCopy) }
+                    let ns=error as NSError
+                    diagnosticFailures.append(["title":original.title,"relativePath":original.usbRelativePath ?? "", "resolvedAudio":resolvedAudio,"stage":readStage,"domain":ns.domain,"code":String(ns.code),"details":String(describing:ns.userInfo)])
                     failures.append(original.title + ": " + error.localizedDescription)
                 }
             }
@@ -802,6 +835,10 @@ import Darwin
                 try JSONEncoder().encode(next).write(to:file,options:.atomic);library=next;lastInboundPlaylistsSucceeded=selected.playlists.allSatisfy { $0.trackIDs.allSatisfy { mapping[$0] != nil } }
             }
             notice = copyOnly ? "Copied \(copied) track(s); \(skipped) already present or unavailable. USB files and existing library edits were kept." : isUSBPaired ? nil : "Updated \(updated), copied \(copied), skipped \(skipped). Both audio copies are kept." + (approval == nil ? " \(cueConflicts.count) cue difference(s) need review." : "")
+            let fm=FileManager.default
+            let contents=(try? fm.contentsOfDirectory(atPath:usbRoot.appendingPathComponent("Contents").path)) ?? []
+            let diagnostics:[String:Any] = ["date":Date().timeIntervalSince1970,"root":usbRoot.path,"catalogTracks":source.tracks.count,"selectedTracks":ids.count,"copied":copied,"updated":updated,"skipped":skipped,"contentsNames":contents,"failures":diagnosticFailures]
+            if let data=try? JSONSerialization.data(withJSONObject:diagnostics,options:[.sortedKeys]) { try? data.write(to:root.appendingPathComponent("usb-inbound-diagnostics.json"),options:.atomic) }
             if !failures.isEmpty { error = "\(failures.count) failed; completed updates are saved.\n" + failures.prefix(5).joined(separator: "\n") }
         } catch { self.error = "USB → Library sync failed: " + error.localizedDescription }
     }
@@ -1955,7 +1992,7 @@ extension LibraryStore {
         error=nil;notice=nil
         // An interrupted app-owned export is not a new hardware library. Resume
         // its validated candidate before considering any USB-to-library changes.
-        if FileManager.default.fileExists(atPath:folder.appendingPathComponent(".recordbox-export-transaction.json").path) {
+        if FileManager.default.fileExists(atPath:folder.appendingPathComponent(".recordbox-export-transaction.json").path) || FileManager.default.fileExists(atPath:folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path) {
             do {
                 let (drive,action)=try await syncDestination(folder,expectedIdentity:expectedIdentity)
                 guard case .resume=action else {
@@ -2180,6 +2217,10 @@ extension LibraryStore {
             if let expectedIdentity { try ExperimentalUSBWriter.require(drive.identity==expectedIdentity,"The USB changed while preparing. Select it again before syncing.") }
             try ExperimentalUSBWriter.require(!drive.readOnly,"The USB is read-only")
             let fm=FileManager.default,marker=folder.appendingPathComponent(".recordbox-export-transaction.json")
+            if let replacement=try ExperimentalUSBWriter.replacement(under:folder) {
+                try ExperimentalUSBWriter.require(replacement.manifest==manifest,"USB replacement is interrupted; reconnect its original prepared candidate. Nothing was changed.")
+                return (drive,.resume)
+            }
             if fm.fileExists(atPath:marker.path),let manifest {
                 let size=try marker.resourceValues(forKeys:[.fileSizeKey,.isSymbolicLinkKey])
                 if size.isSymbolicLink != true,(size.fileSize ?? Int.max)<=8*1024*1024,

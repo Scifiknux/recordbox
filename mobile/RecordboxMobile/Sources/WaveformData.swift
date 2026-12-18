@@ -1593,12 +1593,79 @@ extension ExperimentalUSBWriter {
 
 
 extension ExperimentalUSBWriter {
+    static let replacementMarker = ".recordbox-replacement.json"
+    struct Replacement: Codable {
+        var manifest: Manifest
+        var clearing: Bool
+    }
+    static func replacement(under target: URL) throws -> Replacement? {
+        let url=target.appendingPathComponent(replacementMarker)
+        guard FileManager.default.fileExists(atPath:url.path) else { return nil }
+        let info=try url.resourceValues(forKeys:[.isSymbolicLinkKey,.fileSizeKey])
+        try require(info.isSymbolicLink != true && (info.fileSize ?? Int.max)<=8*1024*1024,"Invalid USB replacement marker")
+        return try JSONDecoder().decode(Replacement.self,from:Data(contentsOf:url))
+    }
+    static func saveReplacement(_ state:Replacement,under target:URL) throws {
+        let url=target.appendingPathComponent(replacementMarker)
+        try JSONEncoder().encode(state).write(to:url,options:.atomic)
+        let handle=try FileHandle(forWritingTo:url);defer { try? handle.close() };try handle.synchronize()
+    }
+    /// Persist before the first deletion. Repeated clears keep this ownership record.
+    static func beginReplacement(_ manifest:Manifest,under target:URL) throws -> Bool {
+        if let saved=try replacement(under:target) {
+            try require(saved.manifest==manifest,"Another candidate owns the interrupted USB replacement")
+            return saved.clearing
+        }
+        try saveReplacement(Replacement(manifest:manifest,clearing:true),under:target)
+        return true
+    }
+    static func markReplacementCleared(_ manifest:Manifest,under target:URL) throws {
+        guard let state=try replacement(under:target),state.manifest==manifest else { throw Failure.invalid("USB replacement ownership changed") }
+        try saveReplacement(Replacement(manifest:manifest,clearing:false),under:target)
+    }
+    /// Restore only absent audio with exact manifest bytes; never change catalog/ANLZ.
+    static func restoreMissingAudio(under target:URL,tracks:[Track],audio:URL,candidate:URL?,progress:@Sendable(Int,Int,String)->Void={_,_,_ in}) throws -> Int {
+        let fm=FileManager.default,manifestURL=target.appendingPathComponent("Recordbox-Experimental-Export.json")
+        guard fm.fileExists(atPath:manifestURL.path) else { return 0 }
+        let info=try manifestURL.resourceValues(forKeys:[.isSymbolicLinkKey,.fileSizeKey])
+        try require(info.isSymbolicLink != true && (info.fileSize ?? Int.max)<=8*1024*1024,"Invalid audio recovery manifest")
+        let manifest=try JSONDecoder().decode(Manifest.self,from:Data(contentsOf:manifestURL))
+        try require(manifest.state=="validated-experimental-unverified-hardware" && Set(manifest.files.map(\.path)).count==manifest.files.count,"Invalid audio recovery inventory")
+        let local=Dictionary(grouping:tracks,by: { $0.transferHash ?? "" })
+        let contents=target.appendingPathComponent("Contents")
+        let names=fm.fileExists(atPath:contents.path) ? try fm.contentsOfDirectory(atPath:contents.path) : []
+        let visibleAudio=Set(names.map { "Contents/"+$0 })
+        var plan=[(URL,URL,String)](),unavailable=0
+        for entry in manifest.files where entry.path.hasPrefix("Contents/") {
+            try Task.checkCancellation()
+            if visibleAudio.contains(entry.path) { continue }
+            let destination=try DeviceLibrary.resolve(entry.path,under:target)
+            guard !fm.fileExists(atPath:destination.path) else { continue }
+            var options=[URL]()
+            let id=UUID(uuidString:destination.deletingPathExtension().lastPathComponent)
+            let candidates=(local[entry.sha256] ?? []) + tracks.filter { id != nil && $0.id==id }
+            for track in candidates {
+                if let name=track.localFile,name==URL(fileURLWithPath:name).lastPathComponent { options.append(try DeviceLibrary.resolve(name,under:audio)) }
+            }
+            if let candidate { options.append(try DeviceLibrary.resolve(entry.path,under:candidate)) }
+            if let source=options.first(where: { (try? LibraryTransfer.hash($0))==entry.sha256 }) { plan.append((source,destination,entry.sha256)) }
+            else { unavailable += 1 }
+        }
+        try require(unavailable==0,"USB audio is incomplete; \(unavailable) missing file(s) cannot be restored with verified library bytes. USB cues and analysis were kept.")
+        for (i,item) in plan.enumerated() {
+            try Task.checkCancellation();progress(i,plan.count,item.1.lastPathComponent)
+            try fm.createDirectory(at:item.1.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try copyFile(item.0,to:item.1,expected:item.2)
+            try require(try LibraryTransfer.hash(item.1)==item.2,"Restored USB audio differs")
+        }
+        return plan.count
+    }
     /// Caller must verify the exact disposable volume and explicit erase authorization.
-    static func eraseDisposableContents(_ target:URL,progress:@Sendable (Int,Int,String)->Void = {_,_,_ in}) throws {
+    static func eraseDisposableContents(_ target:URL,preserving:Set<String>=[],progress:@Sendable (Int,Int,String)->Void = {_,_,_ in}) throws {
         let fm=FileManager.default
         let root=try target.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
         try require(root.isDirectory==true && root.isSymbolicLink != true,"Invalid USB drive root")
-        let system:Set<String>=[".Spotlight-V100",".fseventsd",".TemporaryItems"]
+        let system=Set([".Spotlight-V100",".fseventsd",".TemporaryItems"]).union(preserving)
         let entries=try fm.contentsOfDirectory(at:target,includingPropertiesForKeys:nil).filter { !system.contains($0.lastPathComponent) }
         for (i,entry) in entries.enumerated() {
             try Task.checkCancellation()
@@ -1754,7 +1821,7 @@ struct USBChangeSnapshot:Codable,Equatable,Sendable {
     }
     static func capture(under root:URL) throws -> USBChangeSnapshot {
         let fm=FileManager.default,root=root.resolvingSymlinksInPath().standardizedFileURL
-        guard !fm.fileExists(atPath:root.appendingPathComponent(".recordbox-export-transaction.json").path) else { throw DeviceLibrary.Failure.invalid }
+        guard !fm.fileExists(atPath:root.appendingPathComponent(".recordbox-export-transaction.json").path), !fm.fileExists(atPath:root.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path) else { throw DeviceLibrary.Failure.invalid }
         let keys:Set<URLResourceKey>=[.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey]
         var failure:Error?
         guard let enumerator=fm.enumerator(at:root,includingPropertiesForKeys:Array(keys),options:[.skipsHiddenFiles],errorHandler:{ _,error in failure=error;return false }) else { throw DeviceLibrary.Failure.invalid }

@@ -45,10 +45,60 @@ import AVFoundation
         let estimatedExport=full.tracks.first { $0.title=="A" }!, confirmedExport=full.tracks.first { $0.title=="B" }!
         precondition(estimatedExport.bpm==nil && estimatedExport.key.isEmpty,"App-only analysis must never enter the USB catalog")
         precondition(confirmedExport.bpm==123 && confirmedExport.key=="9A","Confirmed BPM/key must export independently of an absent grid")
+        let publishedManifest=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:Data(contentsOf:usb.appendingPathComponent("Recordbox-Experimental-Export.json")))
+        let absent=publishedManifest.files.first { $0.path.hasPrefix("Contents/") && URL(fileURLWithPath:$0.path).deletingPathExtension().lastPathComponent==a.id.uuidString.lowercased() }!
+        let beforeRepairCatalog=try LibraryTransfer.hash(catalog)
+        let analysisBefore=try USBChangeSnapshot.capture(under:usb).files.filter { $0.key.hasPrefix("PIONEER/") }
+        try fm.removeItem(at:usb.appendingPathComponent(absent.path))
+        let repaired=try ExperimentalUSBWriter.restoreMissingAudio(under:usb,tracks:store.library.tracks,audio:audio,candidate:nil)
+        let repairedHash=try LibraryTransfer.hash(usb.appendingPathComponent(absent.path))
+        precondition(repaired==1 && repairedHash==absent.sha256)
+        let afterRepairCatalog=try LibraryTransfer.hash(catalog)
+        let analysisAfter=try USBChangeSnapshot.capture(under:usb).files.filter { $0.key.hasPrefix("PIONEER/") }
+        precondition(beforeRepairCatalog==afterRepairCatalog && analysisBefore==analysisAfter,"Missing audio recovery must not overwrite catalog, cues or analysis")
+        try fm.removeItem(at:usb.appendingPathComponent(absent.path))
+        do { _=try ExperimentalUSBWriter.restoreMissingAudio(under:usb,tracks:[],audio:audio,candidate:nil);fatalError("Unverified recovery was allowed") } catch {}
+        precondition(!fm.fileExists(atPath:usb.appendingPathComponent(absent.path).path))
+        _=try ExperimentalUSBWriter.restoreMissingAudio(under:usb,tracks:store.library.tracks,audio:audio,candidate:nil)
         profile.entireLibrary=false;profile.playlistIDs=[one.id];store.saveSyncProfile(profile)
         await store.syncPairedUSB();precondition(store.error==nil && store.notice==nil)
         let selected=try OneLibrary.read(Data(contentsOf:catalog));precondition(selected.tracks.count==1 && selected.playlists.map(\.name)==["One"])
         precondition(store.library.tracks.count==2 && store.library.playlists.count==2,"Selection removal must not delete phone music")
+        await store.prepareExperimentalExport(profile);precondition(store.error==nil)
+        let replacementManifest=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:Data(contentsOf:store.experimentalStage!.appendingPathComponent("Recordbox-Experimental-Export.json")))
+        let clearing=try ExperimentalUSBWriter.beginReplacement(replacementManifest,under:usb)
+        precondition(clearing)
+        var wrongCandidate=replacementManifest;wrongCandidate.tracks+=1
+        do { _=try ExperimentalUSBWriter.beginReplacement(wrongCandidate,under:usb);fatalError("Another candidate acquired replacement ownership") } catch {}
+        do { _=try USBChangeSnapshot.capture(under:usb);fatalError("An interrupted clear was treated as a clean USB") } catch {}
+        // Simulate termination after deletion begins but before any new catalog is published.
+        try fm.removeItem(at:usb.appendingPathComponent(selected.tracks[0].usbRelativePath!))
+        let resumeStore=LibraryStore(root:phone,usbRootInspector:{ .init(url:$0,name:"Fixture USB",identity:"paired-fixture|"+$0.path,readOnly:false) })
+        await resumeStore.openUSB(usb,automaticOutbound:false)
+        precondition(resumeStore.error==nil && resumeStore.usbSyncOffer==nil && resumeStore.usbDeepCheckCount==0,"An interrupted clear must never import its damaged old catalog")
+        await resumeStore.syncPairedUSB()
+        precondition(resumeStore.error==nil,"Interrupted clearing must resume its owned candidate")
+        precondition(!fm.fileExists(atPath:usb.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path))
+        await store.openUSB(usb,automaticOutbound:false)
+        await store.prepareExperimentalExport(profile);precondition(store.error==nil)
+        let publishingStage=store.experimentalStage!
+        let publishingData=try Data(contentsOf:publishingStage.appendingPathComponent("Recordbox-Experimental-Export.json"))
+        let publishingManifest=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:publishingData)
+        _=try ExperimentalUSBWriter.beginReplacement(publishingManifest,under:usb)
+        try ExperimentalUSBWriter.eraseDisposableContents(usb,preserving:[ExperimentalUSBWriter.replacementMarker])
+        try ExperimentalUSBWriter.markReplacementCleared(publishingManifest,under:usb)
+        try publishingData.write(to:usb.appendingPathComponent(".recordbox-export-transaction.json"))
+        let alreadyPublished=publishingManifest.files.first { $0.path.hasPrefix("Contents/") }!
+        let publishedAudio=usb.appendingPathComponent(alreadyPublished.path)
+        try fm.createDirectory(at:publishedAudio.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try ExperimentalUSBWriter.copyFile(publishingStage.appendingPathComponent(alreadyPublished.path),to:publishedAudio,expected:alreadyPublished.sha256)
+        let publishedDate=try publishedAudio.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate
+        let publishingResume=LibraryStore(root:phone,usbRootInspector:{ .init(url:$0,name:"Fixture USB",identity:"paired-fixture|"+$0.path,readOnly:false) })
+        await publishingResume.openUSB(usb,automaticOutbound:false)
+        await publishingResume.syncPairedUSB();precondition(publishingResume.error==nil)
+        let resumedDate=try publishedAudio.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate
+        precondition(publishedDate==resumedDate,"Publishing-phase resume must retain already verified USB audio")
+        await store.openUSB(usb,automaticOutbound:false)
         let catalogHash=try LibraryTransfer.hash(catalog)
         let catalogDate=try catalog.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate
         let deepBeforeNoop=store.usbDeepCheckCount
@@ -100,6 +150,6 @@ import AVFoundation
         await store.stopAndDisconnectUSB()
         await store.forgetUSB() // Forget also works while the remembered drive is disconnected.
         precondition(!store.canForgetUSB)
-        print("PASS: explicit identity-bound pairing; silent all/selected sync and removal; silent hardware/cue import; unchanged no-op; forgetting preserves both libraries and resets trust/preferences")
+        print("PASS: verified missing-audio repair; interrupted clearing/publication recovery; explicit identity-bound pairing; silent all/selected sync and removal; silent hardware/cue import; unchanged no-op; forgetting preserves both libraries and resets trust/preferences")
     }
 }

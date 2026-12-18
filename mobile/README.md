@@ -6,6 +6,24 @@ Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared Rec
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
+### Interrupted USB replacement recovery (2026-12-18)
+
+Replacement now writes and synchronizes `.recordbox-replacement.json` before the
+first deletion. The marker records clearing/publication phases and the exact
+candidate; reconnect resumes that candidate before inspecting the incomplete USB
+catalog. It survives clearing and is removed only after publication validation.
+A different candidate cannot take over the marked replacement. This retains no
+extra full USB backup and cannot restore the previous library after a wipe.
+
+For paired app-exported drives with missing audio, reconnect can restore absent
+files from retained library/candidate bytes only when the export manifest checksum
+matches exactly. All missing sources are verified before any repair copy starts.
+Existing audio, USB catalogs, cues and ANLZ files are not overwritten by repair.
+Unpaired drives and external exports without this app's manifest are not repaired
+automatically. Unverifiable missing audio blocks automatic sync rather than
+inventing a match. Detailed read failures stay in a small phone-side diagnostic
+JSON file. See [regression coverage](Tests/USB_INTERRUPTED_CLEAR_VALIDATION.md).
+
 ### USB provider path correction (2026-12-18)
 
 Folder scans retain paths from directory names during traversal instead of slicing
