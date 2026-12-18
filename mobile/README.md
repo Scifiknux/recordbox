@@ -6,6 +6,20 @@ Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared Rec
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
+### USB copy memory and Export orientation (2026-12-18)
+
+USB audio publication drains temporary Foundation objects for every streamed
+chunk/file, preventing temporary memory from growing with the copied library.
+Matching interrupted exports resume before USB changes are imported. Export mode
+uses portrait orientation; Practice retains rotation. iPad currently requires
+full-screen presentation for that orientation policy. Card drags use screen
+coordinates and one persistent bottom-anchored card: its opaque viewport expands
+continuously to reveal the fixed-size editor while preview/editor content blends.
+Only release/cancel uses spring animation; the card never leaves a gap below it.
+
+See [memory, orientation and drag validation](Tests/SYNC_MEMORY_ORIENTATION_DRAG_VALIDATION.md)
+for reproduced results and outstanding physical checks.
+
 ### Track cards and USB connections (2026-12-18)
 
 The Library toolbar shows Export/Practice on the Library screen and Back inside

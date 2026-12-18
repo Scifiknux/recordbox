@@ -1070,7 +1070,12 @@ extension ExperimentalUSBWriter {
         let input=try FileHandle(forReadingFrom:source),output=try FileHandle(forWritingTo:partial)
         defer { try? input.close(); try? output.close() }
         var digest=SHA256()
-        while let data=try input.read(upToCount:524288),!data.isEmpty { try Task.checkCancellation();digest.update(data:data);try output.write(contentsOf:data) }
+        while try autoreleasepool(invoking:{ () throws -> Bool in
+            try Task.checkCancellation()
+            guard let data=try input.read(upToCount:524288),!data.isEmpty else { return false }
+            digest.update(data:data);try output.write(contentsOf:data)
+            return true
+        }) {}
         try output.synchronize();try output.close();try input.close()
         let actual=digest.finalize().map { String(format:"%02x",$0) }.joined()
         try require(actual==expected,"Source checksum changed during publication")
@@ -1082,9 +1087,11 @@ extension ExperimentalUSBWriter {
         try require(manifest.files.contains { $0.path=="PIONEER/rekordbox/exportLibrary.db" },"Manifest has no OneLibrary catalog")
         for entry in manifest.files where prefix == nil || entry.path.hasPrefix(prefix!) {
             try Task.checkCancellation()
-            let url=try DeviceLibrary.resolve(entry.path,under:root)
-            let size=(try FileManager.default.attributesOfItem(atPath:url.path)[.size] as? NSNumber)?.intValue
-            try require(size==entry.bytes && (try LibraryTransfer.hash(url))==entry.sha256,"Export checksum mismatch: "+entry.path)
+            try autoreleasepool {
+                let url=try DeviceLibrary.resolve(entry.path,under:root)
+                let size=(try FileManager.default.attributesOfItem(atPath:url.path)[.size] as? NSNumber)?.intValue
+                try require(size==entry.bytes && (try LibraryTransfer.hash(url))==entry.sha256,"Export checksum mismatch: "+entry.path)
+            }
         }
         if let prefix {
             let folder=root.appendingPathComponent(String(prefix.dropLast()))
@@ -1116,20 +1123,22 @@ extension ExperimentalUSBWriter {
         }
         for (index,entry) in ordered.enumerated() {
             try Task.checkCancellation();progress(index,ordered.count,entry.path)
-            let source=try DeviceLibrary.resolve(entry.path,under:stage)
-            let destination=try DeviceLibrary.resolve(entry.path,under:target)
-            if fm.fileExists(atPath:destination.path) {
-                try require(try LibraryTransfer.hash(destination)==entry.sha256,"Interrupted USB file changed: "+entry.path)
-                continue
+            try autoreleasepool {
+                let source=try DeviceLibrary.resolve(entry.path,under:stage)
+                let destination=try DeviceLibrary.resolve(entry.path,under:target)
+                if fm.fileExists(atPath:destination.path) {
+                    try require(try LibraryTransfer.hash(destination)==entry.sha256,"Interrupted USB file changed: "+entry.path)
+                    return
+                }
+                try fm.createDirectory(at:destination.deletingLastPathComponent(),withIntermediateDirectories:true)
+                // Migrate an old interrupted directory-staged export one file at a
+                // time. Never move a complete directory through a Files provider.
+                let old=try DeviceLibrary.resolve(entry.path,under:partial)
+                if fm.fileExists(atPath:old.path) {
+                    try require(try LibraryTransfer.hash(old)==entry.sha256,"Interrupted staging file changed")
+                    try copyFile(old,to:destination,expected:entry.sha256);try fm.removeItem(at:old)
+                } else { try copyFile(source,to:destination,expected:entry.sha256) }
             }
-            try fm.createDirectory(at:destination.deletingLastPathComponent(),withIntermediateDirectories:true)
-            // Migrate an old interrupted directory-staged export one file at a
-            // time. Never move a complete directory through a Files provider.
-            let old=try DeviceLibrary.resolve(entry.path,under:partial)
-            if fm.fileExists(atPath:old.path) {
-                try require(try LibraryTransfer.hash(old)==entry.sha256,"Interrupted staging file changed")
-                try copyFile(old,to:destination,expected:entry.sha256);try fm.removeItem(at:old)
-            } else { try copyFile(source,to:destination,expected:entry.sha256) }
         }
         try validate(manifest,under:target)
         let final=target.appendingPathComponent("Recordbox-Experimental-Export.json")

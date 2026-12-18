@@ -3,6 +3,7 @@ import Combine
 import UniformTypeIdentifiers
 
 @main struct RecordboxMobileApp: App {
+    @UIApplicationDelegateAdaptor(AppOrientationDelegate.self) private var appDelegate
     @StateObject private var store = LibraryStore()
     @StateObject private var player = PreviewPlayer()
     var body: some Scene {
@@ -12,6 +13,26 @@ import UniformTypeIdentifiers
                 .environmentObject(player)
                 .tint(Theme.accent)
                 .preferredColorScheme(.dark)
+        }
+    }
+}
+
+@MainActor final class AppOrientationDelegate:NSObject,UIApplicationDelegate {
+    func application(_ application:UIApplication,supportedInterfaceOrientationsFor window:UIWindow?)->UIInterfaceOrientationMask { AppOrientation.mask }
+}
+@MainActor private enum AppOrientation {
+    static var mask:UIInterfaceOrientationMask = .portrait
+    static func update(practice:Bool) {
+        mask=practice ? .allButUpsideDown : .portrait
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            for window in scene.windows {
+                var controller=window.rootViewController
+                while let current=controller {
+                    current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    controller=current.presentedViewController
+                }
+            }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations:mask))
         }
     }
 }
@@ -156,16 +177,6 @@ struct WorkspaceView: View {
                 }
                 // Reserve list space without raising the overlay's own bottom safe area.
                 .padding(.bottom, player.track != nil ? 150 : 0)
-                .overlay(alignment:.bottom) {
-                    if ui.trackEditor == nil,let current=player.track {
-                        let track=store.library.tracks.first { $0.id==current.id } ?? current
-                        GeometryReader { geometry in
-                            ExpandingTrackCard(track:track,availableHeight:max(142,geometry.size.height-8),expanded:Binding(get:{false},set:{ if $0 { searchFocused=false;ui.trackEditor=track } }))
-                                .id(track.id).padding(.bottom,8)
-                                .frame(maxHeight:.infinity,alignment:.bottom)
-                        }
-                    }
-                }
                 .simultaneousGesture(TapGesture().onEnded { searchFocused=false })
                 .background(Theme.bg)
                 .navigationTitle(ui.destination == .playlists ? "Library" : (playlist?.name ?? "All Tracks"))
@@ -229,11 +240,16 @@ struct WorkspaceView: View {
                 }
         }
         .overlay {
-            if let track=ui.trackEditor {
-                GeometryReader { geometry in
-                    ExpandingTrackCard(track:track,availableHeight:geometry.size.height,expanded:Binding(get:{true},set:{ if !$0 { ui.trackEditor=nil } }))
-                        .id(track.id).frame(maxWidth:.infinity,maxHeight:.infinity)
-                }.background(Theme.bg).ignoresSafeArea(edges:.bottom).transition(.move(edge:.bottom))
+            GeometryReader { geometry in
+                if let current=ui.trackEditor ?? player.track {
+                    let track=store.library.tracks.first { $0.id==current.id } ?? current
+                    ExpandingTrackCard(track:track,availableHeight:geometry.size.height,topEdge:geometry.frame(in:.global).minY,expanded:Binding(
+                        get:{ ui.trackEditor != nil },
+                        set:{ value in searchFocused=false;ui.trackEditor=value ? track : nil }
+                    ))
+                    .id(track.id)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.bottom)
+                }
             }
         }
         .onChange(of: store.library.tracks) { _, tracks in
@@ -246,6 +262,7 @@ struct WorkspaceView: View {
             Button("Choose folder") { ui.folderOptions = true }
             Button("Cancel",role: .cancel) {}
         }
+        .onChange(of:practiceMode,initial:true) { _,practice in AppOrientation.update(practice:practice) }
         .onChange(of: ui.destination) { _, _ in ui.search = ""; ui.sort = .original; reordering = pendingReorder != nil && playlist?.id == pendingReorder;pendingReorder=nil; clearSelection() }
         .fileImporter(isPresented: $ui.importOpen, allowedContentTypes: ui.openingUSB || ui.openingMusicFolder ? [.folder] : (ui.attachTrackID == nil && store.usbName == nil ? [.audio, .xml] : [.audio]), allowsMultipleSelection: !ui.openingUSB && !ui.openingMusicFolder && ui.attachTrackID == nil) { result in
             switch result {
@@ -1268,6 +1285,8 @@ private enum TrackTab: String, CaseIterable {
     @Published var snapping = false
     @Published var gridMessage: String?
     @Published var gridBeforeSnap: BeatGrid?
+    @Published var showingInformation=false
+    @Published var closeRequests=0
     init(track: Track) { self.track = track; self.tempo = track.bpm.map { String($0) } ?? "" }
 }
 
@@ -1277,18 +1296,17 @@ struct TrackEditor: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var ui: EditorState
     @State private var attachAudio = false
-    @State private var showInformation=false
     @State private var addToPlaylist=false
     @State private var editingGrid=false
     @State private var originalDraft:Track
     @State private var originalTempo:String
     @State private var saveFailed=false
-    @GestureState private var pullDown:CGFloat=0
     @Environment(\.scenePhase) private var scenePhase
     private var onClose: (() -> Void)?
-    fileprivate init(track: Track, state: EditorState? = nil, onClose: (() -> Void)? = nil) {
+    private var isActive:Bool
+    fileprivate init(track: Track, state: EditorState? = nil, onClose: (() -> Void)? = nil,isActive:Bool=true) {
         let editor=state ?? EditorState(track:track)
-        _ui=StateObject(wrappedValue:editor);self.onClose=onClose
+        _ui=StateObject(wrappedValue:editor);self.onClose=onClose;self.isActive=isActive
         _originalDraft=State(initialValue:editor.track);_originalTempo=State(initialValue:editor.tempo)
     }
     private func persistEdits() -> Bool {
@@ -1300,15 +1318,6 @@ struct TrackEditor: View {
     private func close() {
         guard persistEdits() else { return }
         if let onClose { onClose() } else { dismiss() }
-    }
-    private var pullDownGesture:some Gesture {
-        DragGesture(minimumDistance:12)
-            .updating($pullDown) { value,state,_ in
-                if value.translation.height>abs(value.translation.width) { state=value.translation.height }
-            }
-            .onEnded { value in
-                if TrackCardMotion.destination(horizontal:value.translation.width,vertical:value.translation.height,predictedVertical:value.predictedEndTranslation.height)==false { close() }
-            }
     }
     private var effectiveBPM: Double? { ui.track.preparationGrid?.bpm ?? Double(ui.tempo) ?? ui.track.audioAnalysis?.bpm }
     private func hotCueColor(_ slot:Int)->Color { CuePalette.color(slot) }
@@ -1485,15 +1494,17 @@ struct TrackEditor: View {
                             Text(ui.track.preparationKey.isEmpty ? "—" : ui.track.preparationKey)
                         }.font(.caption.monospacedDigit())
                     }.frame(maxWidth:.infinity,alignment:.leading)
-                    Button { showInformation.toggle() } label: { Image(systemName:showInformation ? "info.circle.fill" : "info.circle").frame(width:36,height:40) }.accessibilityLabel("Metadata and tags")
+                    Button { ui.showingInformation.toggle() } label: { Image(systemName:ui.showingInformation ? "info.circle.fill" : "info.circle").frame(width:36,height:40) }.accessibilityLabel("Metadata and tags")
                 }.padding(.horizontal,12).padding(.vertical,6).background(Theme.surface)
-                    .contentShape(Rectangle()).simultaneousGesture(showInformation ? pullDownGesture : nil)
                 if saveFailed { Text(store.error ?? "Changes could not be saved.").font(.caption).foregroundStyle(.orange).padding(8) }
-                if showInformation { metadata }
+                if ui.showingInformation { metadata }
                 else {
                     ScrollView {
                         VStack(spacing:14) {
-                            TrackWaveformPanel(track:ui.track,bpm:effectiveBPM,onCollapse:close)
+                            Group {
+                                if isActive { TrackWaveformPanel(track:ui.track,bpm:effectiveBPM) }
+                                else { Color.clear.frame(height:320) }
+                            }
                             HStack {
                                 Spacer()
                                 Button(editingGrid ? "Done editing beatgrid" : "Edit beatgrid",systemImage:"slider.horizontal.3") { editingGrid.toggle() }.font(.caption)
@@ -1508,7 +1519,6 @@ struct TrackEditor: View {
                 TrackTransport(track:ui.track,bpm:effectiveBPM,onCue:{ returnToCue() },onClearCue:{ TransportHaptics.button();ui.track.cues=CuePoint.clearingPrimary(ui.track.cues ?? []) },onAddToPlaylist:{ addToPlaylist=true },hasCue:CuePoint.primary(in:ui.track.cues ?? []) != nil,canRecordCue:canRecordCue)
             }
             .contentShape(Rectangle())
-            .simultaneousGesture(showInformation ? nil : pullDownGesture)
             .toolbar(.hidden,for:.navigationBar)
             .sheet(isPresented:$addToPlaylist) { PlaylistDestinationPicker(tracks:[ui.track]) }
             .fileImporter(isPresented: $attachAudio, allowedContentTypes: [.audio]) { result in
@@ -1528,7 +1538,14 @@ struct TrackEditor: View {
                     }
                 }
             }
-            .onAppear {
+            .onChange(of:ui.closeRequests) { _,_ in close() }
+            .onChange(of:isActive,initial:true) { _,active in
+                guard active else { ui.analyzing=false;ui.snapping=false;_=persistEdits();return }
+                guard persistEdits() else { return }
+                if let latest=store.library.tracks.first(where:{ $0.id==ui.track.id }) {
+                    ui.track=latest;ui.tempo=latest.bpm.map { String($0) } ?? ""
+                    originalDraft=latest;originalTempo=ui.tempo
+                }
                 if let cues=ui.track.cues { ui.track.cues=CuePoint.singlePrimary(cues) }
                 if let grid = ui.track.beatGrid { ui.track.beatGrid = fittedGrid(grid) }
                 player.prepare(ui.track, url: store.audioURL(ui.track))
@@ -1538,11 +1555,12 @@ struct TrackEditor: View {
             }
             .task(id:TrackEditPersistence.Draft(track:ui.track,tempo:ui.tempo)) {
                 do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
-                guard !Task.isCancelled else { return }
+                guard isActive,!Task.isCancelled else { return }
                 _=persistEdits()
             }
-            .onChange(of:scenePhase) { _,phase in if phase != .active { _=persistEdits() } }
+            .onChange(of:scenePhase) { _,phase in if isActive,phase != .active { _=persistEdits() } }
             .onReceive(player.motionChanged) { _ in
+                guard isActive else { return }
                 ui.previousGridTap = nil
                 if ui.track.beatGrid == nil { ui.beatTaps = [] }
             }
@@ -1589,8 +1607,8 @@ struct TrackEditor: View {
                     if !Task.isCancelled { ui.analysisError = error.localizedDescription }
                 }
             }
-            .task {
-                guard ui.track.cues == nil, ui.track.analysisRelativePath?.isEmpty == false else { return }
+            .task(id:isActive) {
+                guard isActive,ui.track.cues == nil, ui.track.analysisRelativePath?.isEmpty == false else { return }
                 ui.loadingCues = true
                 defer { ui.loadingCues = false }
                 do {
@@ -1598,10 +1616,8 @@ struct TrackEditor: View {
                     if !Task.isCancelled { ui.track.cues = cues.map(CuePoint.singlePrimary) }
                 } catch { ui.cueError = "Could not read existing USB cues. Original analysis is unchanged." }
             }
-            .offset(y:pullDown)
-            .animation(.spring(response:0.3,dampingFraction:0.88),value:pullDown==0)
             .onDisappear {
-                _=persistEdits()
+                if isActive { _=persistEdits() }
                 if let saved = store.library.tracks.first(where: { $0.id == ui.track.id }) { player.refreshWaveform(saved, url: store.audioURL(saved)) }
             }
 
@@ -1617,91 +1633,89 @@ enum TrackTime {
     }
 }
 
-/// One bottom-anchored card changes height; no second sheet is presented.
-struct ExpandingTrackCard: View {
-    @EnvironmentObject private var store: LibraryStore
-    @EnvironmentObject private var player: PreviewPlayer
-    let track: Track
-    let availableHeight: CGFloat
-    @Binding var expanded: Bool
-    @State private var dragY: CGFloat = 0
-    @StateObject private var editor: EditorState
-    init(track: Track, availableHeight: CGFloat, expanded: Binding<Bool>) {
-        self.track = track; self.availableHeight = availableHeight; self._expanded = expanded
-        self._editor = StateObject(wrappedValue: EditorState(track: track))
+/// One persistent host and editor expand continuously; no release-time view swap.
+struct ExpandingTrackCard:View {
+    @EnvironmentObject private var store:LibraryStore
+    @EnvironmentObject private var player:PreviewPlayer
+    let track:Track
+    let availableHeight:CGFloat
+    let topEdge:CGFloat
+    @Binding var expanded:Bool
+    @GestureState(resetTransaction:Transaction(animation:.spring(response:0.34,dampingFraction:0.88))) private var dragY:CGFloat=0
+    @StateObject private var editor:EditorState
+    init(track:Track,availableHeight:CGFloat,topEdge:CGFloat,expanded:Binding<Bool>) {
+        self.track=track;self.availableHeight=availableHeight;self.topEdge=topEdge;self._expanded=expanded
+        self._editor=StateObject(wrappedValue:EditorState(track:track))
     }
-    private func resetDraft(_ saved: Track) {
-        editor.track = saved; editor.tempo = saved.bpm.map { String($0) } ?? ""
-        editor.beatTaps = []; editor.previousGridTap = nil; editor.firstBeatPending = false
-        editor.gridBeforeSnap = nil; editor.gridMessage = nil
+    private var progress:Double { TrackCardMotion.expansion(expanded:expanded,translation:dragY,available:availableHeight) }
+    private var height:CGFloat { 142+CGFloat(progress)*max(0,availableHeight-142) }
+    private func setExpanded(_ value:Bool) {
+        withAnimation(.spring(response:0.34,dampingFraction:0.88)) { expanded=value }
     }
-    private func closeEditor() {
-        setExpanded(false)
-    }
-    private var height: CGFloat {
-        CGFloat(TrackCardMotion.height(available:availableHeight,expanded:expanded,translation:dragY))
-    }
-    private func setExpanded(_ value: Bool) {
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) { expanded = value; dragY = 0 }
-    }
-    private var headerDrag: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .onChanged { value in
-                guard abs(value.translation.height) > abs(value.translation.width) else { return }
-                dragY = expanded ? max(0,value.translation.height) : min(0,value.translation.height)
+    private var cardDrag:some Gesture {
+        DragGesture(minimumDistance:12,coordinateSpace:.global)
+            .updating($dragY) { value,state,transaction in
+                // Form scrolling remains available; its header still drags the card.
+                guard !expanded || !editor.showingInformation || value.startLocation.y<topEdge+90 else { return }
+                transaction.animation=nil;transaction.disablesAnimations=true
+                state=CGFloat(TrackCardMotion.dragOffset(expanded:expanded,horizontal:value.translation.width,vertical:value.translation.height,limit:max(0,availableHeight-142)))
             }
             .onEnded { value in
-                if let destination=TrackCardMotion.destination(horizontal:value.translation.width,vertical:value.translation.height,predictedVertical:value.predictedEndTranslation.height) { setExpanded(destination) }
-                else { withAnimation(.spring(response: 0.3)) { dragY = 0 } }
+                guard !expanded || !editor.showingInformation || value.startLocation.y<topEdge+90 else { return }
+                guard let destination=TrackCardMotion.destination(horizontal:value.translation.width,vertical:value.translation.height,predictedVertical:value.predictedEndTranslation.height) else { return }
+                if destination { setExpanded(true) }
+                else if expanded { editor.closeRequests &+= 1 }
             }
     }
-    var body: some View {
-        VStack(spacing: 0) {
-            if !expanded {
-            VStack(spacing: 6) {
-                Capsule().fill(.white.opacity(0.4)).frame(width: 34, height: 4)
-                HStack(spacing: 10) {
-                    Button { player.toggle(track, url: store.audioURL(track)) } label: {
-                        TrackArtwork(url: store.audioURL(track), size: 34)
+    private var preview:some View {
+        VStack(spacing:0) {
+            VStack(spacing:6) {
+                Capsule().fill(.white.opacity(0.4)).frame(width:34,height:4)
+                HStack(spacing:10) {
+                    Button { player.toggle(track,url:store.audioURL(track)) } label: {
+                        TrackArtwork(url:store.audioURL(track),size:34)
                             .overlay {
-                                RoundedRectangle(cornerRadius: 10).fill(.black.opacity(0.55))
-                                Image(systemName: player.track?.id == track.id && player.playing ? "pause.fill" : "play.fill")
-                                    .font(.subheadline.bold()).foregroundStyle(.white)
-                            }.frame(width: 44,height: 38).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .accessibilityLabel(player.track?.id == track.id && player.playing ? "Pause current track" : "Resume current track")
-                    Button { setExpanded(!expanded) } label: {
+                                RoundedRectangle(cornerRadius:10).fill(.black.opacity(0.55))
+                                Image(systemName:player.playing ? "pause.fill" : "play.fill").font(.subheadline.bold()).foregroundStyle(.white)
+                            }.frame(width:44,height:38).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel(player.playing ? "Pause current track" : "Resume current track")
+                    Button { setExpanded(true) } label: {
                         HStack {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment:.leading,spacing:2) {
                                 Text(track.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                                 Text(track.artist.isEmpty ? "Track editor" : track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                            Image(systemName: expanded ? "chevron.down" : "chevron.up").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
+                            }.frame(maxWidth:.infinity,alignment:.leading)
+                            Image(systemName:"chevron.up").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
                         }.contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .accessibilityLabel(expanded ? "Collapse track editor" : "Expand track editor")
+                    }.buttonStyle(.plain).accessibilityLabel("Expand track editor")
                 }
-            }.padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 7)
-                .contentShape(Rectangle())
-            }
-            if expanded {
-                TrackEditor(track: track, state: editor, onClose: closeEditor)
-                    .frame(maxWidth: .infinity,maxHeight: .infinity)
-            } else {
-                WaveformSurface(player: player, trackID: track.id, duration: player.duration,
-                                window: player.duration, overview: true, cues: track.cues ?? [], bpm:track.preparationBPM,grid:track.preparationGrid,
-                                onTap: { setExpanded(true) }, onSwipeUp: { setExpanded(true) }, accessibilityTitle: "Current track: " + track.title)
-                    .frame(maxHeight: .infinity)
-            }
+            }.padding(.horizontal,12).padding(.top,8).padding(.bottom,7)
+            WaveformSurface(player:player,trackID:track.id,duration:player.duration,window:player.duration,overview:true,cues:track.cues ?? [],bpm:track.preparationBPM,grid:track.preparationGrid,onTap:{ setExpanded(true) },accessibilityTitle:"Current track: "+track.title)
+                .frame(maxHeight:.infinity)
+        }.frame(height:142)
+    }
+    var body:some View {
+        ZStack(alignment:.top) {
+            TrackEditor(track:track,state:editor,onClose:{ setExpanded(false) },isActive:expanded || progress>0.02)
+                .frame(height:availableHeight)
+                .opacity(min(1,progress*5))
+                .allowsHitTesting(expanded)
+                .accessibilityHidden(!expanded)
+            preview
+                .opacity(max(0,1-progress*5))
+                .allowsHitTesting(!expanded)
+                .accessibilityHidden(expanded)
         }
-        .frame(height: height)
+        // Full editor layout stays fixed; only the opaque card's reveal changes.
+        .frame(height:height,alignment:.top)
+        .clipped()
+        .background { TrackArtworkBackdrop(url:store.audioURL(track)) }
+        .background(Theme.bg)
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius:18*(1-progress),topTrailingRadius:18*(1-progress)))
         .contentShape(Rectangle())
-        .simultaneousGesture(expanded ? nil : headerDrag)
-        .background { TrackArtworkBackdrop(url: store.audioURL(track)) }
-        .clipShape(UnevenRoundedRectangle(topLeadingRadius:expanded ? 0 : 18,topTrailingRadius:expanded ? 0 : 18))
-        .frame(maxWidth:.infinity)
-        .animation(.spring(response: 0.34,dampingFraction: 0.88),value: expanded)
-        .onChange(of: track.hardwareRevision) { _, _ in resetDraft(track) }
+        .simultaneousGesture(cardDrag)
+        .padding(.bottom,8*(1-progress))
+        .animation(.spring(response:0.34,dampingFraction:0.88),value:expanded)
     }
 }
 

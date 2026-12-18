@@ -4,6 +4,7 @@ import Combine
 import AVFoundation
 import UniformTypeIdentifiers
 import CryptoKit
+import Darwin
 
 @MainActor final class LibraryStore: ObservableObject {
     @Published private(set) var library = Library()
@@ -24,8 +25,9 @@ import CryptoKit
     private func persistOperationStatus(force:Bool) {
         guard ready,force || Date().timeIntervalSince(lastProgressWrite)>=1 else { return }
         lastProgressWrite=Date()
-        struct Status:Encodable { var date:Date;var phase:String;var busy:Bool;var progress:Double;var error:String? }
-        let status=Status(date:Date(),phase:transferProgress,busy:usbOperationActive,progress:transferFraction,error:error)
+        struct Status:Encodable { var date:Date;var phase:String;var busy:Bool;var progress:Double;var error:String?;var peakResidentBytes:Int64 }
+        var usage=rusage();getrusage(RUSAGE_SELF,&usage)
+        let status=Status(date:Date(),phase:transferProgress,busy:usbOperationActive,progress:transferFraction,error:error,peakResidentBytes:Int64(usage.ru_maxrss))
         if let data=try? JSONEncoder().encode(status) { try? data.write(to:root.appendingPathComponent("usb-operation-status.json"),options:.atomic) }
     }
     var phoneTracks: [Track] { library.tracks }
@@ -616,7 +618,7 @@ import CryptoKit
             if !rollback {
                 // Reclaim completed scratch space before small local sync-state
                 // writes, which can otherwise fail on an almost-full phone.
-                do { try FileManager.default.removeItem(at:stage) }
+                do { try await runUSBWorker(priority:.utility) { try FileManager.default.removeItem(at:stage) } }
                 catch { self.error="USB was written, but temporary export cleanup failed: "+error.localizedDescription }
                 try? FileManager.default.removeItem(at:root.appendingPathComponent("last-experimental-export.txt"))
                 experimentalStage=nil;experimentalSummary=""
@@ -1912,6 +1914,20 @@ extension LibraryStore {
         suppressAutomaticOutbound=true
         defer { suppressAutomaticOutbound=previousSuppression }
         error=nil;notice=nil
+        // An interrupted app-owned export is not a new hardware library. Resume
+        // its validated candidate before considering any USB-to-library changes.
+        if FileManager.default.fileExists(atPath:folder.appendingPathComponent(".recordbox-export-transaction.json").path) {
+            do {
+                let (drive,action)=try await syncDestination(folder,expectedIdentity:expectedIdentity)
+                guard case .resume=action else {
+                    error="This USB has an interrupted sync without a matching prepared candidate. Its files were kept; reconnect the original library to resume."
+                    return false
+                }
+                usbSyncOffer=nil
+                await publishExperimentalExport(to:drive.url,confirmedIdentity:expectedIdentity)
+                return error==nil
+            } catch { self.error="Could not resume USB sync: "+error.localizedDescription;return false }
+        }
         await openUSB(folder,automaticOutbound:false)
         guard error==nil else { return false }
         guard usbDriveIdentity==expectedIdentity else { error="The selected USB changed. Check sync again.";return false }

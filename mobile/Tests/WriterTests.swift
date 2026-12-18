@@ -71,7 +71,7 @@ import ImageIO
             var oldManifest=manifest;oldManifest.version=version
             try JSONEncoder().encode(oldManifest).write(to:oldStage.appendingPathComponent("Recordbox-Experimental-Export.json"))
             do { try ExperimentalUSBWriter.publish(stage:oldStage,to:oldTarget);fatalError("Published superseded writer stage") }
-            catch { precondition(error.localizedDescription.contains("earlier experimental writer")) }
+            catch { precondition(error.localizedDescription.contains("older app version")) }
         }
         let oldFiles=try fm.contentsOfDirectory(atPath:oldTarget.path);precondition(oldFiles.isEmpty)
         precondition(manifest.warnings==nil)

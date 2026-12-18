@@ -25,7 +25,19 @@ import AVFoundation
         precondition(!fm.fileExists(atPath:usb.appendingPathComponent("PIONEER").path),"An unpaired USB cannot auto-publish")
         do { try store.pairUSB(expectedIdentity:"wrong-drive");fatalError("Wrong identity paired") } catch {}
         try store.pairUSB(expectedIdentity:"paired-fixture|"+usb.path)
+        await store.prepareExperimentalExport(profile);precondition(store.error==nil)
+        let pending=store.experimentalStage!
+        let manifestData=try Data(contentsOf:pending.appendingPathComponent("Recordbox-Experimental-Export.json"))
+        let pendingManifest=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:manifestData)
+        try manifestData.write(to:usb.appendingPathComponent(".recordbox-export-transaction.json"))
+        let first=pendingManifest.files.first { $0.path.hasPrefix("Contents/") }!
+        let partialAudio=usb.appendingPathComponent(first.path)
+        try fm.createDirectory(at:partialAudio.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try ExperimentalUSBWriter.copyFile(pending.appendingPathComponent(first.path),to:partialAudio,expected:first.sha256)
+        let beforeResume=store.library
         await store.syncPairedUSB();precondition(store.error==nil && store.isUSBPaired && store.notice==nil)
+        precondition(store.library==beforeResume,"Partial USB publication must resume without importing its incomplete catalog into the phone")
+        precondition(!fm.fileExists(atPath:usb.appendingPathComponent(".recordbox-export-transaction.json").path))
         let catalog=usb.appendingPathComponent("PIONEER/rekordbox/exportLibrary.db")
         let full=try OneLibrary.read(Data(contentsOf:catalog));precondition(full.tracks.count==2 && full.playlists.count==2)
         profile.entireLibrary=false;profile.playlistIDs=[one.id];store.saveSyncProfile(profile)
