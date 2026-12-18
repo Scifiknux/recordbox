@@ -275,8 +275,10 @@ struct WorkspaceView: View {
             Button("Cancel", role: .cancel) { ui.deleteCandidate = nil }
             Button("Delete", role: .destructive) {
                 if let item = ui.deleteCandidate {
-                    store.change { $0.playlists.removeAll { $0.id == item.id } }
+                    // Clear presentation/navigation before publishing the smaller list.
+                    ui.deleteCandidate = nil
                     if ui.destination == .playlist(item.id) { ui.destination = .playlists }
+                    store.change { $0.playlists.removeAll { $0.id == item.id } }
                 }
                 ui.deleteCandidate = nil
             }
@@ -418,31 +420,42 @@ struct WorkspaceView: View {
     }
 
     private var playlistBrowser: some View {
-        List {
-            Button { ui.destination = .library } label: {
-                HStack { Label("All Tracks",systemImage:"waveform");Spacer();Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary) }
-                    .frame(maxWidth:.infinity,minHeight:44).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            ForEach(store.library.playlists.filter { ui.search.isEmpty || $0.name.localizedStandardContains(ui.search) }) { item in
-                Button { ui.destination = .playlist(item.id) } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "music.note.list").foregroundStyle(Theme.accent)
-                        Text(item.name).foregroundStyle(.primary)
-                        Spacer()
-                        Text("\(item.trackIDs.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    }.frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .swipeActions(edge: .trailing,allowsFullSwipe: false) { Button("Delete",systemImage: "trash",role: .destructive) { ui.deleteCandidate = item } }
-                .contextMenu {
-                    Button("Add tracks",systemImage:"plus") { ui.addTracksID=item.id }
-                    Button("Reorder tracks",systemImage:"arrow.up.arrow.down") { pendingReorder=item.id;ui.destination = .playlist(item.id) }
-                    Button("Rename",systemImage: "pencil") { ui.renameID = item.id; ui.name = item.name; ui.namePrompt = true }
-                    Button("Delete playlist",systemImage: "trash",role: .destructive) { ui.deleteCandidate = item }
+        let playlists=store.library.playlists.filter { ui.search.isEmpty || $0.name.localizedStandardContains(ui.search) }
+        return List {
+            Section {
+                Button { ui.destination = .library } label: {
+                    HStack { Label("All Tracks",systemImage:"waveform");Spacer();Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary) }
+                        .frame(maxWidth:.infinity,minHeight:44).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            Section {
+                ForEach(playlists) { item in
+                    Button { ui.destination = .playlist(item.id) } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "music.note.list").foregroundStyle(Theme.accent)
+                            Text(item.name).foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(item.trackIDs.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        }.frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing,allowsFullSwipe: false) { Button("Delete",systemImage: "trash",role: .destructive) { ui.deleteCandidate = item } }
+                    .contextMenu {
+                        Button("Add tracks",systemImage:"plus") { ui.addTracksID=item.id }
+                        Button("Reorder tracks",systemImage:"arrow.up.arrow.down") { pendingReorder=item.id;ui.destination = .playlist(item.id) }
+                        Button("Rename",systemImage: "pencil") { ui.renameID = item.id; ui.name = item.name; ui.namePrompt = true }
+                        Button("Delete playlist",systemImage: "trash",role: .destructive) { ui.deleteCandidate = item }
+                    }
                 }
             }
-        }.listStyle(.plain).scrollContentBackground(.hidden).scrollDismissesKeyboard(.interactively)
+        }
+        // iOS collection-backed Lists can retain an outstanding swipe update
+        // across an alert-driven deletion. Give each membership snapshot its own
+        // host, so UIKit never applies an old row-count transaction to new data.
+        // Renames/count/analysis changes keep this identity and scroll position.
+        .id(playlists.map(\.id))
+        .listStyle(.plain).scrollContentBackground(.hidden).scrollDismissesKeyboard(.interactively)
 
     }
 

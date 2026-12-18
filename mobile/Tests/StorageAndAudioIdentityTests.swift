@@ -50,6 +50,18 @@ import AVFoundation
         let track=Track(title:"Original",bpm:120,localFile:"original.wav",transferHash:raw)
         let store=LibraryStore(root:phone,usbRootInspector:{ .init(url:$0,name:"Test USB",identity:"storage-fixture|"+$0.path,readOnly:false) })
         store.change { $0.tracks=[track];$0.playlists=[Playlist(name:"One",trackIDs:[track.id])] }
+        // Consecutive playlist deletions retain shared library audio and persist
+        // even when two playlists have the same display name.
+        let one=store.library.playlists[0]
+        let duplicate=Playlist(name:one.name,trackIDs:[track.id]),survivor=Playlist(name:"Keep",trackIDs:[track.id])
+        store.change { $0.playlists += [duplicate,survivor] }
+        for id in [one.id,duplicate.id] {
+            store.change { $0.playlists.removeAll { $0.id==id } }
+            let saved=try JSONDecoder().decode(Library.self,from:Data(contentsOf:phone.appendingPathComponent("library.json")))
+            precondition(!saved.playlists.contains { $0.id==id } && saved.tracks==[track])
+            precondition(fm.fileExists(atPath:audio.path),"Deleting a playlist must retain its shared library audio")
+        }
+        precondition(store.library.playlists.map(\.id)==[survivor.id])
         await store.openUSB(usb,automaticOutbound:false)
         var profile=USBSyncProfile();profile.entireLibrary=true
         await store.prepareExperimentalExport(profile);precondition(store.error==nil,store.error ?? "")
