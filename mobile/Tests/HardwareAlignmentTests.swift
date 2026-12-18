@@ -2,6 +2,21 @@ import Foundation
 
 @main struct HardwareAlignmentTests {
     static func main() throws {
+        var estimated = Track(title: "App estimate", bpm: 110, key: "8A", beatGrid: BeatGrid(bpm: 110, downbeat: 1))
+        let profile = USBSyncProfile()
+        let unconfirmed = profile.preparationTrack(estimated, forUSB: true)
+        precondition(unconfirmed.preparationBPM == nil && unconfirmed.preparationKey.isEmpty && unconfirmed.preparationGrid == nil)
+        estimated.confirmedAnalysis = ConfirmedAnalysis(bpm: 123, key: "9A", grid: BeatGrid(bpm: 123, downbeat: 0.5))
+        let confirmed = profile.preparationTrack(estimated, forUSB: true)
+        precondition(confirmed.preparationBPM == 123 && confirmed.preparationKey == "9A" && confirmed.preparationGrid == estimated.confirmedAnalysis?.grid)
+        precondition(estimated.bpm == 110 && estimated.key == "8A")
+        var incomingTempo = Track(title: "Hardware tempo", bpm: 126)
+        incomingTempo.confirmedAnalysis = ConfirmedAnalysis(bpm: 126, key: "", grid: nil)
+        var fitted = Track(title: "Local", bpm: 110, beatGrid: BeatGrid(bpm: 110, downbeat: 1))
+        fitted = USBSyncFields().applying(incomingTempo, to: fitted)
+        precondition(fitted.preparationBPM == 126 && fitted.preparationGrid == nil)
+        let decoded = try JSONDecoder().decode(Track.self, from: JSONEncoder().encode(estimated))
+        precondition(decoded.confirmedAnalysis == estimated.confirmedAnalysis)
         let cue = CuePoint(seconds: 2.5, hotSlot: 1, name: "Keep me")
         var local = Track(title: "Library", bpm: 110, key: "8A", cues: [cue], beatGrid: BeatGrid(bpm: 110, downbeat: 1))
         let hardware = Track(title: "Hardware", bpm: 122, key: "9B", cues: [], playCount: 7,

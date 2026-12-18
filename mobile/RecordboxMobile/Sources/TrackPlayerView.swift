@@ -57,11 +57,11 @@ struct TrackWaveforms: View {
     var body: some View {
         VStack(spacing: 12) {
                 WaveformSurface(player: player, trackID: track.id, duration: duration, window: duration,
-                                overview: true, cues: track.cues ?? [], bpm: bpm,grid:track.preparationGrid,onSwipeDown:onCollapse)
+                                overview: true, cues: CuePoint.singlePrimary(track.cues ?? []), bpm: bpm,grid:track.preparationGrid,onSwipeDown:onCollapse)
                     .frame(height: 44).background(.black)
 
                 WaveformSurface(player: player, trackID: track.id, duration: duration, window: window,
-                                overview: false, cues: track.cues ?? [], bpm: bpm, grid: track.preparationGrid,onSwipeDown:onCollapse)
+                                overview: false, cues: CuePoint.singlePrimary(track.cues ?? []), bpm: bpm, grid: track.preparationGrid,onSwipeDown:onCollapse)
                     .frame(height: height).background(.black)
                     .overlay(alignment: .topLeading) {
                         if active && player.waveformLoading {

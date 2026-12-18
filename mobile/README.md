@@ -6,6 +6,37 @@ Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared Rec
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
+### Confirmed analysis only on USB (2026-12-18)
+
+USB exports use a separate persisted snapshot of BPM, key and beatgrid declarations
+read during USB imports. App estimates and manual analysis edits remain app-only.
+Tracks without confirmed analysis export without those fields; audio, waveform and
+cue export remain available. Later USB declarations replace local analysis values
+and update the confirmed snapshot, respecting selected sync data exclusions.
+Existing library records without this provenance conservatively export no analysis
+until refreshed from USB. This identifies USB declarations, not a cryptographic
+attestation of which software produced them; old third-party/app USB catalogs can
+contain estimates. Hardware analysis availability depends on the player model.
+
+### Compare before sync (2026-12-18)
+
+Paired drives now retain a phone-side `usb-comparison.json` receipt. Reconnection
+compares file paths, sizes and modification stamps, plus content hashes for
+catalogs/WAL and cue/grid DAT/EXT files. An unchanged USB reuses its prior inbound
+comparison, and an unchanged selected library skips export preparation and USB
+writes. The second full USB/audio scan in the same connection is removed.
+An existing drive needs one full comparison to establish its first receipt.
+
+New/removed files, changed timestamps/sizes, catalog changes and cue/grid content
+changes trigger normal checking. **USB → Library → Check for updates** explicitly
+bypasses the receipt and performs a deep content check. Large audio and waveform
+payloads rely on filesystem change stamps during the quick comparison; external
+tools that preserve those stamps require the deep check. Forgetting a USB removes
+its receipt. Real outbound changes still replace the complete selected USB library;
+file-level incremental publication is not implemented.
+
+See [diff regression results and limits](Tests/USB_DIFF_VALIDATION.md).
+
 ### USB copy memory and Export orientation (2026-12-18)
 
 USB audio publication drains temporary Foundation objects for every streamed
@@ -28,9 +59,8 @@ Pull the collapsed card up to expand it; pull down across the expanded player,
 including blank space, to return to the list. Metadata forms keep normal scrolling
 and support dismissal from their header. Horizontal waveform
 scrubbing remains separate. Cue is one non-hotcue position: tap an empty Cue to
-set it, tap a saved Cue to pause/return, and hold Cue to clear. Opening an editor
-consolidates older memory-cue lists to their named Main Cue or earliest valid cue;
-hotcues A–H are retained. Changes autosave. The separate memory flag/trash rows
+set it, tap a saved Cue to pause/return, and hold Cue to clear. The editor displays one primary Cue and retains imported memory cues until an
+explicit edit; merely opening it does not change grids or cues. Hotcues A–H are retained. Changes autosave. The separate memory flag/trash rows
 are removed. A folder-with-plus button beside play/pause adds the track to an
 existing or new playlist using the shared destination picker.
 

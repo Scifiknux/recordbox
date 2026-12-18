@@ -1546,8 +1546,6 @@ struct TrackEditor: View {
                     ui.track=latest;ui.tempo=latest.bpm.map { String($0) } ?? ""
                     originalDraft=latest;originalTempo=ui.tempo
                 }
-                if let cues=ui.track.cues { ui.track.cues=CuePoint.singlePrimary(cues) }
-                if let grid = ui.track.beatGrid { ui.track.beatGrid = fittedGrid(grid) }
                 player.prepare(ui.track, url: store.audioURL(ui.track))
                 if ui.track.audioAnalysis == nil, (ui.track.bpm == nil || ui.track.key.isEmpty), store.audioURL(ui.track) != nil {
                     ui.preliminary = true; ui.analyzing = true
@@ -1613,7 +1611,11 @@ struct TrackEditor: View {
                 defer { ui.loadingCues = false }
                 do {
                     let cues = try await store.originalCues(ui.track)
-                    if !Task.isCancelled { ui.track.cues = cues.map(CuePoint.singlePrimary) }
+                    if !Task.isCancelled {
+                        // Loading a track is not an edit. Keep the read-only
+                        // baseline aligned so autosave cannot dirty the library.
+                        ui.track.cues=cues;originalDraft.cues=cues
+                    }
                 } catch { ui.cueError = "Could not read existing USB cues. Original analysis is unchanged." }
             }
             .onDisappear {
@@ -1690,7 +1692,7 @@ struct ExpandingTrackCard:View {
                     }.buttonStyle(.plain).accessibilityLabel("Expand track editor")
                 }
             }.padding(.horizontal,12).padding(.top,8).padding(.bottom,7)
-            WaveformSurface(player:player,trackID:track.id,duration:player.duration,window:player.duration,overview:true,cues:track.cues ?? [],bpm:track.preparationBPM,grid:track.preparationGrid,onTap:{ setExpanded(true) },accessibilityTitle:"Current track: "+track.title)
+            WaveformSurface(player:player,trackID:track.id,duration:player.duration,window:player.duration,overview:true,cues:CuePoint.singlePrimary(track.cues ?? []),bpm:track.preparationBPM,grid:track.preparationGrid,onTap:{ setExpanded(true) },accessibilityTitle:"Current track: "+track.title)
                 .frame(maxHeight:.infinity)
         }.frame(height:142)
     }

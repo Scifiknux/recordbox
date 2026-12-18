@@ -1,5 +1,13 @@
 import Foundation
 
+/// Only declarations read from a USB catalog/analysis file populate this snapshot.
+/// App analysis and manual edits never modify it.
+struct ConfirmedAnalysis: Codable, Hashable, Sendable {
+    var bpm: Double?
+    var key: String
+    var grid: BeatGrid?
+}
+
 struct Track: Identifiable, Codable, Hashable {
     var id = UUID()
     var title: String
@@ -22,6 +30,7 @@ struct Track: Identifiable, Codable, Hashable {
     var transferHash: String?
     var playCount: Int?
     var beatGrid: BeatGrid?
+    var confirmedAnalysis: ConfirmedAnalysis?
     var hardwareRevision: String?
     var hardwareWaveformFile: String?
     var useLocalWaveform: Bool?
@@ -386,9 +395,22 @@ struct USBSyncFields: Codable, Hashable {
             result.genre = source.genre; result.bpm = source.preparationBPM; result.rating = source.rating
         }
         if key { result.key = source.preparationKey }
+        if let confirmed = source.confirmedAnalysis {
+            var saved = target.confirmedAnalysis ?? ConfirmedAnalysis(bpm: nil, key: "", grid: nil)
+            if metadata, let bpm = confirmed.bpm { saved.bpm = bpm }
+            if key { saved.key = confirmed.key }
+            if beatgrid { saved.grid = confirmed.grid }
+            result.confirmedAnalysis = saved
+            if metadata || beatgrid { result.suggestedBeatGrid = nil }
+        }
         if playCount, let count = source.playCount { result.playCount = count }
         if tags { result.tags = source.tags; result.notes = source.notes }
         if beatgrid { result.beatGrid = source.beatGrid; result.suggestedBeatGrid = source.suggestedBeatGrid }
+        if metadata, let confirmed = source.confirmedAnalysis, confirmed.bpm != nil, confirmed.grid == nil,
+           target.confirmedAnalysis?.grid == nil {
+            // A new hardware tempo outranks a local fitted/estimated phase.
+            result.beatGrid = nil; result.suggestedBeatGrid = nil
+        }
         if waveforms, let file = source.hardwareWaveformFile { result.hardwareWaveformFile = file; result.useLocalWaveform = source.useLocalWaveform }
         if memoryCues || hotCues {
             let kept = (target.cues ?? []).filter { $0.hotSlot == nil ? !memoryCues : !hotCues }
@@ -420,7 +442,7 @@ struct USBSyncProfile: Codable, Hashable {
         if entireLibrary { return Set(library.tracks.map(\.id)) }
         return Set(library.playlists.filter { playlistIDs.contains($0.id) }.flatMap(\.trackIDs))
     }
-    func preparationTrack(_ source: Track) -> Track {
+    func preparationTrack(_ source: Track, forUSB: Bool = false) -> Track {
         let fields=effectiveFields
         var clean = source
         clean.artist = ""; clean.album = ""; clean.genre = ""; clean.bpm = nil; clean.rating = 0; clean.notes = ""
@@ -430,6 +452,13 @@ struct USBSyncProfile: Codable, Hashable {
         if fields.beatgrid {
             result.audioAnalysis = source.audioAnalysis
             if !fields.key { result.audioAnalysis?.key = nil; result.audioAnalysis?.keyStrength = 0 }
+        }
+        if forUSB {
+            result.audioAnalysis = nil
+            result.suggestedBeatGrid = nil
+            result.bpm = fields.metadata ? source.confirmedAnalysis?.bpm : nil
+            result.key = fields.key ? (source.confirmedAnalysis?.key ?? "") : ""
+            result.beatGrid = fields.beatgrid ? source.confirmedAnalysis?.grid : nil
         }
         return result
     }
@@ -471,6 +500,12 @@ enum HardwareMerge {
         if !hardware.key.isEmpty { result.key = hardware.key }
         if let count = hardware.playCount { result.playCount = count }
         if let waveform = hardware.hardwareWaveformFile { result.hardwareWaveformFile = waveform; result.useLocalWaveform = false }
+        var confirmed = local.confirmedAnalysis ?? ConfirmedAnalysis(bpm: nil, key: "", grid: nil)
+        if let bpm = hardware.bpm { confirmed.bpm = bpm }
+        if !hardware.key.isEmpty { confirmed.key = hardware.key }
+        if let grid = hardware.beatGrid { confirmed.grid = grid }
+        else if hardware.bpm != nil { confirmed.grid = nil }
+        result.confirmedAnalysis = confirmed
         result.hardwareRevision = revision
         // Cue replacement is exclusively handled by an explicit user decision.
         return result

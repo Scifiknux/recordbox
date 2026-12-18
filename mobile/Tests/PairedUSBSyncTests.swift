@@ -14,7 +14,9 @@ import AVFoundation
             for i in 0..<88200 { buffer.floatChannelData![0][i]=Float(0.2*sin(Double(i)*Double(index+1)*0.1)) }
             try file.write(from:buffer)
         }
-        let a=Track(title:"A",bpm:120,localFile:"a.wav"),b=Track(title:"B",bpm:120,localFile:"b.wav")
+        let a=Track(title:"A",bpm:120,key:"8A",localFile:"a.wav")
+        var b=Track(title:"B",bpm:120,localFile:"b.wav")
+        b.confirmedAnalysis=ConfirmedAnalysis(bpm:123,key:"9A",grid:nil)
         let one=Playlist(name:"One",trackIDs:[a.id]),two=Playlist(name:"Two",trackIDs:[b.id])
         let store=LibraryStore(root:phone,usbRootInspector:{ .init(url:$0,name:"Fixture USB",identity:"paired-fixture|"+$0.path,readOnly:false) })
         store.change { $0.tracks=[a,b];$0.playlists=[one,two] }
@@ -40,18 +42,35 @@ import AVFoundation
         precondition(!fm.fileExists(atPath:usb.appendingPathComponent(".recordbox-export-transaction.json").path))
         let catalog=usb.appendingPathComponent("PIONEER/rekordbox/exportLibrary.db")
         let full=try OneLibrary.read(Data(contentsOf:catalog));precondition(full.tracks.count==2 && full.playlists.count==2)
+        let estimatedExport=full.tracks.first { $0.title=="A" }!, confirmedExport=full.tracks.first { $0.title=="B" }!
+        precondition(estimatedExport.bpm==nil && estimatedExport.key.isEmpty,"App-only analysis must never enter the USB catalog")
+        precondition(confirmedExport.bpm==123 && confirmedExport.key=="9A","Confirmed BPM/key must export independently of an absent grid")
         profile.entireLibrary=false;profile.playlistIDs=[one.id];store.saveSyncProfile(profile)
         await store.syncPairedUSB();precondition(store.error==nil && store.notice==nil)
         let selected=try OneLibrary.read(Data(contentsOf:catalog));precondition(selected.tracks.count==1 && selected.playlists.map(\.name)==["One"])
         precondition(store.library.tracks.count==2 && store.library.playlists.count==2,"Selection removal must not delete phone music")
         let catalogHash=try LibraryTransfer.hash(catalog)
+        let catalogDate=try catalog.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate
+        let deepBeforeNoop=store.usbDeepCheckCount
         await store.syncPairedUSB();let unchangedHash=try LibraryTransfer.hash(catalog)
+        let afterNoopDate=try catalog.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate
+        precondition(store.usbDeepCheckCount==deepBeforeNoop && catalogDate==afterNoopDate,"Unchanged sync must skip deep audio checks and USB writes")
+        let restarted=LibraryStore(root:phone,usbRootInspector:{ .init(url:$0,name:"Fixture USB",identity:"paired-fixture|"+$0.path,readOnly:false) })
+        await restarted.openUSB(usb,automaticOutbound:false)
+        precondition(restarted.error==nil && restarted.usbDeepCheckCount==0 && restarted.usbSyncOffer==nil,"An unchanged app restart must reuse the persisted comparison receipt")
+        await restarted.checkUSBForUpdates(automaticSync:false)
+        precondition(restarted.error==nil && restarted.usbDeepCheckCount==1,"Explicit Check for updates must bypass the quick receipt")
+        await restarted.stopAndDisconnectUSB()
         precondition(store.error==nil && store.notice==nil && catalogHash==unchangedHash,"An unchanged paired sync must be silent and leave USB intact")
         let track=selected.tracks[0],path=usb.appendingPathComponent(track.analysisRelativePath!),source=usb.appendingPathComponent(track.usbRelativePath!)
         let updated=Track(title:"A",bpm:124,cues:[CuePoint(seconds:0.5,hotSlot:0,name:"Hardware")],beatGrid:BeatGrid(bpm:124,downbeat:0.1))
         let analysis=try ExperimentalUSBWriter.analysis(.init(track:updated,audio:source),audioPath:"/"+track.usbRelativePath!,duration:2,samples:0)
+        let oldDate=try path.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate!
         for (i,ext) in ["DAT","EXT","2EX"].enumerated() { try analysis.0[i].write(to:path.deletingPathExtension().appendingPathExtension(ext)) }
+        try fm.setAttributes([.modificationDate:oldDate],ofItemAtPath:path.path)
+        let deepBeforeHardware=store.usbDeepCheckCount
         await store.openUSB(usb)
+        precondition(store.usbDeepCheckCount>deepBeforeHardware,"Hardware cue/grid updates must invalidate the quick receipt")
         for _ in 0..<200 {
             if store.library.tracks.first(where: { $0.id==a.id })?.bpm==124 && !store.importing { break }
             try await Task.sleep(for:.milliseconds(50))

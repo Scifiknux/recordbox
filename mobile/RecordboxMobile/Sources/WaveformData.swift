@@ -658,8 +658,8 @@ extension ExperimentalUSBWriter {
             }
         }
         let oldGrid = originals[0].isEmpty ? nil : try DeviceAnalysis.grid(originals[0],extended:originals[1])
-        var desired = source.preserveGrid ? source.track.preparationGrid ?? oldGrid : source.track.preparationGrid
-        if desired == nil, let bpm = source.track.preparationBPM { desired = BeatGrid(bpm:bpm,downbeat:0) }
+        let desired = source.preserveGrid ? source.track.preparationGrid ?? oldGrid : source.track.preparationGrid
+        // BPM alone does not establish a confirmed beat phase.
         // A missing grid stays absent; never invent beats for hardware quantization.
         let grid = desired
         let oldA = originals[0].isEmpty ? DeviceAnalysis.CueLists() : try DeviceAnalysis.read(originals[0])
@@ -997,9 +997,9 @@ extension ExperimentalUSBWriter {
             let artist=try lookupID("artist",source.track.artist), album=try lookupID("album",source.track.album,artist:artist,image:imageID), genre=try lookupID("genre",source.track.genre), key=try lookupID("key",source.includeKey ? input.track.preparationKey : "")
             let size=(try fm.attributesOfItem(atPath:target.path)[.size] as? NSNumber)?.intValue ?? 0
             let bits=sourceBits
-            let values=[String(contentID),try quote(source.track.title),try quote(source.track.title),"''",String(Int(((grid?.bpm ?? 0)*100).rounded())),String(Int(duration)),"0","0",artist,album,genre,key,imageID,try quote(source.track.notes),String(min(5,max(0,source.track.rating))),try quote(audioPath),try quote(filename),String(size),String(type),String(Int(Double(size)*8/duration/1000)),String(bits),String(Int(format.sampleRate)),String(max(0,source.track.playCount ?? 0)),"1","1","''",String(dbID),String(contentID),try quote(analysisPath),grid == nil ? "0" : "41","788224","0"]
+            let values=[String(contentID),try quote(source.track.title),try quote(source.track.title),"''",String(Int(((grid?.bpm ?? source.track.bpm ?? 0)*100).rounded())),String(Int(duration)),"0","0",artist,album,genre,key,imageID,try quote(source.track.notes),String(min(5,max(0,source.track.rating))),try quote(audioPath),try quote(filename),String(size),String(type),String(Int(Double(size)*8/duration/1000)),String(bits),String(Int(format.sampleRate)),String(max(0,source.track.playCount ?? 0)),"1","1","''",String(dbID),String(contentID),try quote(analysisPath),grid == nil ? "0" : "41","788224","0"]
             try catalog.execute("INSERT INTO content(content_id,title,titleForSearch,subtitle,bpmx100,length,trackNo,discNo,artist_id_artist,album_id,genre_id,key_id,image_id,djComment,rating,path,fileName,fileSize,fileType,bitrate,bitDepth,samplingRate,djPlayCount,isHotCueAutoLoadOn,isKuvoDeliverStatusOn,kuvoDeliveryComment,masterDbId,masterContentId,analysisDataFilePath,analysedBits,contentLink,hasModified) VALUES("+values.joined(separator:",")+")")
-            mapping[source.track.id]=contentID; var track=source.track; track.duration=duration; track.bpm=grid?.bpm;track.key=source.includeKey ? input.track.preparationKey : "";track.rating=min(5,max(0,track.rating));track.playCount=max(0,track.playCount ?? 0)
+            mapping[source.track.id]=contentID; var track=source.track; track.duration=duration; track.bpm=grid?.bpm ?? source.track.bpm;track.key=source.includeKey ? input.track.preparationKey : "";track.rating=min(5,max(0,track.rating));track.playCount=max(0,track.playCount ?? 0)
             intended.append((track,audioPath,analysisPath,cues,grid))
             if conversionHash != nil { try fm.removeItem(at:source.audio) }
         }
@@ -1021,7 +1021,7 @@ extension ExperimentalUSBWriter {
         try require(parsed.tracks.count==sources.count && parsed.playlists.count==playlistCount,"Serialized catalog counts differ")
         for (expected,audioPath,path,cues,grid) in intended {
             guard let actual=parsed.tracks.first(where: { $0.usbRelativePath==String(audioPath.dropFirst()) }) else { throw Failure.invalid("Missing serialized track") }
-            try require(actual.title==expected.title && actual.artist==expected.artist && actual.album==expected.album && actual.genre==expected.genre && actual.key==expected.key && actual.notes==expected.notes && actual.rating==expected.rating && actual.playCount==expected.playCount && abs((actual.bpm ?? 0)-(grid?.bpm ?? 0))<0.02,"Serialized metadata differs")
+            try require(actual.title==expected.title && actual.artist==expected.artist && actual.album==expected.album && actual.genre==expected.genre && actual.key==expected.key && actual.notes==expected.notes && actual.rating==expected.rating && actual.playCount==expected.playCount && abs((actual.bpm ?? 0)-(expected.bpm ?? 0))<0.02,"Serialized metadata differs")
             let datURL=root.appendingPathComponent(String(path.dropFirst())),dat=try read(datURL),ext=try read(datURL.deletingPathExtension().appendingPathExtension("EXT"))
             let a=try DeviceAnalysis.read(dat),b=try DeviceAnalysis.read(ext),decoded=(b.memory ?? a.memory ?? [])+(b.hot ?? a.hot ?? [])
             try require(HardwareMerge.sameCues(decoded,cues),"Serialized cues differ")
@@ -1033,7 +1033,7 @@ extension ExperimentalUSBWriter {
                 let constant=grid.steadyTempo==true || grid.points.count==1
                 try require((!constant || abs(readGrid.bpm-grid.bpm)<0.03) && abs(grid.time(for:barBeat)-readGrid.downbeat)<0.002,"Serialized grid differs: "+expected.title+" (bar phase or constant tempo)")
             } else {
-                try require(decodedGrid == nil && actual.bpm == nil,"Unexpected serialized grid or BPM")
+                try require(decodedGrid == nil && abs((actual.bpm ?? 0)-(expected.bpm ?? 0))<0.02,"Unexpected serialized grid or BPM")
             }
             let extra=try read(datURL.deletingPathExtension().appendingPathExtension("2EX")); _=try AudioWaveform.hardware(extra)
         }
@@ -1721,5 +1721,67 @@ enum USBStorageCapacity {
               let info=try? fresh.resourceValues(forKeys:[.volumeIsInternalKey,.volumeIsLocalKey,.volumeTotalCapacityKey,.volumeAvailableCapacityKey]),
               info.volumeIsInternal==false,info.volumeIsLocal==true else { return nil }
         return Values(total:info.volumeTotalCapacity.map(Int64.init),available:info.volumeAvailableCapacity.map(Int64.init))
+    }
+}
+
+/// Read-only filesystem diff. Bulky audio/waveform payloads use filesystem change
+/// stamps; catalogs/WAL and cue/grid DAT/EXT files are content-checked even when
+/// their timestamps are preserved. Explicit deep checking bypasses this cache.
+struct USBChangeSnapshot:Codable,Equatable,Sendable {
+    struct File:Codable,Equatable,Sendable {
+        var bytes:Int64
+        var modified:Date
+        var digest:String?
+    }
+    var version=2
+    var files:[String:File]
+    static func relativePath(_ url:URL,depth:Int) throws -> String {
+        let parts=Array(url.pathComponents.suffix(depth))
+        guard depth>0,depth<=256,parts.count==depth,parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }) else { throw DeviceLibrary.Failure.invalid }
+        return parts.joined(separator:"/")
+    }
+    func matches(_ previous:USBChangeSnapshot)->Bool {
+        if self==previous { return true }
+        // Version 1 sliced a provider URL prefix. A provider may return /var and
+        // /private/var aliases; migrate only a single, fully verified prefix.
+        guard version==2,previous.version==1,files.count==previous.files.count else { return false }
+        guard let first=files.keys.first else { return true }
+        for key in previous.files.keys where key==first || key.hasSuffix("/"+first) {
+            let prefix=String(key.dropLast(first.count))
+            if files.allSatisfy({ previous.files[prefix+$0.key]==$0.value }) { return true }
+        }
+        return false
+    }
+    static func capture(under root:URL) throws -> USBChangeSnapshot {
+        let fm=FileManager.default,root=root.resolvingSymlinksInPath().standardizedFileURL
+        guard !fm.fileExists(atPath:root.appendingPathComponent(".recordbox-export-transaction.json").path) else { throw DeviceLibrary.Failure.invalid }
+        let keys:Set<URLResourceKey>=[.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey]
+        var failure:Error?
+        guard let enumerator=fm.enumerator(at:root,includingPropertiesForKeys:Array(keys),options:[.skipsHiddenFiles],errorHandler:{ _,error in failure=error;return false }) else { throw DeviceLibrary.Failure.invalid }
+        var files=[String:File]()
+        for case let url as URL in enumerator {
+            try Task.checkCancellation()
+            try autoreleasepool {
+                let values=try url.resourceValues(forKeys:keys)
+                guard values.isSymbolicLink != true else { throw DeviceLibrary.Failure.invalid }
+                if values.isDirectory==true {
+                    if url.lastPathComponent=="System Volume Information" { enumerator.skipDescendants() }
+                    return
+                }
+                guard values.isRegularFile==true,let bytes=values.fileSize,let modified=values.contentModificationDate,files.count<200000 else { throw DeviceLibrary.Failure.invalid }
+                let path=try relativePath(url,depth:enumerator.level),name=url.lastPathComponent.lowercased(),ext=url.pathExtension.lowercased()
+                if name.hasSuffix("-shm") { return }
+                let control=["dat","ext","pdb","db"].contains(ext) || name.hasSuffix("-wal") || name=="recordbox-experimental-export.json"
+                let digest=control ? try LibraryTransfer.hash(url) : nil
+                if control {
+                    var fresh=url;fresh.removeAllCachedResourceValues()
+                    let after=try fresh.resourceValues(forKeys:keys)
+                    guard values.fileSize==after.fileSize,values.contentModificationDate==after.contentModificationDate else { throw DeviceLibrary.Failure.invalid }
+                }
+                files[path]=File(bytes:Int64(bytes),modified:modified,digest:digest)
+            }
+        }
+        if let failure { throw failure }
+        return USBChangeSnapshot(files:files)
     }
 }
