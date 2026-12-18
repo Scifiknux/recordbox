@@ -6,6 +6,7 @@ enum FolderImport {
     struct Item: Equatable {
         let url: URL
         let playlistName: String
+        var relativePath: String = ""
     }
     struct ScanResult {
         var items: [Item] = []
@@ -103,11 +104,12 @@ enum FolderImport {
                            readDirectory: (URL) throws -> DirectoryListing = listDirectory) throws -> ScanResult {
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]
         var allowedRoots = [root]
-        var pending = [root]
+        var pending: [(url: URL, components: [String])] = [(root, [])]
         var visited = Set<String>()
         var report = ScanResult()
         report.diagnosticPaths.append("Selected: " + root.absoluteString)
-        while let directory = pending.popLast() {
+        while let entry = pending.popLast() {
+            let directory = entry.url
             try Task.checkCancellation()
             let canonicalDirectory = directory.resolvingSymlinksInPath().standardizedFileURL
             guard allowedRoots.contains(where: { contains(directory, under: $0, allowRoot: true) }),
@@ -135,7 +137,7 @@ enum FolderImport {
                 }
                 if values.isDirectory == true {
                     report.foldersSeen += 1
-                    if recursive && values.isPackage != true { pending.append(url) }
+                    if recursive && values.isPackage != true { pending.append((url, entry.components + [url.lastPathComponent])) }
                     continue
                 }
                 report.filesSeen += 1
@@ -148,7 +150,8 @@ enum FolderImport {
                 }
                 guard audio else { continue }
                 report.items.append(Item(url: url, playlistName: separatePlaylists
-                                  ? directory.lastPathComponent : root.lastPathComponent))
+                                  ? directory.lastPathComponent : root.lastPathComponent,
+                                  relativePath: (entry.components + [url.lastPathComponent]).joined(separator: "/")))
                 guard report.items.count <= 10_000 else { throw Failure.tooManyFiles }
             }
         }

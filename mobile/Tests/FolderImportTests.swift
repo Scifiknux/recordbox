@@ -55,6 +55,8 @@ import UniformTypeIdentifiers
         let remapped = try FolderImport.scanReport(selectedAlias, recursive: true, separatePlaylists: false) { directory in
             try FolderImport.listDirectory(directory == selectedAlias ? root : directory)
         }
+        precondition(Set(remapped.items.map(\.relativePath)) == Set(recursive.map(\.relativePath)), "Provider URL aliases must preserve catalog-relative paths")
+        precondition(Set(remapped.items.map(\.relativePath)) == Set(["root.MP3", "House/track10.wav", "House/track2.wav", "Other/House/track.aiff"]))
         precondition(remapped.coordinatedRootChanged)
         precondition(remapped.items.count == recursive.count)
         precondition(remapped.items.allSatisfy { $0.playlistName == "ProviderSelection" })

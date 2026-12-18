@@ -936,8 +936,8 @@ import Darwin
             for (index, item) in scan.enumerated() {
                 transferFraction=Double(index)/Double(max(1,scan.count))
                 transferProgress = "Reading audio \(index + 1)/\(scan.count)"
-                guard let url = try? DeviceLibrary.resolve(String(item.url.path.dropFirst(usbRoot.path.count + 1)), under: usbRoot) else { continue }
-                let relative = String(url.path.dropFirst(usbRoot.path.count + 1))
+                let relative = item.relativePath
+                guard let url = try? DeviceLibrary.resolve(relative, under: usbRoot) else { continue }
                 if usbLibrary.tracks.contains(where: { $0.usbRelativePath == relative }) { continue }
                 do {
                     let details = try await AudioImport.inspect(url)
@@ -1622,7 +1622,7 @@ extension LibraryStore {
             let scan=try FolderImport.scan(usbRoot,recursive:true,separatePlaylists:false)
             for item in scan {
                 try Task.checkCancellation()
-                let path=String(item.url.path.dropFirst(usbRoot.path.count+1))
+                let path=item.relativePath
                 guard paths.insert(path).inserted else { continue }
                 if let details=try? await AudioImport.inspect(item.url) {
                     let id=draftPaths[path]?.first?.1 ?? UUID()

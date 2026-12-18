@@ -6,6 +6,18 @@ Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared Rec
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
+### USB provider path correction (2026-12-18)
+
+Folder scans retain paths from directory names during traversal instead of slicing
+provider URL strings. Files coordination can substitute `/private/var` aliases or
+an entirely different provider root; those aliases must never become catalog
+paths or extra loose tracks. Both automatic inbound detection and the manual USB
+audio scan now consume the traversal-relative path. Regression fixtures remap a
+selected folder to a different provider directory and preserve every nested path.
+The reported missing-file session retained all 1,548 local audio files and created
+no loose phone records. This corrects path construction; it does not claim recovery
+of physically missing USB files. A fresh physical comparison remains required.
+
 ### Confirmed analysis only on USB (2026-12-18)
 
 USB exports use a separate persisted snapshot of BPM, key and beatgrid declarations
