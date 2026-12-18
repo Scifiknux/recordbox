@@ -48,3 +48,26 @@ final builds/deployment are recorded below when completed.
 Final signed iPhone and arm64/x86_64 simulator builds passed, including the
 folder-plus playlist action. The final app installed on CJiPhone. Gesture feel,
 long-press behavior and selection/confirmation presentation remain manual checks.
+
+## Full-card drag correction
+
+The collapsed preview previously received `availableHeight:142`, so its own drag
+math could never grow it above the collapsed height. The preview now measures
+the available list area and anchors at the bottom while growing with an upward
+drag. Geometry regressions cover intermediate height, full-height clamping and
+downward limits. The expanded player now fills its available space and owns a
+simultaneous vertical drag across its full hit shape, including blank spacing
+and the bottom controls. Horizontal movement does not translate or dismiss it.
+Metadata forms retain ordinary vertical scrolling and use header dismissal.
+
+The Sync Manager button is a separate 44-point circle to the right of the
+back/mode item. iOS 26+ uses an explicit fixed toolbar separator and disables the
+USB item's shared toolbar background so it cannot merge into the mode capsule.
+Older iOS versions use a separate toolbar item with its own circular material.
+Native tap/hold actions remain unchanged. Physical blank-space dragging, list
+row taps behind the collapsed preview and toolbar appearance need manual review.
+
+Full-card correction validation: storage/audio identity integration suite passed
+with the new card-height assertions. Signed device and arm64/x86_64 simulator
+builds passed. Installed on CJiPhone; launch was blocked because the phone had
+locked, so updated physical gesture/toolbar verification remains outstanding.

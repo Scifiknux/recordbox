@@ -106,6 +106,16 @@ struct WorkspaceView: View {
         store.disconnectUSB()
         ui.destination = .library
     }
+    private var usbSyncButton:some View {
+        Button { ui.usbTransferOpen=true } label: {
+            Image(systemName:"externaldrive.connected.to.line.below")
+                .foregroundStyle(store.usbName == nil ? Color.gray : Theme.accent)
+                .frame(width:44,height:44)
+                .background(.regularMaterial,in:Circle())
+                .contentShape(Circle())
+        }.buttonStyle(.plain)
+        .accessibilityLabel(store.usbName.map { "USB Sync Manager [\($0)]" } ?? "USB Sync Manager · No USB detected")
+    }
     private var playlist: Playlist? {
         guard case let .playlist(id) = ui.destination else { return nil }
         return store.library.playlists.first { $0.id == id }
@@ -149,8 +159,11 @@ struct WorkspaceView: View {
                 .overlay(alignment:.bottom) {
                     if ui.trackEditor == nil,let current=player.track {
                         let track=store.library.tracks.first { $0.id==current.id } ?? current
-                        ExpandingTrackCard(track:track,availableHeight:142,expanded:Binding(get:{false},set:{ if $0 { searchFocused=false;ui.trackEditor=track } }))
-                            .id(track.id).padding(.bottom,8)
+                        GeometryReader { geometry in
+                            ExpandingTrackCard(track:track,availableHeight:max(142,geometry.size.height-8),expanded:Binding(get:{false},set:{ if $0 { searchFocused=false;ui.trackEditor=track } }))
+                                .id(track.id).padding(.bottom,8)
+                                .frame(maxHeight:.infinity,alignment:.bottom)
+                        }
                     }
                 }
                 .simultaneousGesture(TapGesture().onEnded { searchFocused=false })
@@ -190,12 +203,14 @@ struct WorkspaceView: View {
                                 Button("Practice",systemImage:"headphones") { practiceMode=true }
                             } label: { HStack(spacing:4) { Text(practiceMode ? "Practice" : "Export");Image(systemName:"chevron.down").font(.caption2) }.font(.subheadline) }
                             }
-                            if !practiceMode {
-                                Button { ui.usbTransferOpen=true } label: {
-                                    Image(systemName:"externaldrive.connected.to.line.below")
-                                        .foregroundStyle(store.usbName == nil ? Color.gray : Theme.accent)
-                                }.accessibilityLabel(store.usbName.map { "USB Sync Manager [\($0)]" } ?? "USB Sync Manager · No USB detected")
-                            }
+                        }
+                    }
+                    if !practiceMode {
+                        if #available(iOS 26.0, *) {
+                            ToolbarSpacer(.fixed,placement:.topBarLeading)
+                            ToolbarItem(placement:.topBarLeading) { usbSyncButton }.sharedBackgroundVisibility(.hidden)
+                        } else {
+                            ToolbarItem(placement:.topBarLeading) { usbSyncButton }
                         }
                     }
                     ToolbarItem(placement: .principal) {
@@ -1286,6 +1301,15 @@ struct TrackEditor: View {
         guard persistEdits() else { return }
         if let onClose { onClose() } else { dismiss() }
     }
+    private var pullDownGesture:some Gesture {
+        DragGesture(minimumDistance:12)
+            .updating($pullDown) { value,state,_ in
+                if value.translation.height>abs(value.translation.width) { state=value.translation.height }
+            }
+            .onEnded { value in
+                if TrackCardMotion.destination(horizontal:value.translation.width,vertical:value.translation.height,predictedVertical:value.predictedEndTranslation.height)==false { close() }
+            }
+    }
     private var effectiveBPM: Double? { ui.track.preparationGrid?.bpm ?? Double(ui.tempo) ?? ui.track.audioAnalysis?.bpm }
     private func hotCueColor(_ slot:Int)->Color { CuePalette.color(slot) }
     private func returnToCue() {
@@ -1463,15 +1487,7 @@ struct TrackEditor: View {
                     }.frame(maxWidth:.infinity,alignment:.leading)
                     Button { showInformation.toggle() } label: { Image(systemName:showInformation ? "info.circle.fill" : "info.circle").frame(width:36,height:40) }.accessibilityLabel("Metadata and tags")
                 }.padding(.horizontal,12).padding(.vertical,6).background(Theme.surface)
-                    .contentShape(Rectangle()).simultaneousGesture(
-                        DragGesture(minimumDistance:12)
-                            .updating($pullDown) { value,state,_ in
-                                if value.translation.height>abs(value.translation.width) { state=value.translation.height }
-                            }
-                            .onEnded { value in
-                                if TrackCardMotion.destination(horizontal:value.translation.width,vertical:value.translation.height,predictedVertical:value.predictedEndTranslation.height)==false { close() }
-                            }
-                    )
+                    .contentShape(Rectangle()).simultaneousGesture(showInformation ? pullDownGesture : nil)
                 if saveFailed { Text(store.error ?? "Changes could not be saved.").font(.caption).foregroundStyle(.orange).padding(8) }
                 if showInformation { metadata }
                 else {
@@ -1487,9 +1503,12 @@ struct TrackEditor: View {
                     }.background { TrackArtworkBackdrop(url:store.audioURL(ui.track)) }
                 }
             }
+            .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
             .safeAreaInset(edge:.bottom,spacing:0) {
                 TrackTransport(track:ui.track,bpm:effectiveBPM,onCue:{ returnToCue() },onClearCue:{ TransportHaptics.button();ui.track.cues=CuePoint.clearingPrimary(ui.track.cues ?? []) },onAddToPlaylist:{ addToPlaylist=true },hasCue:CuePoint.primary(in:ui.track.cues ?? []) != nil,canRecordCue:canRecordCue)
             }
+            .contentShape(Rectangle())
+            .simultaneousGesture(showInformation ? nil : pullDownGesture)
             .toolbar(.hidden,for:.navigationBar)
             .sheet(isPresented:$addToPlaylist) { PlaylistDestinationPicker(tracks:[ui.track]) }
             .fileImporter(isPresented: $attachAudio, allowedContentTypes: [.audio]) { result in
@@ -1620,7 +1639,7 @@ struct ExpandingTrackCard: View {
         setExpanded(false)
     }
     private var height: CGFloat {
-        min(availableHeight, max(142, (expanded ? availableHeight : 142)-dragY))
+        CGFloat(TrackCardMotion.height(available:availableHeight,expanded:expanded,translation:dragY))
     }
     private func setExpanded(_ value: Bool) {
         withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) { expanded = value; dragY = 0 }

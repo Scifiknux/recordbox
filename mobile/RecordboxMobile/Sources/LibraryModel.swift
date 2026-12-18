@@ -657,6 +657,11 @@ extension CuePoint {
 
 /// Vertical card gestures must never consume horizontal waveform scrubbing.
 enum TrackCardMotion {
+    static func height(available:Double,expanded:Bool,translation:Double)->Double {
+        guard available.isFinite,translation.isFinite else { return 142 }
+        let limit=max(142,available)
+        return min(limit,max(142,(expanded ? limit : 142)-translation))
+    }
     static func destination(horizontal:Double,vertical:Double,predictedVertical:Double)->Bool? {
         guard horizontal.isFinite,vertical.isFinite,predictedVertical.isFinite,abs(vertical)>abs(horizontal) else { return nil }
         if vertical < -35 || vertical<0 && predictedVertical < -100 { return true }

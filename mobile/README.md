@@ -9,8 +9,10 @@ The first launch starts empty. Import music into the main on-device library, the
 ### Track cards and USB connections (2026-12-18)
 
 The Library toolbar shows Export/Practice on the Library screen and Back inside
-track lists. Pull the collapsed card up to expand it; pull the expanded header
-down or swipe down on a waveform to return to the list. Horizontal waveform
+track lists. USB Sync Manager has its own circular button beside Back/Mode.
+Pull the collapsed card up to expand it; pull down across the expanded player,
+including blank space, to return to the list. Metadata forms keep normal scrolling
+and support dismissal from their header. Horizontal waveform
 scrubbing remains separate. Cue is one non-hotcue position: tap an empty Cue to
 set it, tap a saved Cue to pause/return, and hold Cue to clear. Opening an editor
 consolidates older memory-cue lists to their named Main Cue or earliest valid cue;
