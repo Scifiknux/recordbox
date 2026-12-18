@@ -166,11 +166,15 @@ struct WorkspaceView: View {
                         ContentUnavailableView {
                             Label(ui.search.isEmpty ? "No Tracks" : "No Matches", systemImage: ui.search.isEmpty ? "music.note" : "magnifyingglass")
                         } description: {
-                            Text(ui.search.isEmpty ? "Connect your Rekordbox USB drive or import audio to begin preparing a set." : "Try a different track, artist, key or BPM.")
+                            Text(ui.search.isEmpty ? (playlist == nil ? "Import music to begin preparing your library." : "Choose tracks from your library or add new music to this playlist.") : "Try a different track, artist, key or BPM.")
                         } actions: {
                             if ui.search.isEmpty {
-                                Button("Open USB Drive", action: openDrive).buttonStyle(.borderedProminent)
-                                Button("Import Files", action: importTracks).buttonStyle(.bordered)
+                                if let playlist {
+                                    Button("Choose from Library") { ui.addTracksID=playlist.id }.buttonStyle(.borderedProminent)
+                                    Button("Add new", action: importTracks).buttonStyle(.bordered).disabled(store.importing)
+                                } else {
+                                    Button("Import Music", action: importTracks).buttonStyle(.borderedProminent).disabled(store.importing)
+                                }
                             }
                         }
                     } else { tracksList }
@@ -264,9 +268,10 @@ struct WorkspaceView: View {
         }
         .onChange(of:practiceMode,initial:true) { _,practice in AppOrientation.update(practice:practice) }
         .onChange(of: ui.destination) { _, _ in ui.search = ""; ui.sort = .original; reordering = pendingReorder != nil && playlist?.id == pendingReorder;pendingReorder=nil; clearSelection() }
-        .fileImporter(isPresented: $ui.importOpen, allowedContentTypes: ui.openingUSB || ui.openingMusicFolder ? [.folder] : (ui.attachTrackID == nil && store.usbName == nil ? [.audio, .xml] : [.audio]), allowsMultipleSelection: !ui.openingUSB && !ui.openingMusicFolder && ui.attachTrackID == nil) { result in
+        .fileImporter(isPresented: $ui.importOpen, allowedContentTypes: ui.openingUSB || ui.openingMusicFolder ? [.folder] : (ui.attachTrackID == nil && store.usbName == nil && playlist == nil ? [.audio, .xml] : [.audio]), allowsMultipleSelection: !ui.openingUSB && !ui.openingMusicFolder && ui.attachTrackID == nil) { result in
             switch result {
             case .success(let urls):
+                let destinationPlaylistID = playlist?.id
                 let attachID = ui.attachTrackID
                 let isUSB = ui.openingUSB
                 let isMusicFolder = ui.openingMusicFolder
@@ -283,9 +288,9 @@ struct WorkspaceView: View {
                         if store.usbName != nil { ui.usbTransferOpen = true }
                         ui.destination = .library
                     } else if isMusicFolder, let folder = urls.first {
-                        await store.importFolder(folder, recursive: recursive, separatePlaylists: separate)
+                        await store.importFolder(folder, recursive: recursive, separatePlaylists: separate, destinationPlaylistID: destinationPlaylistID)
                     } else if let attachID, let url = urls.first { await store.attachAudio(url, to: attachID) }
-                    else { await store.importFiles(urls) }
+                    else { await store.importFiles(urls, destinationPlaylistID: destinationPlaylistID) }
                 }
             case .failure(let error):
                 ui.openingMusicFolder = false
@@ -383,13 +388,14 @@ struct WorkspaceView: View {
             MusicFolderPicker { folder in
                 let recursive = ui.includeSubfolders
                 let separate = ui.separateFolderPlaylists
+                let destinationPlaylistID = playlist?.id
                 let scoped = folder?.startAccessingSecurityScopedResource() == true
                 // Start the import before releasing the picker presentation.
                 Task { @MainActor in
                     defer { if scoped { folder?.stopAccessingSecurityScopedResource() } }
                     ui.musicFolderPicker = false
                     ui.openingMusicFolder = false
-                    if let folder { await store.importFolder(folder, recursive: recursive, separatePlaylists: separate) }
+                    if let folder { await store.importFolder(folder, recursive: recursive, separatePlaylists: separate, destinationPlaylistID: destinationPlaylistID) }
                 }
             }
         }
@@ -406,7 +412,7 @@ struct WorkspaceView: View {
         .sheet(isPresented: $ui.showSelectedPlaylistPicker) {
             PlaylistDestinationPicker(tracks: selectedTracks) { clearSelection() }
         }
-        .sheet(isPresented: Binding(get: { ui.addTracksID != nil }, set: { if !$0 { ui.addTracksID = nil } })) {
+        .fullScreenCover(isPresented: Binding(get: { ui.addTracksID != nil }, set: { if !$0 { ui.addTracksID = nil } })) {
             if let id = ui.addTracksID { TrackPicker(playlistID: id) }
         }
     }
@@ -746,38 +752,65 @@ struct TrackPicker: View {
     @Environment(\.dismiss) private var dismiss
     let playlistID: UUID
     @StateObject private var ui = PickerState()
-    private var candidates: [Track] {
-        let existing = Set(store.library.playlists.first(where: { $0.id == playlistID })?.trackIDs ?? [])
-        return store.library.tracks.filter { !existing.contains($0.id) && $0.matches(ui.search) }
+    private var existing: Set<UUID> {
+        Set(store.library.playlists.first(where: { $0.id == playlistID })?.trackIDs ?? [])
     }
+    private var candidates: [Track] { store.library.tracks.filter { $0.matches(ui.search) } }
+    private var availableIDs: Set<UUID> { Set(candidates.map(\.id)).subtracting(existing) }
 
     var body: some View {
         NavigationStack {
             List(candidates) { track in
-                Button { if ui.selected.contains(track.id) { ui.selected.remove(track.id) } else { ui.selected.insert(track.id) } } label: {
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(track.title).foregroundStyle(.primary)
-                            Text(track.artist).font(.caption).foregroundStyle(.secondary)
+                let added=existing.contains(track.id)
+                Button {
+                    if ui.selected.contains(track.id) { ui.selected.remove(track.id) }
+                    else { ui.selected.insert(track.id) }
+                } label: {
+                    HStack(spacing:10) {
+                        Image(systemName: added || ui.selected.contains(track.id) ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(added ? Color.secondary : Theme.accent).font(.title3)
+                        TrackArtwork(url:store.audioURL(track),size:44)
+                        VStack(alignment:.leading,spacing:3) {
+                            Text(track.title).font(.subheadline.weight(.medium)).lineLimit(1).foregroundStyle(.primary)
+                            Text(added ? "Already in playlist" : (track.artist.isEmpty ? "Unknown artist" : track.artist))
+                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                        VStack(alignment:.trailing,spacing:3) {
+                            Text(track.bpmLabel).font(.caption.monospacedDigit())
+                            Text(track.durationLabel).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        Image(systemName: ui.selected.contains(track.id) ? "checkmark.circle.fill" : "circle")
-                    }
-                }.buttonStyle(.plain)
+                        Text(track.preparationKey.isEmpty ? "—" : track.preparationKey)
+                            .font(.caption.weight(.semibold)).frame(width:38)
+                    }.frame(minHeight:52).contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(added)
+                .accessibilityLabel(track.title + (added ? ", already in playlist" : ui.selected.contains(track.id) ? ", selected" : ", not selected"))
             }
-            .searchable(text: $ui.search)
-            .navigationTitle("Add Tracks")
+            .listStyle(.plain)
+            .searchable(text:$ui.search,prompt:"Tracks, artists, BPM, key")
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("All Tracks")
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge:.bottom) {
+                HStack {
+                    Text("\(ui.selected.subtracting(existing).count) selected").font(.subheadline.monospacedDigit())
+                    Spacer()
+                    Button(ui.selected.isSuperset(of:availableIDs) && !availableIDs.isEmpty ? "Deselect All" : "Select All") {
+                        if ui.selected.isSuperset(of:availableIDs) { ui.selected.subtract(availableIDs) }
+                        else { ui.selected.formUnion(availableIDs) }
+                    }.disabled(availableIDs.isEmpty)
+                }.padding().background(.regularMaterial)
+            }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Add (\(ui.selected.count))") {
-                        let ordered = store.library.tracks.filter { ui.selected.contains($0.id) }
-                        store.change { library in for track in ordered { library.add(track.id, to: playlistID) } }
+                ToolbarItem(placement:.cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement:.confirmationAction) {
+                    Button("Done") {
+                        let ordered=store.library.tracks.filter { ui.selected.contains($0.id) }
+                        store.change { library in for track in ordered { library.add(track.id,to:playlistID) } }
                         dismiss()
-                    }.disabled(ui.selected.isEmpty)
+                    }.disabled(ui.selected.isEmpty || !store.library.playlists.contains(where:{ $0.id==playlistID }))
                 }
             }
-        }
+        }.tint(Theme.accent)
     }
 }
 

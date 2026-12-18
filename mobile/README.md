@@ -6,6 +6,20 @@ Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared Rec
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
+### Adding tracks to playlists (2026-12-18)
+
+Empty playlists offer **Choose from Library** and **Add new**. Choose from Library
+opens All Tracks as a full-screen selection list with search, Select All and a
+selected count. **Done** adds the selected tracks in library order and returns to
+the playlist; Cancel leaves membership unchanged. Already-added tracks stay
+visible and marked, and cannot be added twice. Add new imports files or folders
+into the current playlist as well as the library, reusing existing audio matches.
+Folder imports retain the existing folder-playlist options.
+
+The signed device build and StorageAndAudioIdentityTests pass, including repeated
+file imports into a target playlist, new audio membership, and folder-import
+deduplication. Native picker interactions still need a manual check on device.
+
 ### Interrupted USB replacement recovery (2026-12-18)
 
 Replacement now writes and synchronizes `.recordbox-replacement.json` before the

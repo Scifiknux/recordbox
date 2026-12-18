@@ -1078,7 +1078,7 @@ import Darwin
         }
     }
 
-    func importFolder(_ folder: URL, recursive: Bool, separatePlaylists: Bool) async {
+    func importFolder(_ folder: URL, recursive: Bool, separatePlaylists: Bool, destinationPlaylistID: UUID? = nil) async {
         guard ready, !importing else { return }
         importing = true
         let scoped = folder.startAccessingSecurityScopedResource()
@@ -1113,14 +1113,14 @@ import Darwin
             let groups = Dictionary(uniqueKeysWithValues: items.map {
                 ($0.url, separatePlaylists ? $0.url.deletingLastPathComponent() : folder)
             })
-            await importFiles(items.map(\.url), playlistNames: names, playlistGroups: groups)
+            await importFiles(items.map(\.url), playlistNames: names, playlistGroups: groups, destinationPlaylistID: destinationPlaylistID)
         } catch {
             importing = false
             self.error = "Could not import folder: \(error.localizedDescription)"
         }
     }
 
-    func importFiles(_ urls: [URL], playlistNames: [URL: String] = [:], playlistGroups: [URL: URL] = [:]) async {
+    func importFiles(_ urls: [URL], playlistNames: [URL: String] = [:], playlistGroups: [URL: URL] = [:], destinationPlaylistID: UUID? = nil) async {
         guard !importing, ready else { return }
         importing = true
         defer { importing = false }
@@ -1176,6 +1176,7 @@ import Darwin
                         var createdPlaylist: UUID?
                         change { library in
                             if existing==nil { library.tracks.append(track) }
+                            if let destinationPlaylistID { library.add(selected.id,to:destinationPlaylistID) }
                             if let name = playlistNames[url], let group = playlistGroups[url] {
                                 let id = playlistsByFolder[group] ?? UUID()
                                 if let index = library.playlists.firstIndex(where: { $0.id == id }) {
