@@ -29,6 +29,14 @@ import AVFoundation
         var profile=USBSyncProfile();profile.entireLibrary=true;store.saveSyncProfile(profile)
         await store.prepareExperimentalExport(profile);precondition(store.error==nil)
         await store.publishExperimentalExport(to:usb);precondition(store.error==nil)
+        let fingerprint=try store.outboundFingerprint(profile)
+        store.change {
+            $0.tracks[0].bpm=128
+            $0.tracks[0].beatGrid=BeatGrid(bpm:128,downbeat:0.3).overridingBPM(128)
+            $0.tracks[0].sourceLocation="Provider changed bookkeeping"
+        }
+        let afterLocalEdit=try store.outboundFingerprint(profile)
+        precondition(afterLocalEdit==fingerprint,"Local estimates/overrides and provider bookkeeping must not trigger a USB rebuild")
         let original=try USBChangeSnapshot.capture(under:usb),catalog="PIONEER/rekordbox/exportLibrary.db"
         store.change { $0.playlists.removeAll { $0.id==test.id };$0.playlists.append(Playlist(name:"Test")) }
         await store.syncPairedUSB();precondition(store.error==nil,store.error ?? "")

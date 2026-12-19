@@ -1789,6 +1789,22 @@ enum USBStorageCapacity {
 /// Read-only filesystem diff. Bulky audio/waveform payloads use filesystem change
 /// stamps; catalogs/WAL and cue/grid DAT/EXT files are content-checked even when
 /// their timestamps are preserved. Explicit deep checking bypasses this cache.
+/// Git-index style fast path: reuse content hashes only for the same published
+/// receipt and unchanged, freshly observed file stamps. Unknown files are read.
+enum USBVerifiedContentIndex {
+    static func hashes(receipt:ExperimentalUSBWriter.Manifest?,expectedManifestID:String?,verified:USBChangeSnapshot?,current:USBChangeSnapshot?) -> [String:String] {
+        guard let receipt,receipt.id==expectedManifestID,let verified,let current,
+              verified.version==2,current.version==2 else { return [:] }
+        var result=[String:String]()
+        for entry in receipt.files {
+            guard entry.path.hasPrefix("Contents/"),let old=verified.files[entry.path],
+                  let now=current.files[entry.path],old==now,now.bytes==Int64(entry.bytes) else { continue }
+            result[entry.path]=entry.sha256
+        }
+        return result
+    }
+}
+
 struct USBChangeSnapshot:Codable,Equatable,Sendable {
     struct File:Codable,Equatable,Sendable {
         var bytes:Int64

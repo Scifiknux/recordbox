@@ -488,16 +488,22 @@ import Darwin
         let identityFile=root.appendingPathComponent("audio-identities.json")
         let catalogBackup=usbFile?.deletingLastPathComponent().appendingPathComponent("original-exportLibrary.db")
         let stage=root.appendingPathComponent("Experimental Exports").appendingPathComponent(UUID().uuidString+".stage")
+        let indexedPublication=usbPreferencesFolder.flatMap { try? Data(contentsOf:$0.appendingPathComponent("last-export-tracks.json")) }.flatMap { try? JSONDecoder().decode(PublishedTracks.self,from:$0) }
+        let currentRevision=checkedUSBRevision
         let report: @Sendable (Int,Int,String)->Void = { [weak self] i,n,title in
             guard let owner=self else { return };Task { @MainActor in guard owner.importing else { return };owner.transferFraction=Double(i)/Double(max(1,n));owner.transferProgress="\(i)/\(n) · \(title)" }
         }
         let worker=Task.detached(priority:.utility) { () async throws -> ExperimentalUSBWriter.Manifest in
             var originals=[String:Track](),ambiguous=Set<String>(),analysisPaths=[String:String](),artworkPaths=[String:String]()
             if let usbRoot {
+                let receipt=try? USBIncrementalSync.manifest(under:usbRoot)
+                let indexed=USBVerifiedContentIndex.hashes(receipt:receipt,expectedManifestID:indexedPublication?.manifestID,verified:indexedPublication?.verified,current:currentRevision)
                 let origins=try ExperimentalUSBWriter.conversionOrigins(under:usbRoot)
-                for track in usb.tracks {
+                for (index,track) in usb.tracks.enumerated() {
+                    try Task.checkCancellation()
+                    if index%64==0 { report(index,usb.tracks.count,"Comparing saved USB audio index…") }
                     guard let path=track.usbRelativePath,let url=try? DeviceLibrary.resolve(path,under:usbRoot),FileManager.default.fileExists(atPath:url.path) else { continue }
-                    let hash=try LibraryTransfer.hash(url)
+                    let hash=try indexed[path] ?? LibraryTransfer.hash(url)
                     var identities=[hash]
                     if let origin=origins[path],origin.exportSHA256==hash { identities.append(origin.sourceSHA256) }
                     for identity in Set(identities) { if originals[identity] != nil { ambiguous.insert(identity) } else { originals[identity]=track } }
@@ -1916,7 +1922,7 @@ extension LibraryStore {
         struct State:Encodable { var library:Library;var fields:USBSyncFields;var all:Bool;var selected:[String] }
         let exportProfile=profile.usbExportProfile
         var selected=exportProfile.selectedLibrary(library)
-        selected.tracks=selected.tracks.map { exportProfile.preparationTrack($0, forUSB: true) }
+        selected.tracks=selected.tracks.map { canonicalExportTrack($0,profile:exportProfile) }
         if !legacyPlaylistIdentity {
             for index in selected.playlists.indices { selected.playlists[index].transferIdentity=nil }
         }
@@ -2334,6 +2340,12 @@ extension LibraryStore {
 }
 
 extension LibraryStore {
+    private func canonicalExportTrack(_ track:Track,profile:USBSyncProfile) -> Track {
+        var value=profile.preparationTrack(track,forUSB:true)
+        value.confirmedAnalysis=nil;value.sourceTrackID=nil;value.usbRelativePath=nil;value.analysisRelativePath=nil;value.sourceLocation=nil
+        if let cues=value.cues { value.cues=cues.map { cue in var c=cue;c.id=UUID(uuidString:"00000000-0000-0000-0000-000000000000")!;return c } }
+        return value
+    }
     private struct PublishedTracks:Codable {
         var digest:String
         var catalogSHA:String
@@ -2343,12 +2355,7 @@ extension LibraryStore {
     private func trackExportDigest(_ profile:USBSyncProfile) throws -> String {
         struct Value:Encodable { var tracks:[Track];var fields:USBSyncFields }
         let export=profile.usbExportProfile
-        let tracks=export.selectedLibrary(library).tracks.map { track -> Track in
-            var value=export.preparationTrack(track,forUSB:true)
-            value.confirmedAnalysis=nil;value.sourceTrackID=nil;value.usbRelativePath=nil;value.analysisRelativePath=nil;value.sourceLocation=nil
-            if let cues=value.cues { value.cues=cues.map { cue in var c=cue;c.id=UUID(uuidString:"00000000-0000-0000-0000-000000000000")!;return c } }
-            return value
-        }
+        let tracks=export.selectedLibrary(library).tracks.map { canonicalExportTrack($0,profile:export) }
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         return ExperimentalUSBWriter.sha(try encoder.encode(Value(tracks:tracks,fields:export.fields)))
     }

@@ -615,6 +615,19 @@ no redundant overwrite after import, exclusions and stale approvals.
 
 ### Playback beat haptics
 
+USB preparation now uses a Git-index-style content-hash shortcut for audio on a
+previously verified app export. The publication receipt must match and a fresh
+USB snapshot must agree with the verified size/modified stamp before a saved
+checksum is reused. Changed, missing, unknown or legacy-stamped files still get
+read. This avoids rereading the entire USB audio payload before small updates.
+Outbound fingerprints also exclude provider bookkeeping, cue UUIDs and unused
+confirmation snapshots; local-only estimates/overrides do not trigger exports.
+`USBVerifiedContentIndexTests.swift` covers invalidation and
+`USBIncrementalSyncTests.swift` covers local-only no-op and publication behavior.
+Full candidate preparation still walks the selected tracks for exportable track
+changes; this does not promise constant-time preparation. Size/time indexing
+cannot detect external byte edits that deliberately preserve both attributes.
+
 Manual BPM edits in track information now set a fixed local grid tempo (30–300
 BPM), retaining the existing first-beat position. In Edit beatgrid, **First beat**
 places beat one at the playhead without refitting that manually entered tempo.
