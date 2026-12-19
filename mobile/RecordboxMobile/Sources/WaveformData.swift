@@ -667,7 +667,7 @@ extension ExperimentalUSBWriter {
         let oldCues = (oldB.memory ?? oldA.memory ?? []) + (oldB.hot ?? oldA.hot ?? [])
         let cues = source.track.cues ?? oldCues
         try validateCues(cues,duration:duration,cueEnd:cueEnd,title:source.track.title)
-        let unchangedGrid = source.preserveGrid && oldGrid == grid, unchangedCues = HardwareMerge.sameCues(cues,oldCues)
+        let unchangedGrid = oldGrid == grid, unchangedCues = HardwareMerge.sameCues(cues,oldCues)
         let gridTags = try grid.map { try gridSections($0,duration:duration) }
         let pqtz = gridTags?.0, pqt2 = gridTags?.1
         let bins: [WaveformBin]
@@ -842,6 +842,12 @@ extension ExperimentalUSBWriter {
             try require(size>0 && size<=64*1024*1024,"Artwork source exceeds the 64 MB read limit")
             return try autoreleasepool {
                 guard let image=CGImageSourceCreateWithURL(selected as CFURL,[kCGImageSourceShouldCache:false] as CFDictionary) else { throw Failure.invalid("Unreadable artwork") }
+                if CGImageSourceGetType(image) as String? == "public.jpeg",
+                   let properties=CGImageSourceCopyPropertiesAtIndex(image,0,nil) as? [CFString:Any],
+                   let width=properties[kCGImagePropertyPixelWidth] as? Int,let height=properties[kCGImagePropertyPixelHeight] as? Int,
+                   width>0,height>0,width<=240,height<=240,CGImageSourceCreateImageAtIndex(image,0,[kCGImageSourceShouldCache:false] as CFDictionary) != nil {
+                    return try Data(contentsOf:selected)
+                }
                 return try thumbnail(image,side:240)
             }
         }
@@ -966,19 +972,7 @@ extension ExperimentalUSBWriter {
             }
             let analysisURL=root.appendingPathComponent(String(analysisPath.dropFirst()))
             try fm.createDirectory(at:analysisURL.deletingLastPathComponent(),withIntermediateDirectories:true)
-            var input=source
-            if input.track.preparationGrid==nil && input.track.preparationBPM==nil && input.analysis==nil {
-                do {
-                    let estimate=try AudioAnalysis.analyze(source.audio,preliminary:true)
-                    input.track.audioAnalysis=estimate
-                    if let bpm=estimate.bpm { input.track.suggestedBeatGrid=BeatGrid(bpm:bpm,downbeat:estimate.beatPhase ?? 0) }
-                } catch is CancellationError { throw CancellationError() }
-                catch {
-                    // Audio has already been decoded and validated. Optional analysis must
-                    // not exclude short, long or otherwise unanalysable playable tracks.
-                    artworkWarnings.append(source.track.title+": automatic tempo analysis unavailable; exported without a beatgrid")
-                }
-            }
+            let input=source
             let (files,grid,cues)=try analysis(input,audioPath:audioPath,duration:duration,samples:try mp3SeekSamples(source.audio,format:description),cueEnd:cueTimelineEnd(source.audio,duration:duration,format:description))
             for (i,ext) in ["DAT","EXT","2EX"].enumerated() { try files[i].write(to:analysisURL.deletingPathExtension().appendingPathExtension(ext),options:.atomic) }
             var imageID="NULL", coverSizes: (Data,Data)?
@@ -1822,7 +1816,7 @@ struct USBChangeSnapshot:Codable,Equatable,Sendable {
     }
     static func capture(under root:URL) throws -> USBChangeSnapshot {
         let fm=FileManager.default,root=root.resolvingSymlinksInPath().standardizedFileURL
-        guard !fm.fileExists(atPath:root.appendingPathComponent(".recordbox-export-transaction.json").path), !fm.fileExists(atPath:root.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path) else { throw DeviceLibrary.Failure.invalid }
+        guard !fm.fileExists(atPath:root.appendingPathComponent(".recordbox-export-transaction.json").path), !fm.fileExists(atPath:root.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path), !fm.fileExists(atPath:root.appendingPathComponent(USBIncrementalSync.marker).path) else { throw DeviceLibrary.Failure.invalid }
         let keys:Set<URLResourceKey>=[.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey]
         var failure:Error?
         guard let enumerator=fm.enumerator(at:root,includingPropertiesForKeys:Array(keys),options:[.skipsHiddenFiles],errorHandler:{ _,error in failure=error;return false }) else { throw DeviceLibrary.Failure.invalid }
@@ -1851,5 +1845,236 @@ struct USBChangeSnapshot:Codable,Equatable,Sendable {
         }
         if let failure { throw failure }
         return USBChangeSnapshot(files:files)
+    }
+}
+
+/// File-level publication for already paired, app-owned libraries. No drive clear.
+enum USBIncrementalSync {
+    static let marker = ".recordbox-incremental.json"
+    static let sparseFile = "playlist-delta.json"
+    struct Sparse: Codable { var baseID:String; var catalogSHA:String }
+    struct State: Codable {
+        var manifest:ExperimentalUSBWriter.Manifest
+        var previous:ExperimentalUSBWriter.Manifest
+        var changed:[String]
+        var removed:[String]
+        var before:[String:String]
+        var published=false
+    }
+    struct Result: Codable { var written:Int;var reused:Int;var removed:Int;var bytes:Int64;var writtenPaths:[String];var removedPaths:[String] }
+    static func manifest(under root:URL) throws -> ExperimentalUSBWriter.Manifest {
+        let url=root.appendingPathComponent("Recordbox-Experimental-Export.json")
+        let info=try url.resourceValues(forKeys:[.isSymbolicLinkKey,.fileSizeKey])
+        try ExperimentalUSBWriter.require(info.isSymbolicLink != true && (info.fileSize ?? Int.max)<=8*1024*1024,"Invalid incremental manifest")
+        let value=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:Data(contentsOf:url))
+        try ExperimentalUSBWriter.require(value.version>=5 && value.state=="validated-experimental-unverified-hardware" && Set(value.files.map(\.path)).count==value.files.count,"Unsupported incremental manifest")
+        for entry in value.files {
+            try ExperimentalUSBWriter.require((entry.path.hasPrefix("Contents/") || entry.path.hasPrefix("PIONEER/")) && entry.bytes>=0,"Invalid incremental file")
+            let parts=entry.path.split(separator:"/")
+            try ExperimentalUSBWriter.require(parts.map(String.init).joined(separator:"/")==entry.path && parts.allSatisfy { $0 != "." && $0 != ".." && !$0.contains(":") } && !entry.path.contains("\\") && !entry.path.contains("\0"),"Unsafe incremental path")
+            try ExperimentalUSBWriter.require(entry.sha256.utf8.count==64 && entry.sha256.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) },"Invalid incremental checksum")
+        }
+        return value
+    }
+    static func pending(under root:URL) throws -> State? {
+        let url=root.appendingPathComponent(marker)
+        guard FileManager.default.fileExists(atPath:url.path) else { return nil }
+        let info=try url.resourceValues(forKeys:[.isSymbolicLinkKey,.fileSizeKey])
+        try ExperimentalUSBWriter.require(info.isSymbolicLink != true && (info.fileSize ?? Int.max)<=24*1024*1024,"Invalid incremental transaction")
+        let state=try JSONDecoder().decode(State.self,from:Data(contentsOf:url))
+        let wanted=Set(state.manifest.files.map(\.path)),owned=Set(state.previous.files.map(\.path)).union(["PIONEER/rekordbox/exportLibrary.db-wal","PIONEER/rekordbox/exportLibrary.db-shm"])
+        for path in wanted.union(owned) {
+            let parts=path.split(separator:"/")
+            try ExperimentalUSBWriter.require((path.hasPrefix("Contents/") || path.hasPrefix("PIONEER/")) && parts.map(String.init).joined(separator:"/")==path && parts.allSatisfy { $0 != "." && $0 != ".." && !$0.contains(":") } && !path.contains("\\") && !path.contains("\0"),"Unsafe incremental ownership path")
+        }
+        try ExperimentalUSBWriter.require(Set(state.changed).count==state.changed.count && Set(state.changed).isSubset(of:wanted) && Set(state.removed).count==state.removed.count && Set(state.removed).isSubset(of:owned) && Set(state.removed).isDisjoint(with:wanted) && Set(state.before.keys).isSubset(of:Set(state.changed+state.removed)),"Invalid incremental ownership record")
+        return state
+    }
+    static func save(_ state:State,under root:URL) throws {
+        let url=root.appendingPathComponent(marker)
+        try JSONEncoder().encode(state).write(to:url,options:.atomic)
+        let file=try FileHandle(forWritingTo:url);defer { try? file.close() };try file.synchronize()
+    }
+    static func replace(_ source:URL,to destination:URL,hash:String) throws {
+        let temporary=destination.deletingLastPathComponent().appendingPathComponent(".rb-delta-"+hash)
+        let partial=URL(fileURLWithPath:temporary.path+".partial")
+        defer { try? FileManager.default.removeItem(at:temporary);try? FileManager.default.removeItem(at:partial) }
+        if FileManager.default.fileExists(atPath:temporary.path) {
+            try ExperimentalUSBWriter.require(try LibraryTransfer.hash(temporary)==hash,"Interrupted replacement temporary file differs")
+        } else { try ExperimentalUSBWriter.copyFile(source,to:temporary,expected:hash) }
+        guard rename(temporary.path,destination.path)==0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
+        try ExperimentalUSBWriter.require(try LibraryTransfer.hash(destination)==hash,"Incremental USB file differs")
+    }
+    static func publish(stage:URL,to root:URL,verified:USBChangeSnapshot?=nil,progress:@Sendable(Int,Int,String)->Void={_,_,_ in}) throws -> Result {
+        let fm=FileManager.default,wanted=try manifest(under:stage),catalog="PIONEER/rekordbox/exportLibrary.db"
+        let resumed=try pending(under:root)
+        var state:State
+        if let resumed {
+            try ExperimentalUSBWriter.require(resumed.manifest==wanted,"Another candidate owns the interrupted incremental update")
+            state=resumed
+        } else {
+            let previous=try manifest(under:root)
+            let sparseData=try? Data(contentsOf:stage.appendingPathComponent(sparseFile))
+            if let data=sparseData {
+                let sparse=try JSONDecoder().decode(Sparse.self,from:data)
+                try ExperimentalUSBWriter.require(sparse.baseID==previous.id && sparse.catalogSHA == LibraryTransfer.hash(DeviceLibrary.resolve(catalog,under:root)),"USB changed after playlist preparation")
+            }
+            let old=Dictionary(uniqueKeysWithValues:previous.files.map { ($0.path,$0) })
+            var changed=[String](),before=[String:String]()
+            let sparse=sparseData != nil
+            if sparse { try ExperimentalUSBWriter.require(wanted.files.filter { $0.path != catalog }==previous.files.filter { $0.path != catalog },"Playlist update changed non-catalog assets") }
+            for (i,entry) in wanted.files.enumerated() {
+                if sparse && entry.path != catalog { continue }
+                try Task.checkCancellation();if i%64==0 { progress(i,wanted.files.count,"Comparing USB files…") }
+                let destination=try DeviceLibrary.resolve(entry.path,under:root)
+                if fm.fileExists(atPath:destination.path) {
+                    let info=try destination.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey])
+                    try ExperimentalUSBWriter.require(info.isRegularFile==true && info.isSymbolicLink != true,"Unsafe incremental destination")
+                    if old[entry.path]==entry,let stamp=verified?.files[entry.path],stamp.bytes==Int64(entry.bytes),
+                       info.fileSize==entry.bytes,info.contentModificationDate==stamp.modified { continue }
+                    let hash=try LibraryTransfer.hash(destination)
+                    if hash==entry.sha256 { continue }
+                    before[entry.path]=hash
+                }
+                let source=try DeviceLibrary.resolve(entry.path,under:stage)
+                try ExperimentalUSBWriter.require(fm.fileExists(atPath:source.path),"USB assets changed; prepare a complete candidate before updating")
+                changed.append(entry.path)
+            }
+            let desired=Set(wanted.files.map(\.path))
+            var removed=previous.files.map(\.path).filter { !desired.contains($0) }
+            for suffix in ["-wal","-shm"] where fm.fileExists(atPath:root.appendingPathComponent(catalog+suffix).path) { removed.append(catalog+suffix) }
+            for path in removed {
+                let url=try DeviceLibrary.resolve(path,under:root)
+                if fm.fileExists(atPath:url.path) { before[path]=try LibraryTransfer.hash(url) }
+            }
+            state=State(manifest:wanted,previous:previous,changed:changed,removed:removed,before:before)
+            try save(state,under:root) // Durable before any existing file is replaced.
+        }
+        if resumed != nil {
+            let changed=Set(state.changed)
+            for (i,entry) in wanted.files.enumerated() where !changed.contains(entry.path) {
+                try Task.checkCancellation()
+                if i%64==0 { progress(i,wanted.files.count,"Checking interrupted USB update…") }
+                try ExperimentalUSBWriter.require(try LibraryTransfer.hash(DeviceLibrary.resolve(entry.path,under:root))==entry.sha256,"Retained USB data changed during interrupted update; its new data was kept")
+            }
+        }
+        let entries=Dictionary(uniqueKeysWithValues:wanted.files.map { ($0.path,$0) })
+        let ordered=state.changed.sorted { a,b in a==catalog ? false : b==catalog ? true : a<b }
+        if !state.published {
+            for (i,path) in ordered.enumerated() {
+                try Task.checkCancellation();progress(i,max(1,ordered.count),"Updating · "+path)
+                guard let entry=entries[path] else { throw DeviceLibrary.Failure.invalid }
+                let destination=try DeviceLibrary.resolve(path,under:root)
+                if fm.fileExists(atPath:destination.path) {
+                    let hash=try LibraryTransfer.hash(destination)
+                    if hash==entry.sha256 { continue }
+                    try ExperimentalUSBWriter.require(hash==state.before[path],"USB file changed during an interrupted update; its new data was kept")
+                } else { try ExperimentalUSBWriter.require(state.before[path]==nil,"An existing USB file disappeared during update") }
+                try fm.createDirectory(at:destination.deletingLastPathComponent(),withIntermediateDirectories:true)
+                try replace(DeviceLibrary.resolve(path,under:stage),to:destination,hash:entry.sha256)
+            }
+            let parsed=try OneLibrary.read(Data(contentsOf:DeviceLibrary.resolve(catalog,under:root)))
+            try ExperimentalUSBWriter.require(parsed.tracks.count==wanted.tracks && parsed.playlists.count==wanted.playlists,"Incremental catalog counts differ")
+            state.published=true;try save(state,under:root)
+        } else {
+            // A resumed committed catalog must still be exactly our intended catalog.
+            guard let entry=entries[catalog] else { throw DeviceLibrary.Failure.invalid }
+            try ExperimentalUSBWriter.require(try LibraryTransfer.hash(DeviceLibrary.resolve(catalog,under:root))==entry.sha256,"Committed USB catalog changed during interrupted update")
+        }
+        for path in state.removed {
+            try Task.checkCancellation()
+            let url=try DeviceLibrary.resolve(path,under:root)
+            if fm.fileExists(atPath:url.path) {
+                try ExperimentalUSBWriter.require(try LibraryTransfer.hash(url)==state.before[path],"Obsolete USB file changed; it was kept")
+                try fm.removeItem(at:url)
+            }
+        }
+        try JSONEncoder().encode(wanted).write(to:root.appendingPathComponent("Recordbox-Experimental-Export.json"),options:.atomic)
+        try fm.removeItem(at:root.appendingPathComponent(marker))
+        let result=Result(written:state.changed.count,reused:wanted.files.count-state.changed.count,removed:state.removed.count,bytes:state.changed.reduce(0) { $0+Int64(entries[$1]?.bytes ?? 0) },writtenPaths:state.changed,removedPaths:state.removed)
+        progress(1,1,"USB changes synced")
+        return result
+    }
+    /// Create a catalog-only candidate while preserving content IDs and every asset.
+    static func playlists(_ library:Library,from root:URL,at stage:URL,baseline:USBInboundBaseline) throws -> ExperimentalUSBWriter.Manifest {
+        let fm=FileManager.default,base=try manifest(under:root),catalog="PIONEER/rekordbox/exportLibrary.db"
+        let source=try DeviceLibrary.resolve(catalog,under:root),encrypted=try Data(contentsOf:source)
+        try ExperimentalUSBWriter.require(!fm.fileExists(atPath:source.path+"-wal"),"Playlist update requires a checkpointed catalog")
+        let parsed=try OneLibrary.read(encrypted)
+        var mapping=[UUID:Track]()
+        for track in parsed.tracks {
+            guard let path=track.usbRelativePath,let id=UUID(uuidString:String(URL(fileURLWithPath:path).deletingPathExtension().lastPathComponent.prefix(36))),mapping[id]==nil else { throw DeviceLibrary.Failure.invalid }
+            mapping[id]=track
+        }
+        try ExperimentalUSBWriter.require(Set(mapping.keys)==Set(library.tracks.map(\.id)),"Playlist-only update cannot change music selection")
+        try fm.createDirectory(at:stage,withIntermediateDirectories:true)
+        let plain=stage.appendingPathComponent("playlist-work.sqlite")
+        try OneLibrary.decode(encrypted).write(to:plain,options:.atomic)
+        defer { try? fm.removeItem(at:plain) }
+        var db:OpaquePointer?
+        try ExperimentalUSBWriter.require(sqlite3_open_v2(plain.path,&db,SQLITE_OPEN_READWRITE,nil)==SQLITE_OK,"Cannot prepare playlist catalog")
+        defer { sqlite3_close(db) }
+        func execute(_ sql:String) throws { try ExperimentalUSBWriter.require(sqlite3_exec(db,sql,nil,nil,nil)==SQLITE_OK,"Playlist catalog update failed") }
+        try execute("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; BEGIN IMMEDIATE; DELETE FROM playlist_content; DELETE FROM playlist;")
+        let hashes=Dictionary(uniqueKeysWithValues:base.files.map { ($0.path,$0.sha256) })
+        var origins=[ExperimentalUSBWriter.PlaylistOrigin](),master:String?
+        for track in parsed.tracks {
+            if let value=track.sourceTrackID { try ExperimentalUSBWriter.require(Int(value) != nil,"Invalid USB content ID") }
+        }
+        // Keep the existing master database identity used by playlist transfer IDs.
+        master=parsed.playlists.first?.transferIdentity?.split(separator:":").dropFirst().first.map(String.init)
+        if master==nil {
+            var statement:OpaquePointer?
+            if sqlite3_prepare_v2(db,"SELECT myTagMasterDBID FROM property LIMIT 1",-1,&statement,nil)==SQLITE_OK,sqlite3_step(statement)==SQLITE_ROW { master=String(sqlite3_column_int64(statement,0)) }
+            sqlite3_finalize(statement)
+        }
+        guard let master else { throw DeviceLibrary.Failure.invalid }
+        for (index,list) in library.playlists.enumerated() {
+            let id=index+1
+            try execute("INSERT INTO playlist VALUES(\(id),\(index),\(try ExperimentalUSBWriter.Catalog.quote(list.name)),NULL,0,0)")
+            for (offset,trackID) in list.trackIDs.enumerated() {
+                guard let content=mapping[trackID]?.sourceTrackID,Int(content) != nil else { throw DeviceLibrary.Failure.invalid }
+                try execute("INSERT INTO playlist_content VALUES(\(id),\(content),\(offset+1))")
+            }
+            origins.append(.init(usbIdentity:"onelibrary:\(master):\(id)",libraryID:list.id))
+        }
+        try execute("COMMIT;")
+        let updated=try OneLibrary.encode(Data(contentsOf:plain)),destination=try DeviceLibrary.resolve(catalog,under:stage)
+        try fm.createDirectory(at:destination.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try updated.write(to:destination,options:.atomic)
+        let check=try OneLibrary.read(updated)
+        try ExperimentalUSBWriter.require(check.tracks.count==parsed.tracks.count && check.playlists.count==library.playlists.count,"Serialized playlist catalog differs")
+        for (actual,expected) in zip(check.playlists,library.playlists) {
+            let expectedPaths=expected.trackIDs.compactMap { mapping[$0]?.usbRelativePath }
+            let actualPaths=check.tracks(in:actual).compactMap(\.usbRelativePath)
+            try ExperimentalUSBWriter.require(actual.name==expected.name && actualPaths==expectedPaths,"Serialized playlist order differs")
+        }
+        var result=base;result.id=UUID().uuidString;result.created=Date();result.playlists=library.playlists.count;result.playlistOrigins=origins
+        guard let index=result.files.firstIndex(where: { $0.path==catalog }) else { throw DeviceLibrary.Failure.invalid }
+        result.files[index] = .init(path:catalog,bytes:updated.count,sha256:ExperimentalUSBWriter.sha(updated))
+        try JSONEncoder().encode(result).write(to:stage.appendingPathComponent("Recordbox-Experimental-Export.json"),options:.atomic)
+        try JSONEncoder().encode(Sparse(baseID:base.id,catalogSHA:ExperimentalUSBWriter.sha(encrypted))).write(to:stage.appendingPathComponent(sparseFile),options:.atomic)
+        var next=baseline;next.playlists=[:]
+        let byID=Dictionary(uniqueKeysWithValues:check.tracks.compactMap { t in t.usbRelativePath.flatMap { hashes[$0].map { (t.id,$0) } } })
+        for list in check.playlists { next.playlists[list.transferIdentity ?? list.id.uuidString]=try USBInboundFingerprint.playlist(list,hashes:byID) }
+        try JSONEncoder().encode(next).write(to:stage.appendingPathComponent("playlist-baseline.json"),options:.atomic)
+        return result
+    }
+}
+
+extension USBChangeSnapshot {
+    /// Publication changes only the journaled paths. Reuse the reviewed remainder.
+    func refreshing(_ paths:Set<String>,removing:Set<String>,under root:URL) throws -> USBChangeSnapshot {
+        var result=self
+        for path in removing { result.files[path]=nil }
+        for path in paths {
+            let url=try DeviceLibrary.resolve(path,under:root)
+            let info=try url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey])
+            guard info.isRegularFile==true,info.isSymbolicLink != true,let bytes=info.fileSize,let modified=info.contentModificationDate else { throw DeviceLibrary.Failure.invalid }
+            let control=["dat","ext","pdb","db"].contains(url.pathExtension.lowercased()) || path.hasSuffix("-wal") || path=="Recordbox-Experimental-Export.json"
+            let digest=control ? try LibraryTransfer.hash(url) : nil
+            result.files[path]=File(bytes:Int64(bytes),modified:modified,digest:digest)
+        }
+        return result
     }
 }

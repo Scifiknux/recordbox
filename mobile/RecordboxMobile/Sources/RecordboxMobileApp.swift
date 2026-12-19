@@ -1243,6 +1243,9 @@ private struct LibraryToUSBSyncView: View {
             case .writeEmpty,.resume:
                 await store.publishExperimentalExport(to:drive.url,confirmedIdentity:drive.identity)
                 if store.error==nil { onCompleted?() }
+            case .update:
+                await store.publishExperimentalExport(to:drive.url,updateExisting:true,confirmedIdentity:drive.identity)
+                if store.error==nil { onCompleted?() }
             case .replace:
                 guard store.isUSBPaired else { return }
                 await store.publishExperimentalExport(to:drive.url,replaceExisting:true,confirmedIdentity:drive.identity)

@@ -6,6 +6,33 @@ Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared Rec
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
+### Incremental paired-USB sync (2026-12-18)
+
+Unchanged drives do no export work. The automatic continuation of an initial USB
+comparison reuses that same comparison; manual Sync still checks for newer drive
+changes. A phone-side `last-export-tracks.json` records the last published track
+inputs and catalog identity. Playlist creation, rename, ordering and membership
+changes with an unchanged selected music set prepare only a new catalog, retaining
+content IDs, audio, artwork, cue/grid and waveform files. Equivalent playlist
+content with new internal IDs is a no-op.
+
+Other content/selection changes prepare a checked candidate but publish only file
+differences. Paired app-owned libraries are not cleared first: changed files replace
+atomically, the catalog publishes last, and obsolete app-owned files are removed
+after catalog commit. A durable `.recordbox-incremental.json` binds restart/resume
+to its candidate and records expected previous bytes. Unexpected edits during an
+interrupted update stop rather than being overwritten. New/unrecognized libraries
+still use the confirmed replacement route. No full-drive backup is created.
+
+Unchanged-media shortcuts use prior publication verification and file stamps;
+unknown/stale proof falls back to hashing. Playlist-only publication refreshes only
+its changed comparison entries, instead of rescanning all assets afterward. The
+phone-side `last-usb-diff.json` reports written/reused/removed files and bytes.
+Arbitrary track changes can still require full candidate preparation on the phone;
+file-level publication and catalog-only playlist preparation eliminate full audio
+copies for routine edits. A missing older track-state record is established from
+an already current drive without rewriting it. See [coverage and limits](Tests/USB_INCREMENTAL_VALIDATION.md).
+
 ### Adding tracks to playlists (2026-12-18)
 
 Empty playlists offer **Choose from Library** and **Add new**. Choose from Library
@@ -76,8 +103,9 @@ changes trigger normal checking. **USB → Library → Check for updates** expli
 bypasses the receipt and performs a deep content check. Large audio and waveform
 payloads rely on filesystem change stamps during the quick comparison; external
 tools that preserve those stamps require the deep check. Forgetting a USB removes
-its receipt. Real outbound changes still replace the complete selected USB library;
-file-level incremental publication is not implemented.
+its receipt. Paired app-owned libraries now publish file differences; playlist-only edits use
+a catalog-only candidate. The incremental section above supersedes earlier full-
+replacement descriptions.
 
 See [diff regression results and limits](Tests/USB_DIFF_VALIDATION.md).
 
@@ -162,8 +190,8 @@ and phone library music/edits remain intact. Empty preference defaults prevent o
 draft settings from resurrecting forgotten selections. iOS does not expose a public
 filesystem unmount API; releasing app access is not an operating-system eject.
 
-Changed exports still replace the complete USB library; differential file writes
-are outstanding. The earlier per-sync confirmation descriptions below are historical
+Changed app-owned exports now publish file differences. The earlier full-
+replacement and per-sync confirmation descriptions below are historical
 and superseded by this pairing policy. `PairedUSBSyncTests.swift` covers identity-
 bound authorization, silent no-op, selected-playlist removal, automatic hardware/cue
 import on reconnect, and forgetting without deleting music.
@@ -577,9 +605,9 @@ newly generated waveforms are not misclassified as subsequent hardware edits.
 Accepting hardware updates on an otherwise current drive also advances the
 outbound fingerprint, avoiding an immediate redundant overwrite.
 
-This is an unchanged-sync shortcut, **not an incremental USB writer**. A changed
-export still stages a complete candidate and asks before replacing occupied USB
-contents. Full file-level differential publication is outstanding. Tests in
+This earlier unchanged-sync shortcut is now supplemented by file-level publication
+and catalog-only playlist updates; the incremental section above supersedes its
+full-replacement limitation. Tests in
 `USBInboundSyncTests.swift` cover fresh-sync no-op, missing payload detection,
 unknown-grid → hardware analysis → approved library update, no duplicates,
 no redundant overwrite after import, exclusions and stale approvals.

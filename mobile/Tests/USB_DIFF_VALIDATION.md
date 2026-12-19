@@ -40,8 +40,8 @@ Limitations: the quick path is a filesystem diff, not a full bit-rot/integrity s
 An external tool that changes audio or large waveform bytes while preserving size
 and modification time requires explicit deep checking. Unknown providers fall
 back to full checking. A no-op never rebuilds or mutates the USB, but actual
-outbound differences still rebuild/replace the complete selected library; this is
-not a file-level incremental writer. USB reads are necessary to establish that
+the original full-replacement limit is superseded by catalog-only playlist
+updates and file-level publication; see USB_INCREMENTAL_VALIDATION.md. USB reads are necessary to establish that
 there are no differences. No network or desktop component is involved.
 
 Analysis boundary: HardwareAlignmentTests verifies that manual/app-only BPM, key
