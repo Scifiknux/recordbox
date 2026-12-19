@@ -1038,14 +1038,9 @@ private struct DJPreferencesView:View {
     }
     var body:some View {
         Form {
-            Section {
-                Text("Take your preferences to CDJ-3000, CDJ-3000X and XDJ-AZ on the USB. Load My Settings on each player; supported options depend on the model and firmware.").font(.subheadline)
-            }
             Section("Display") { ForEach(Array(DJPreferences.fields.prefix(6))) { picker($0) } }
             Section("Playback") { ForEach(Array(DJPreferences.fields.dropFirst(6))) { picker($0) } }
             Section {
-                Button("Apply to USB") { Task { await store.applyDJPreferences() } }
-                    .disabled(store.usbName==nil || store.usbOperationActive || store.djPreferences.values.isEmpty)
                 Text("Choices save automatically and apply during paired USB sync. Existing unmanaged settings are preserved. Missing files start from standard defaults. Hardware verification is pending.").font(.caption).foregroundStyle(.secondary)
                 if let notice=store.notice { Text(notice).font(.caption) }
                 if let error=store.error { Text(error).foregroundStyle(.orange).font(.caption) }

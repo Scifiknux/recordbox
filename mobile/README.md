@@ -632,15 +632,16 @@ by the shortcut. `USBSelectiveInboundTests.swift` verifies one changed track out
 of two, no duplicate/audio copies, full playlist mapping and index invalidation.
 
 **Sync Manager → DJ Preferences** saves per-library choices automatically and
-applies selected fields to connected USB My Settings files, either explicitly
-or during paired sync. It supports classic/Camelot keys, Blue/RGB/3Band waveform,
+applies selected fields to connected USB My Settings files during paired sync.
+There is no separate Apply button or introductory banner. It supports
+classic/Camelot keys, Blue/RGB/3Band waveform,
 overview/position, main/jog brightness and common playback options. Shared formats
 target XDJ-AZ, CDJ-3000 and CDJ-3000X; load **My Settings** on each player. Model and
 firmware support varies; no physical compatibility certification is implied.
 Existing unknown bytes/header fields are preserved. Missing files use the existing
 desktop writer's standard defaults. Invalid settings are rejected before any
 write. Files replace atomically and retry idempotently after interruption; no
-library database/audio is modified by Apply to USB. Unselected existing settings
+library database/audio is modified by the preferences update. Unselected existing settings
 stay unchanged; returning a picker to Use USB/default stops managing that field
 and does not restore its earlier value.
 
