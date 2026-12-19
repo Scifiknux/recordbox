@@ -1382,6 +1382,7 @@ struct TrackEditor: View {
         return ui.track.audioAnalysis ?? saved
     }
     private func fittedGrid(_ grid: BeatGrid) -> BeatGrid {
+        if let manual=grid.manualBPM { return grid.overridingBPM(manual) }
         if (latestAnalysis?.tempoSpread(reference: grid.bpm) ?? 0) > 4 {
             var variable = grid; variable.steadyTempo = false; return variable
         }
@@ -1506,6 +1507,12 @@ struct TrackEditor: View {
             }
             Section("Preparation") {
                 TextField("BPM",text:$ui.tempo).keyboardType(.decimalPad)
+                    .onChange(of:ui.tempo) { old,value in
+                        guard old != value,value != originalTempo,let bpm=Double(value.trimmingCharacters(in:.whitespacesAndNewlines)),bpm.isFinite,(30...300).contains(bpm) else { return }
+                        ui.track.bpm=bpm
+                        ui.track.beatGrid=(ui.track.preparationGrid ?? BeatGrid(bpm:bpm,downbeat:0)).overridingBPM(bpm)
+                        ui.previousGridTap=nil;ui.gridBeforeSnap=nil
+                    }
                 if !ui.tempo.isEmpty && !(Double(ui.tempo).map { $0.isFinite && $0>0 } ?? false) { Text("Enter a positive BPM. Your last valid BPM is retained.").font(.caption).foregroundStyle(.orange) }
                 TextField("Musical key",text:$ui.track.key).textInputAutocapitalization(.characters)
                 Stepper("Play count: \(ui.track.playCount.map(String.init) ?? "unknown")",value:Binding(get:{ui.track.playCount ?? 0},set:{ui.track.playCount=$0}),in:0...1_000_000)

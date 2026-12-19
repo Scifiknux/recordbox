@@ -615,6 +615,14 @@ no redundant overwrite after import, exclusions and stale approvals.
 
 ### Playback beat haptics
 
+Manual BPM edits in track information now set a fixed local grid tempo (30–300
+BPM), retaining the existing first-beat position. In Edit beatgrid, **First beat**
+places beat one at the playhead without refitting that manually entered tempo.
+Subsequent fitting cannot replace the override with an estimate. These edits do
+not change hardware-confirmed export analysis; later approved hardware analysis
+can replace the local grid. `ManualBPMTests.swift` covers exact spacing, first-beat
+placement, tap fitting, saved overrides and invalid BPM input.
+
 While the full track card is expanded and audio is playing, the iPhone taps on
 each available beatgrid beat, following the audio clock and manual grid edits.
 Minimizing the card, pausing, leaving the active app, or having no beatgrid stops

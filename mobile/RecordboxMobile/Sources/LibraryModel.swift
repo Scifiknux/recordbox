@@ -210,6 +210,14 @@ struct BeatGrid: Codable, Hashable, Sendable {
     var anchors: [BeatAnchor]?
     var steadyTempo: Bool?
     var firstBeatSeconds: Double?
+    var manualBPM: Double?
+
+    func overridingBPM(_ value:Double,firstBeat:Double?=nil) -> BeatGrid {
+        let origin=firstBeat ?? firstBeatSeconds ?? downbeat
+        var result=BeatGrid(bpm:value,downbeat:origin)
+        result.steadyTempo=true;result.firstBeatSeconds=origin;result.manualBPM=value
+        return result
+    }
 
     var valid: Bool {
         guard bpm.isFinite, (30...300).contains(bpm), downbeat.isFinite, downbeat >= 0 else { return false }
@@ -285,6 +293,7 @@ struct BeatGrid: Codable, Hashable, Sendable {
     }
 
     func fittingSteadyTempo() -> BeatGrid {
+        if let manualBPM { return overridingBPM(manualBPM) }
         guard valid else { return self }
         let p = Array(points.suffix(128))
         var slopes = [Double]()
@@ -332,6 +341,7 @@ struct BeatGrid: Codable, Hashable, Sendable {
 
     func settingFirstBeat(at seconds: Double) -> BeatGrid? {
         guard valid, seconds.isFinite, seconds >= 0 else { return nil }
+        if let manualBPM { return overridingBPM(manualBPM,firstBeat:seconds) }
         let offset = Int(beat(at: seconds).rounded())
         var result = self
         result.anchors = points.filter { $0.beat != offset }.map {
@@ -613,7 +623,10 @@ enum TrackEditPersistence {
         if tempo != originalTempo {
             let text=tempo.trimmingCharacters(in:.whitespacesAndNewlines)
             if text.isEmpty { result.bpm=nil }
-            else if let value=Double(text),value.isFinite,value>0 { result.bpm=value }
+            else if let value=Double(text),value.isFinite,(30...300).contains(value) {
+                result.bpm=value
+                result.beatGrid=(result.preparationGrid ?? BeatGrid(bpm:value,downbeat:0)).overridingBPM(value)
+            }
         } else if original.bpm != edited.bpm,edited.bpm.map({ $0.isFinite && $0>0 }) ?? true { result.bpm=edited.bpm }
         if original.audioAnalysis != edited.audioAnalysis,(edited.audioAnalysis?.version ?? 0)>=(current.audioAnalysis?.version ?? 0) { result.audioAnalysis=edited.audioAnalysis }
         return result
