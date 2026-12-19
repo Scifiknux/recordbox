@@ -13,6 +13,34 @@ import UniformTypeIdentifiers
                 .environmentObject(player)
                 .tint(Theme.accent)
                 .preferredColorScheme(.dark)
+                .background(ManualAnalysisPrompt(store:store).frame(width:0,height:0))
+        }
+    }
+}
+
+/// Present above the current Sync Manager sheet as well as the Library screen.
+private struct ManualAnalysisPrompt:UIViewRepresentable {
+    @ObservedObject var store:LibraryStore
+    func makeCoordinator()->Coordinator { Coordinator() }
+    func makeUIView(context:Context)->UIView { let view=UIView();view.isUserInteractionEnabled=false;return view }
+    func updateUIView(_ view:UIView,context:Context) { context.coordinator.update(store,view:view) }
+    @MainActor final class Coordinator {
+        private weak var alert:UIAlertController?
+        private var showing:UUID?
+        func update(_ store:LibraryStore,view:UIView) {
+            guard let decision=store.manualAnalysisDecision else { alert?.dismiss(animated:false);showing=nil;return }
+            guard showing != decision.offer.id else { return }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.2) { [weak self,weak view] in
+                guard let self,let view,store.manualAnalysisDecision?.offer.id==decision.offer.id,self.showing != decision.offer.id else { return }
+                guard var top=view.window?.rootViewController else { self.update(store,view:view);return }
+                while let presented=top.presentedViewController { top=presented }
+                guard !(top is UIAlertController),!top.isBeingDismissed,!top.isBeingPresented else { self.update(store,view:view);return }
+                let prompt=UIAlertController(title:"Replace manual BPM and beatgrids?",message:"USB analysis differs from your manual edits for \(decision.offer.manualAnalysisTitles.count) track(s): \(decision.offer.manualAnalysisTitles.prefix(3).joined(separator:", ")). Choose which BPM/grid to keep; other selected USB updates will still sync.",preferredStyle:.alert)
+                prompt.addAction(UIAlertAction(title:"Use USB Analysis",style:.destructive) { _ in Task { await store.applyUSBUpdates(decision.offer,profile:decision.profile,replaceManual:true) } })
+                prompt.addAction(UIAlertAction(title:"Keep My Manual Edits",style:.default) { _ in Task { await store.applyUSBUpdates(decision.offer,profile:decision.profile,replaceManual:false) } })
+                prompt.addAction(UIAlertAction(title:"Later",style:.cancel) { _ in store.manualAnalysisDecision=nil })
+                self.showing=decision.offer.id;self.alert=prompt;top.present(prompt,animated:true)
+            }
         }
     }
 }

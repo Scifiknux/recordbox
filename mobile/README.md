@@ -613,6 +613,25 @@ full-replacement limitation. Tests in
 unknown-grid → hardware analysis → approved library update, no duplicates,
 no redundant overwrite after import, exclusions and stale approvals.
 
+### Manual analysis export policy
+
+Explicit manual BPM and beatgrid edits now export when their data categories are
+selected. Automatic app estimates remain local. Manual provenance is saved
+separately from hardware confirmation; older explicit BPM locks/first-beat/tap
+records are recognized too. Resetting the grid removes that manual draft.
+New USB analysis can update estimates automatically, but differing analysis for
+a manual grid pauses sync for **Use USB Analysis**, **Keep My Manual Edits**, or
+**Later**. Keeping manual edits still imports other selected data; an unchanged
+app-exported manual grid is not a new hardware conflict. Background hardware
+merges also preserve manual grids. This policy supersedes earlier descriptions
+that all manual edits stayed local. Hardware confirmation is not fabricated.
+
+`ManualAnalysisExportTests.swift` covers provenance, filtering and merge safety.
+`USBIncrementalSyncTests.swift` reads back manual BPM/grid from catalog/ANLZ,
+checks audio reuse, simulates later hardware analysis and verifies that approval
+is required before replacing the local grid. Physical Rekordbox/XDJ validation
+of this policy and the conflict UI remains outstanding.
+
 ### Playback beat haptics
 
 USB preparation now uses a Git-index-style content-hash shortcut for audio on a

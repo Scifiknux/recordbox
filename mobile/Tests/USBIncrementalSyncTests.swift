@@ -31,12 +31,14 @@ import AVFoundation
         await store.publishExperimentalExport(to:usb);precondition(store.error==nil)
         let fingerprint=try store.outboundFingerprint(profile)
         store.change {
-            $0.tracks[0].bpm=128
-            $0.tracks[0].beatGrid=BeatGrid(bpm:128,downbeat:0.3).overridingBPM(128)
             $0.tracks[0].sourceLocation="Provider changed bookkeeping"
         }
         let afterLocalEdit=try store.outboundFingerprint(profile)
-        precondition(afterLocalEdit==fingerprint,"Local estimates/overrides and provider bookkeeping must not trigger a USB rebuild")
+        precondition(afterLocalEdit==fingerprint,"Provider bookkeeping must not trigger a USB rebuild")
+        store.change { $0.tracks[0].beatGrid=BeatGrid(bpm:128,downbeat:0.3).overridingBPM(128) }
+        let manualFingerprint=try store.outboundFingerprint(profile)
+        precondition(manualFingerprint != fingerprint,"Explicit manual grid edits must now trigger export")
+        store.change { $0.tracks[0]=tracks[0] }
         let original=try USBChangeSnapshot.capture(under:usb),catalog="PIONEER/rekordbox/exportLibrary.db"
         store.change { $0.playlists.removeAll { $0.id==test.id };$0.playlists.append(Playlist(name:"Test")) }
         await store.syncPairedUSB();precondition(store.error==nil,store.error ?? "")
@@ -104,6 +106,51 @@ import AVFoundation
         precondition(selected.tracks.count==1 && selected.playlists.map(\.name)==["Main"])
         let final=try USBChangeSnapshot.capture(under:usb)
         precondition(final.files[retainedPath]==retainedStamp && final.files.keys.filter { $0.hasPrefix("Contents/") }.count==1)
+        let trackID=tracks[1].id
+        store.change { library in
+            let i=library.tracks.firstIndex { $0.id==trackID }!
+            library.tracks[i].bpm=128
+            library.tracks[i].beatGrid=BeatGrid(bpm:128,downbeat:0.3).overridingBPM(128)
+            library.tracks[i].manualBeatGrid=true
+        }
+        await store.syncPairedUSB();precondition(store.error==nil,store.error ?? "")
+        let manualCatalog=try OneLibrary.read(Data(contentsOf:usb.appendingPathComponent(catalog)))
+        precondition(manualCatalog.tracks[0].bpm==128,"Manual BPM must appear in serialized USB catalog")
+        let manualPath=manualCatalog.tracks[0].analysisRelativePath!
+        let analysisURL=try DeviceLibrary.resolve(manualPath,under:usb)
+        let manualGrid=try DeviceAnalysis.grid(Data(contentsOf:analysisURL),extended:Data(contentsOf:analysisURL.deletingPathExtension().appendingPathExtension("EXT")))!
+        precondition(abs(manualGrid.bpm-128)<0.03 && abs(manualGrid.downbeat-0.3)<0.002)
+        let afterManual=try USBChangeSnapshot.capture(under:usb)
+        precondition(afterManual.files[retainedPath]==retainedStamp,"Manual analysis export must reuse audio")
+        // Simulate new hardware analysis. It must wait for a decision rather than
+        // overwriting the manual grid during reconnect or automatic sync.
+        var hardwareTrack=tracks[1];hardwareTrack.bpm=126;hardwareTrack.beatGrid=BeatGrid(bpm:126,downbeat:0.4)
+        let hardwareFiles=try ExperimentalUSBWriter.analysis(.init(track:hardwareTrack,audio:audio.appendingPathComponent(tracks[1].localFile!),analysis:analysisURL,preserveGrid:false),audioPath:"/"+retainedPath,duration:2,samples:0)
+        for (i,ext) in ["DAT","EXT","2EX"].enumerated() { try hardwareFiles.0[i].write(to:analysisURL.deletingPathExtension().appendingPathExtension(ext)) }
+        await store.openUSB(usb,automaticOutbound:false)
+        await store.syncPairedUSB()
+        precondition(store.manualAnalysisDecision != nil,"Hardware/manual conflict must request approval")
+        precondition(store.library.tracks.first { $0.id==trackID }!.beatGrid!.bpm==128)
+        let decision=store.manualAnalysisDecision!
+        await store.applyUSBUpdates(decision.offer,profile:decision.profile,replaceManual:true)
+        let resolved=store.library.tracks.first { $0.id==trackID }!
+        precondition(store.error==nil,store.error ?? "")
+        precondition(!resolved.hasManualBeatGrid && abs(resolved.beatGrid!.bpm-126)<0.03,"Only explicit approval replaces manual grid")
+        store.change { library in
+            let i=library.tracks.firstIndex { $0.id==trackID }!
+            library.tracks[i].bpm=129;library.tracks[i].beatGrid=BeatGrid(bpm:129,downbeat:0.3).overridingBPM(129);library.tracks[i].manualBeatGrid=true
+        }
+        hardwareTrack.bpm=125;hardwareTrack.beatGrid=BeatGrid(bpm:125,downbeat:0.4)
+        let changedHardware=try ExperimentalUSBWriter.analysis(.init(track:hardwareTrack,audio:audio.appendingPathComponent(tracks[1].localFile!),analysis:analysisURL,preserveGrid:false),audioPath:"/"+retainedPath,duration:2,samples:0)
+        for (i,ext) in ["DAT","EXT","2EX"].enumerated() { try changedHardware.0[i].write(to:analysisURL.deletingPathExtension().appendingPathExtension(ext)) }
+        await store.openUSB(usb,automaticOutbound:false);await store.syncPairedUSB()
+        let keep=store.manualAnalysisDecision!
+        await store.applyUSBUpdates(keep.offer,profile:keep.profile,replaceManual:false)
+        precondition(store.library.tracks.first { $0.id==trackID }!.beatGrid!.bpm==129)
+        await store.syncPairedUSB()
+        precondition(store.error==nil,store.error ?? "")
+        let keptCatalog=try OneLibrary.read(Data(contentsOf:usb.appendingPathComponent(catalog)))
+        precondition(keptCatalog.tracks[0].bpm==129,"Keeping manual edits must not falsely mark divergent USB analysis as synchronized")
         print("PASS: playlist-only catalog update; no audio/analysis writes; unchanged and semantically equivalent no-op; metadata-only file delta; interrupted catalog resume; selective pruning")
     }
 }

@@ -40,6 +40,8 @@ import Darwin
     private var usbRoot: URL?
     private var hardwareCatalog = Library()
     @Published var usbSyncOffer: USBInboundOffer?
+    struct ManualAnalysisDecision { var offer:USBInboundOffer;var profile:USBImportProfile }
+    @Published var manualAnalysisDecision:ManualAnalysisDecision?
     @Published var usbOutboundOffer:USBOutboundOffer?
     private var usbConnection=UUID()
     private var usbDriveIdentity: String?
@@ -329,7 +331,7 @@ import Darwin
             releaseUSBAccess()
             usbRoot = folder; usbScoped = scoped; usbFile = draft
             usbName = prepared.6.name
-            usbDriveIdentity=prepared.6.identity;usbConnection=UUID();usbSyncOffer=nil;usbOutboundOffer=nil;checkedUSBRevision=nil
+            usbDriveIdentity=prepared.6.identity;usbConnection=UUID();usbSyncOffer=nil;manualAnalysisDecision=nil;usbOutboundOffer=nil;checkedUSBRevision=nil
             if let preferences=usbPreferencesFolder {
                 try? FileManager.default.createDirectory(at:preferences,withIntermediateDirectories:true)
                 if let info=try? JSONEncoder().encode(["name":prepared.6.name,"identity":prepared.6.identity]) {
@@ -381,7 +383,7 @@ import Darwin
     func disconnectUSB() {
         guard !importing else { return }
         releaseUSBAccess()
-        usbSyncOffer=nil;usbOutboundOffer=nil;usbDriveIdentity=nil;usbConnection=UUID()
+        usbSyncOffer=nil;manualAnalysisDecision=nil;usbOutboundOffer=nil;usbDriveIdentity=nil;usbConnection=UUID()
         usbFile = nil; usbName = nil; usbHasOneLibrary = false; usbAudioOnly = false; usbUsesOneLibrary = false
         usbLibrary = Library()
         schedulePreload()
@@ -733,7 +735,7 @@ import Darwin
     }
 
     /// Explicit inbound sync honors selected fields and never invokes an all-fields refresh afterward.
-    func syncUSBToLibrary(_ profile: USBImportProfile,approval: USBInboundOffer? = nil,copyOnly:Bool=false) async {
+    func syncUSBToLibrary(_ profile: USBImportProfile,approval: USBInboundOffer? = nil,copyOnly:Bool=false,allowManualAnalysis:Bool=false) async {
         guard ready, !importing, let usbRoot else { return }
         importing = true; defer { importing = false; transferProgress = ""; schedulePreload() }
         preloadTask?.cancel(); preloadIdentity = ""
@@ -838,7 +840,7 @@ import Darwin
                         let index = next.tracks.firstIndex(where: { $0.id == existing.id })!
                         if applyChanges {
                             let fields=USBInboundComparison.fields(for:&incoming,existing:existing,selected:profile.fields)
-                            var result=fields.applying(incoming,to:existing)
+                            var result=fields.applying(incoming,to:existing,allowManualAnalysis:allowManualAnalysis)
                             if approval != nil {
                                 next.hardwareCueConflicts=next.hardwareCueConflicts?.compactMap { conflict in
                                     guard conflict.trackID==existing.id else { return conflict }
@@ -1735,6 +1737,7 @@ extension LibraryStore {
             let (playlistOrigins,ownExport)=ExperimentalUSBWriter.inboundPlaylistOrigins(under:usbRoot)
             var observed=baseline,fingerprints=USBInboundBaseline(),hashes=[String:String](),revisions=[String:String](),trackHashes=[UUID:String](),mapping=[UUID:UUID]()
             var changed=Set<UUID>(),newHashes=Set<String>(),updatedIDs=Set<UUID>()
+            var manualTitles=[String]()
             for (i,track) in source.tracks.enumerated() {
                 try Task.checkCancellation()
                 progress("\(i+1)/\(source.tracks.count) · \(track.title)",0.2+0.75*Double(i)/Double(max(1,source.tracks.count)))
@@ -1755,7 +1758,7 @@ extension LibraryStore {
                     }
                     let localMatch=AudioIdentityCache.preferred(candidates)
                     if let local=localMatch { mapping[track.id]=local.id }
-                    if baseline.tracks[path]==fingerprint,localMatch?.confirmedAnalysis != nil { return }
+                    if baseline.tracks[path]==fingerprint,(localMatch?.confirmedAnalysis != nil || localMatch?.hasManualBeatGrid==true) { return }
                     guard let local=localMatch else { changed.insert(track.id);newHashes.insert(hash);return }
                     var incoming=track
                     if let reference {
@@ -1768,7 +1771,9 @@ extension LibraryStore {
                             incoming.hardwareWaveformFile="bands-v2-"+file.revision+".rbw";incoming.useLocalWaveform=false
                         }
                     }
-                    if local.confirmedAnalysis == nil || USBInboundComparison.differs(incoming,from:local) { changed.insert(track.id);updatedIDs.insert(local.id) }
+                    let manualConflict=local.hasManualBeatGrid && ((incoming.bpm.map { abs($0-(local.beatGrid?.bpm ?? 0))>0.03 } ?? false) || (incoming.beatGrid != nil && !USBInboundComparison.equivalentGrid(incoming.beatGrid,local.beatGrid)))
+                    if manualConflict { manualTitles.append(local.title) }
+                    if manualConflict || local.confirmedAnalysis == nil || USBInboundComparison.differs(incoming,from:local) { changed.insert(track.id);updatedIDs.insert(local.id) }
                     else { observed.tracks[path]=fingerprint }
                 }
             }
@@ -1782,7 +1787,7 @@ extension LibraryStore {
                 if let i=USBInboundComparison.playlistIndex(playlist,mapped:mapped,in:phone,origin:playlistOrigins[identity],ownExport:ownExport),mapped.count==playlist.trackIDs.count,phone.playlists[i].name==playlist.name,phone.playlists[i].trackIDs==mapped { observed.playlists[identity]=fingerprint }
                 else { changedPlaylists.insert(identity) }
             }
-            let offer=USBInboundOffer(connection:connection,newTracks:newHashes.count,updatedTracks:updatedIDs.count,changedPlaylists:changedPlaylists.count,changedIDs:changed,changedPlaylistIDs:changedPlaylists,hashes:hashes,revisions:revisions,fingerprints:fingerprints,catalogDigest:digest,playlistOrigins:playlistOrigins,ownExport:ownExport)
+            let offer=USBInboundOffer(connection:connection,newTracks:newHashes.count,updatedTracks:updatedIDs.count,changedPlaylists:changedPlaylists.count,changedIDs:changed,changedPlaylistIDs:changedPlaylists,hashes:hashes,revisions:revisions,fingerprints:fingerprints,catalogDigest:digest,playlistOrigins:playlistOrigins,ownExport:ownExport,manualAnalysisTitles:manualTitles)
             return (source,offer,observed)
         }
         guard connection==usbConnection else { return }
@@ -1794,11 +1799,15 @@ extension LibraryStore {
         notice=nil
         if !result.1.hasChanges { offerOutboundSyncIfNeeded() }
     }
-    func applyUSBUpdates(_ offer: USBInboundOffer,profile: USBImportProfile) async {
+    func applyUSBUpdates(_ offer: USBInboundOffer,profile: USBImportProfile,replaceManual:Bool?=nil) async {
         guard offer.connection==usbConnection,!importing else { error="Reconnect the USB and check for updates again.";return }
+        if replaceManual==nil,!offer.manualAnalysisTitles.isEmpty,(profile.fields.metadata || profile.fields.beatgrid) {
+            manualAnalysisDecision=ManualAnalysisDecision(offer:offer,profile:profile);return
+        }
+        manualAnalysisDecision=nil
         usbSyncOffer=nil
         let outboundWasClean=outboundIsCurrent()
-        await syncUSBToLibrary(profile,approval:offer)
+        await syncUSBToLibrary(profile,approval:offer,allowManualAnalysis:replaceManual==true)
         var baseline=inboundBaselineFile.flatMap { try? Data(contentsOf:$0) }.flatMap { try? JSONDecoder().decode(USBInboundBaseline.self,from:$0) } ?? USBInboundBaseline()
         let included=profile.selectedIDs(in:usbLibrary)
         for track in usbLibrary.tracks {
@@ -1809,7 +1818,16 @@ extension LibraryStore {
         do { try saveInboundBaseline(baseline) } catch { self.error="Sync completed, but its revision record could not be saved: "+error.localizedDescription }
         if error==nil {
             await rememberUSBRevision()
-            if outboundWasClean { markOutboundCurrent() }
+            if replaceManual==false,!offer.manualAnalysisTitles.isEmpty {
+                // The chosen manual grid still differs from the USB. Do not
+                // acknowledge it as synchronized or inherit stale ANLZ hashes.
+                if let preferences=usbPreferencesFolder {
+                    try? FileManager.default.removeItem(at:preferences.appendingPathComponent("last-outbound-fingerprint.txt"))
+                    try? FileManager.default.removeItem(at:preferences.appendingPathComponent("last-export-tracks.json"))
+                }
+                experimentalStage=nil
+                try? FileManager.default.removeItem(at:root.appendingPathComponent("last-experimental-export.txt"))
+            } else if outboundWasClean { markOutboundCurrent() }
             await maintainLocalStorage()
             offerOutboundSyncIfNeeded()
         }
@@ -2076,7 +2094,7 @@ extension LibraryStore {
         guard usbDriveIdentity==expectedIdentity else { error="The selected USB changed. Check sync again.";return false }
         if let offer=usbSyncOffer,isUSBPaired { await applyUSBUpdates(offer,profile:usbImportProfile()) }
         guard error==nil else { return false }
-        guard usbSyncOffer==nil else { error="Pair this USB before syncing.";return false }
+        guard usbSyncOffer==nil else { if manualAnalysisDecision==nil { error="Pair this USB before syncing." };return false }
         if !outboundIsCurrent() { await acceptEquivalentExport(profile) }
         guard outboundIsCurrent() else { return false }
         let inspector=usbRootInspector,identityFile=root.appendingPathComponent("audio-identities.json"),comparedRevision=checkedUSBRevision

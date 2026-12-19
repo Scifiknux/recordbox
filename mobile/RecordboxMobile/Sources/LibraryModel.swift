@@ -30,6 +30,13 @@ struct Track: Identifiable, Codable, Hashable {
     var transferHash: String?
     var playCount: Int?
     var beatGrid: BeatGrid?
+    var manualBeatGrid: Bool?
+    var hasManualBeatGrid: Bool {
+        guard let beatGrid else { return false }
+        // Earlier versions already recorded explicit BPM locks and tap samples.
+        return manualBeatGrid == true || beatGrid.manualBPM != nil ||
+            (manualBeatGrid == nil && (beatGrid.firstBeatSeconds != nil || beatGrid.points.contains { $0.samples != nil }))
+    }
     var confirmedAnalysis: ConfirmedAnalysis?
     var hardwareRevision: String?
     var hardwareWaveformFile: String?
@@ -398,7 +405,7 @@ struct USBSyncFields: Codable, Hashable {
     var key = true
     var playCount = true
     var tags = true
-    func applying(_ source: Track, to target: Track) -> Track {
+    func applying(_ source: Track, to target: Track,allowManualAnalysis:Bool=false) -> Track {
         var result = target
         if metadata {
             result.title = source.title; result.artist = source.artist; result.album = source.album
@@ -426,6 +433,11 @@ struct USBSyncFields: Codable, Hashable {
             let kept = (target.cues ?? []).filter { $0.hotSlot == nil ? !memoryCues : !hotCues }
             let incoming = (source.cues ?? []).filter { $0.hotSlot == nil ? memoryCues : hotCues }
             if source.cues != nil { result.cues = (kept + incoming).sorted { $0.seconds < $1.seconds } }
+        }
+        if source.confirmedAnalysis != nil,target.hasManualBeatGrid {
+            if !allowManualAnalysis || !beatgrid {
+                result.bpm=target.bpm;result.beatGrid=target.beatGrid;result.manualBeatGrid=target.manualBeatGrid
+            } else if metadata || beatgrid { result.manualBeatGrid=nil }
         }
         return result
     }
@@ -469,6 +481,11 @@ struct USBSyncProfile: Codable, Hashable {
             result.bpm = fields.metadata ? source.confirmedAnalysis?.bpm : nil
             result.key = fields.key ? (source.confirmedAnalysis?.key ?? "") : ""
             result.beatGrid = fields.beatgrid ? source.confirmedAnalysis?.grid : nil
+            if source.hasManualBeatGrid {
+                result.bpm=fields.metadata ? source.beatGrid?.bpm : nil
+                result.beatGrid=fields.beatgrid ? source.beatGrid : nil
+            }
+            result.manualBeatGrid=nil
         }
         return result
     }
@@ -517,6 +534,9 @@ enum HardwareMerge {
         else if hardware.bpm != nil { confirmed.grid = nil }
         result.confirmedAnalysis = confirmed
         result.hardwareRevision = revision
+        if local.hasManualBeatGrid {
+            result.bpm=local.bpm;result.beatGrid=local.beatGrid;result.manualBeatGrid=local.manualBeatGrid
+        }
         // Cue replacement is exclusively handled by an explicit user decision.
         return result
     }
@@ -550,6 +570,7 @@ struct USBInboundOffer: Identifiable, Sendable {
     var catalogDigest: String
     var playlistOrigins: [String:UUID]
     var ownExport: Bool
+    var manualAnalysisTitles:[String] = []
     var hasChanges: Bool { newTracks+updatedTracks+changedPlaylists>0 }
     var summary: String { "\(newTracks) new · \(updatedTracks) updated tracks · \(changedPlaylists) playlists" }
 }
@@ -620,12 +641,14 @@ enum TrackEditPersistence {
         copy(\.artist);copy(\.album);copy(\.genre);copy(\.key);copy(\.rating)
         copy(\.notes);copy(\.tags);copy(\.playCount);copy(\.cues)
         copy(\.beatGrid);copy(\.suggestedBeatGrid);copy(\.hardwareWaveformFile);copy(\.useLocalWaveform)
+        if original.beatGrid != edited.beatGrid { result.manualBeatGrid=edited.beatGrid != nil }
         if tempo != originalTempo {
             let text=tempo.trimmingCharacters(in:.whitespacesAndNewlines)
             if text.isEmpty { result.bpm=nil }
             else if let value=Double(text),value.isFinite,(30...300).contains(value) {
                 result.bpm=value
                 result.beatGrid=(result.preparationGrid ?? BeatGrid(bpm:value,downbeat:0)).overridingBPM(value)
+                result.manualBeatGrid=true
             }
         } else if original.bpm != edited.bpm,edited.bpm.map({ $0.isFinite && $0>0 }) ?? true { result.bpm=edited.bpm }
         if original.audioAnalysis != edited.audioAnalysis,(edited.audioAnalysis?.version ?? 0)>=(current.audioAnalysis?.version ?? 0) { result.audioAnalysis=edited.audioAnalysis }
