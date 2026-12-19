@@ -1340,9 +1340,10 @@ struct TrackEditor: View {
     @Environment(\.scenePhase) private var scenePhase
     private var onClose: (() -> Void)?
     private var isActive:Bool
-    fileprivate init(track: Track, state: EditorState? = nil, onClose: (() -> Void)? = nil,isActive:Bool=true) {
+    private var beatHapticsEnabled:Bool
+    fileprivate init(track: Track, state: EditorState? = nil, onClose: (() -> Void)? = nil,isActive:Bool=true,beatHapticsEnabled:Bool=true) {
         let editor=state ?? EditorState(track:track)
-        _ui=StateObject(wrappedValue:editor);self.onClose=onClose;self.isActive=isActive
+        _ui=StateObject(wrappedValue:editor);self.onClose=onClose;self.isActive=isActive;self.beatHapticsEnabled=beatHapticsEnabled
         _originalDraft=State(initialValue:editor.track);_originalTempo=State(initialValue:editor.tempo)
     }
     private func persistEdits() -> Bool {
@@ -1574,6 +1575,11 @@ struct TrackEditor: View {
                     }
                 }
             }
+            .background {
+                PlaybackBeatHaptics(player:player,trackID:ui.track.id,grid:ui.track.preparationGrid,
+                    enabled:isActive && beatHapticsEnabled && scenePhase == .active)
+                    .frame(width:0,height:0).accessibilityHidden(true)
+            }
             .onChange(of:ui.closeRequests) { _,_ in close() }
             .onChange(of:isActive,initial:true) { _,active in
                 guard active else { ui.analyzing=false;ui.snapping=false;_=persistEdits();return }
@@ -1734,7 +1740,7 @@ struct ExpandingTrackCard:View {
     }
     var body:some View {
         ZStack(alignment:.top) {
-            TrackEditor(track:track,state:editor,onClose:{ setExpanded(false) },isActive:expanded || progress>0.02)
+            TrackEditor(track:track,state:editor,onClose:{ setExpanded(false) },isActive:expanded || progress>0.02,beatHapticsEnabled:expanded)
                 .frame(height:availableHeight)
                 .opacity(min(1,progress*5))
                 .allowsHitTesting(expanded)

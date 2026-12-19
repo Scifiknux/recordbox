@@ -612,3 +612,14 @@ full-replacement limitation. Tests in
 `USBInboundSyncTests.swift` cover fresh-sync no-op, missing payload detection,
 unknown-grid → hardware analysis → approved library update, no duplicates,
 no redundant overwrite after import, exclusions and stale approvals.
+
+### Playback beat haptics
+
+While the full track card is expanded and audio is playing, the iPhone taps on
+each available beatgrid beat, following the audio clock and manual grid edits.
+Minimizing the card, pausing, leaving the active app, or having no beatgrid stops
+playback taps. Seeking and reopening never replay missed beats. Existing scrub
+haptics remain independent. `PlaybackBeatHapticsTests.swift` covers crossings,
+downbeat offsets, pause/minimize suppression and seek/reset behavior; existing
+scrub haptics tests also pass. Physical tactile strength/timing requires listening
+and feeling on the iPhone; it cannot be validated by the automated tests.

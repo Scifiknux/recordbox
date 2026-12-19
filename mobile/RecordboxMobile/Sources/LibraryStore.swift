@@ -2253,6 +2253,9 @@ extension LibraryStore {
 @MainActor enum TransportHaptics {
     private static let buttons=UIImpactFeedbackGenerator(style:.light)
     private static let beats=UISelectionFeedbackGenerator()
+    private static let playbackBeats=UIImpactFeedbackGenerator(style:.light)
+    static func preparePlaybackBeat() { playbackBeats.prepare() }
+    static func playbackBeat() { playbackBeats.impactOccurred(intensity:0.65);playbackBeats.prepare() }
     static func prepareButtons() { buttons.prepare() }
     static func button() { buttons.impactOccurred();buttons.prepare() }
     static func prepareScrub() { beats.prepare() }

@@ -707,3 +707,18 @@ enum TrackCardMotion {
         return nil
     }
 }
+
+/// One pulse on a naturally played beat crossing; never replay missed/seeked beats.
+struct PlaybackBeatPulse {
+    private var previous:(position:Double,beat:Double,time:Double)?
+    mutating func reset() { previous=nil }
+    mutating func update(position:Double,beat:Double?,time:Double,enabled:Bool,playing:Bool) -> Bool {
+        guard enabled,playing,position.isFinite,time.isFinite,let beat,beat.isFinite else { reset();return false }
+        defer { previous=(position,beat,time) }
+        guard let previous else { return false }
+        let elapsed=time-previous.time,travel=position-previous.position
+        guard elapsed>0,elapsed<=0.15,travel>=0,abs(travel-elapsed)<=0.08,
+              beat>=previous.beat,beat-previous.beat<=1.5 else { return false }
+        return floor(beat)>floor(previous.beat)
+    }
+}

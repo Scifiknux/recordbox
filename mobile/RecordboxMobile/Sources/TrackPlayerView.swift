@@ -526,3 +526,60 @@ enum CuePalette {
     static func uiColor(_ slot:Int)->UIColor { let c=rgb[min(7,max(0,slot))];return UIColor(red:c.0,green:c.1,blue:c.2,alpha:1) }
     static func color(_ slot:Int)->Color { Color(uiColor:uiColor(slot)) }
 }
+
+/// Owned by the full editor, independently of its overview/detail waveforms.
+struct PlaybackBeatHaptics: UIViewRepresentable {
+    @ObservedObject var player:PreviewPlayer
+    let trackID:UUID
+    let grid:BeatGrid?
+    let enabled:Bool
+    func makeUIView(context:Context) -> PlaybackBeatHapticView { PlaybackBeatHapticView() }
+    func updateUIView(_ view:PlaybackBeatHapticView,context:Context) { view.configure(player:player,trackID:trackID,grid:grid,enabled:enabled) }
+    static func dismantleUIView(_ view:PlaybackBeatHapticView,coordinator:()) { view.stop() }
+}
+
+@MainActor final class PlaybackBeatHapticView:UIView {
+    @MainActor private final class Target:NSObject {
+        weak var view:PlaybackBeatHapticView?
+        @objc func tick(_ link:CADisplayLink) { view?.tick(link) }
+    }
+    private let target=Target()
+    private var link:CADisplayLink?
+    private weak var player:PreviewPlayer?
+    private var trackID:UUID?
+    private var grid:BeatGrid?
+    private var enabled=false
+    private var pulse=PlaybackBeatPulse()
+    private var motion:AnyCancellable?
+    override init(frame:CGRect) {
+        super.init(frame:frame);isUserInteractionEnabled=false;target.view=self
+    }
+    required init?(coder:NSCoder) { fatalError("init(coder:) has not been implemented") }
+    func configure(player:PreviewPlayer,trackID:UUID,grid:BeatGrid?,enabled:Bool) {
+        let validGrid=grid.flatMap { $0.valid ? $0 : nil }
+        if self.player !== player || self.trackID != trackID || self.grid != validGrid || self.enabled != enabled { pulse.reset() }
+        if self.player !== player {
+            motion=player.motionChanged.sink { [weak self] in self?.pulse.reset() }
+        }
+        self.player=player;self.trackID=trackID;self.grid=validGrid;self.enabled=enabled
+        updateRunning()
+    }
+    override func didMoveToWindow() { super.didMoveToWindow();updateRunning() }
+    private func updateRunning() {
+        guard window != nil,enabled,grid != nil,player?.track?.id==trackID,player?.playing==true else { stop();return }
+        if link==nil {
+            pulse.reset();TransportHaptics.preparePlaybackBeat()
+            let next=CADisplayLink(target:target,selector:#selector(Target.tick(_:)))
+            next.preferredFrameRateRange=CAFrameRateRange(minimum:60,maximum:120,preferred:120)
+            next.add(to:.main,forMode:.common);link=next
+        }
+    }
+    fileprivate func tick(_ link:CADisplayLink) {
+        guard let player,enabled,window != nil,player.track?.id==trackID,player.playing else { stop();return }
+        let position=player.displayPosition
+        if pulse.update(position:position,beat:grid?.beat(at:position),time:link.timestamp,enabled:enabled,playing:player.clockPlaying) {
+            TransportHaptics.playbackBeat()
+        }
+    }
+    func stop() { link?.invalidate();link=nil;pulse.reset() }
+}
