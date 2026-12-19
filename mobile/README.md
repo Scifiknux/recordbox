@@ -31,7 +31,8 @@ phone-side `last-usb-diff.json` reports written/reused/removed files and bytes.
 Arbitrary track changes can still require full candidate preparation on the phone;
 file-level publication and catalog-only playlist preparation eliminate full audio
 copies for routine edits. A missing older track-state record is established from
-an already current drive without rewriting it. See [coverage and limits](Tests/USB_INCREMENTAL_VALIDATION.md).
+an already current drive without rewriting it. An older dirty drive can need one
+full candidate comparison to establish that checkpoint; unchanged audio is reused. See [coverage and limits](Tests/USB_INCREMENTAL_VALIDATION.md).
 
 ### Adding tracks to playlists (2026-12-18)
 

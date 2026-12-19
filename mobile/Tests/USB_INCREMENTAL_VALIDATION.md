@@ -66,4 +66,27 @@ validation is distinct from the software interruption fixtures.
 
 Software validation passed: signed iOS build, USBIncrementalSyncTests,
 PairedUSBSyncTests, and StorageAndAudioIdentityTests. The update is installed on
-CJiPhone; physical catalog-only publication is pending an unlocked device.
+CJiPhone; physical verification is recorded below.
+
+## Physical device verification — 2026-12-19 UTC
+
+On CJiPhone with paired drive 5859028099, the first upgraded run incorporated the
+user's prior Test deletion and established its new checkpoint. It wrote three
+metadata files (one DAT/EXT pair plus the catalog), totaling 862,881 payload bytes,
+reused 10,262 entries, and copied zero Contents audio files. No drive clear occurred.
+This dirty older drive needed one complete candidate comparison; later playlist
+changes used the new sparse path.
+
+A temporary empty playlist was then added for validation. The real-drive update
+wrote exactly `PIONEER/rekordbox/exportLibrary.db` (761,856 bytes), reused 10,264
+entries, and removed none. Before/after receipt entries for every non-catalog asset
+were identical, including all 1,548 audio files and cue/grid/waveform files. Removing
+the temporary playlist likewise wrote only the 761,856-byte catalog. The temporary
+playlist was removed from both library and USB; original user changes were kept.
+
+A final cold reopen connected at 03:49:26 UTC and finished idle at 03:49:38 with
+`deepUSBChecks: 0` and no error. The outbound fingerprint, projected-track state,
+and comparison receipt all retained their 03:48:12 modification times. A fresh
+volume-info timestamp proves the drive actually reopened rather than remaining
+disconnected. There was no new publication. Final phone counts were 1,548 tracks
+and 34 playlists. No physical power-loss or new CDJ/XDJ load test was induced.
