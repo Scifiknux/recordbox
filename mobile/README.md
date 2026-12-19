@@ -613,7 +613,55 @@ full-replacement limitation. Tests in
 unknown-grid → hardware analysis → approved library update, no duplicates,
 no redundant overwrite after import, exclusions and stale approvals.
 
+### Selective USB updates and DJ Preferences
+
+USB → Library now carries audio matches from comparison into import and processes
+only changed/new tracks. Unchanged matches still map every playlist member.
+Progress distinguishes metadata updates from copying new audio, and diagnostics
+record processed versus copied counts. The investigated 1,548-track phone sync
+copied **zero** audio files; the former implementation revisited all records.
+
+Each paired volume keeps a small `inbound-content-index.json` on the phone with
+verified audio hashes and analysis references. Fresh size/modified stamps reuse
+audio hashes and unchanged ANLZ references/digests; changed files are read again.
+Catalog/WAL contents are always fingerprinted. A first deep comparison builds the
+analysis index once; subsequent cue-only changes read the changed analysis and
+update only affected tracks. No audio backup is stored. As with Git's stat index,
+external byte edits that preserve size and modification time cannot be detected
+by the shortcut. `USBSelectiveInboundTests.swift` verifies one changed track out
+of two, no duplicate/audio copies, full playlist mapping and index invalidation.
+
+**Sync Manager → DJ Preferences** saves per-library choices automatically and
+applies selected fields to connected USB My Settings files, either explicitly
+or during paired sync. It supports classic/Camelot keys, Blue/RGB/3Band waveform,
+overview/position, main/jog brightness and common playback options. Shared formats
+target XDJ-AZ, CDJ-3000 and CDJ-3000X; load **My Settings** on each player. Model and
+firmware support varies; no physical compatibility certification is implied.
+Existing unknown bytes/header fields are preserved. Missing files use the existing
+desktop writer's standard defaults. Invalid settings are rejected before any
+write. Files replace atomically and retry idempotently after interruption; no
+library database/audio is modified by Apply to USB. Unselected existing settings
+stay unchanged; returning a picker to Use USB/default stops managing that field
+and does not restore its earlier value.
+
+`DJPreferencesTests.swift` covers checksum/field encoding, unknown-byte/header
+preservation, no-op writes and damaged-file protection. A separate Python
+struct/binascii reader also validated generated lengths, CRCs and selected field
+bytes. Physical validation remains: on **each** XDJ-AZ/CDJ-3000/CDJ-3000X, record
+firmware, load USB My Settings, verify key format, waveform color and brightness,
+check untouched settings, save back from hardware, and repeat after library sync.
+References: [XDJ-AZ settings](https://downloads.support.alphatheta.com/manuals/all-in-one-dj-systems/XDJ-AZ/html/en/000COV_en/Settings/Settings.htm),
+[CDJ-3000X settings](https://downloads.support.alphatheta.com/manuals/dj-players/CDJ-3000X/html/en/000_CDJ-3000X_IM_01_EN_DRI1956-A_en/Settings/Settings.htm),
+[rekordcrate setting layout](https://docs.rs/rekordcrate/latest/src/rekordcrate/setting.rs.html),
+and the existing `app/src/export/settings.rs` writer.
+
 ### Manual analysis export policy
+
+Observed limitation: loading the waveform-only, no-BPM/grid "Walk on Dust" export
+on the XDJ-AZ did not produce a beatgrid. The exact cause remains undetermined;
+automatic hardware analysis of these exports must not be advertised as verified.
+Its low-confidence app tempo was intentionally excluded. Explicit manual BPM and
+first-beat placement are the available in-app preparation path.
 
 Explicit manual BPM and beatgrid edits now export when their data categories are
 selected. Automatic app estimates remain local. Manual provenance is saved

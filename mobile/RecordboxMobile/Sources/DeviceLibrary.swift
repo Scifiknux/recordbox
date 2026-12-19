@@ -4,6 +4,92 @@ import CommonCrypto
 import SQLite3
 import Security
 
+/// Shared USB My Settings format. Offsets/defaults follow the existing Rust
+/// writer in app/src/export/settings.rs and rekordcrate's MIT setting schema.
+struct DJPreferences:Codable,Equatable,Sendable {
+    enum Failure:LocalizedError { case invalid
+        var errorDescription:String? { "A DJ preferences file is damaged or unsupported. Existing settings were kept; load or save My Settings on a player and try again." }
+    }
+    struct Field:Identifiable,Sendable {
+        var id:String;var name:String;var file:String;var offset:Int;var options:[Option]
+    }
+    struct Option:Identifiable,Sendable { var name:String;var value:Int;var id:Int { value } }
+    var values:[String:Int]=[:]
+    static let fields:[Field] = [
+        .init(id:"key",name:"Key format",file:"DEVSETTING.DAT",offset:12,options:[.init(name:"Classic (Am, C)",value:1),.init(name:"Camelot (8A, 8B)",value:2)]),
+        .init(id:"wave",name:"Waveform color",file:"DEVSETTING.DAT",offset:10,options:[.init(name:"Blue",value:1),.init(name:"RGB",value:3),.init(name:"3Band",value:4)]),
+        .init(id:"overview",name:"Overview waveform",file:"DEVSETTING.DAT",offset:9,options:[.init(name:"Half",value:1),.init(name:"Full",value:2)]),
+        .init(id:"position",name:"Waveform position",file:"DEVSETTING.DAT",offset:13,options:[.init(name:"Center",value:1),.init(name:"Left",value:2)]),
+        .init(id:"brightness",name:"Screen brightness",file:"MYSETTING.DAT",offset:9,options:(1...5).map { .init(name:String($0),value:128+$0) }),
+        .init(id:"jogBrightness",name:"Jog screen brightness",file:"MYSETTING2.DAT",offset:3,options:(1...5).map { .init(name:String($0),value:128+$0) }),
+        .init(id:"hotColor",name:"Hot cue colors",file:"MYSETTING.DAT",offset:26,options:[.init(name:"Off",value:128),.init(name:"On",value:129)]),
+        .init(id:"hotLoad",name:"Hot cue auto load",file:"MYSETTING.DAT",offset:25,options:[.init(name:"Off",value:128),.init(name:"On",value:129),.init(name:"Track setting",value:130)]),
+        .init(id:"quantize",name:"Quantize",file:"MYSETTING.DAT",offset:10,options:[.init(name:"Off",value:128),.init(name:"On",value:129)]),
+        .init(id:"autoCue",name:"Auto cue",file:"MYSETTING.DAT",offset:34,options:[.init(name:"Off",value:128),.init(name:"On",value:129)]),
+        .init(id:"jog",name:"Jog mode",file:"MYSETTING.DAT",offset:33,options:[.init(name:"CDJ",value:128),.init(name:"Vinyl",value:129)]),
+        .init(id:"masterTempo",name:"Master tempo",file:"MYSETTING.DAT",offset:35,options:[.init(name:"Off",value:128),.init(name:"On",value:129)]),
+        .init(id:"range",name:"Tempo range",file:"MYSETTING.DAT",offset:36,options:[.init(name:"±6%",value:128),.init(name:"±10%",value:129),.init(name:"±16%",value:130),.init(name:"Wide",value:131)]),
+        .init(id:"jump",name:"Beat jump size",file:"MYSETTING2.DAT",offset:12,options:["½ beat","1 beat","2 beats","4 beats","8 beats","16 beats","32 beats","64 beats"].enumerated().map { .init(name:$0.element,value:128+$0.offset) })
+    ]
+    static let defaults:[String:String] = [
+        "MYSETTING.DAT":"78563412020000008183818881018281810101018280808180818000008100008181818081800000",
+        "MYSETTING2.DAT":"81808383818080000000808185000000000000000000000000000000000000000000000000000000",
+        "DEVSETTING.DAT":"7856341201000000010101010101010101000000000000000000000000000000"
+    ]
+    static func crc(_ bytes:Data)->UInt16 {
+        var result:UInt16=0
+        for byte in bytes { result ^= UInt16(byte)<<8;for _ in 0..<8 { result=result & 0x8000 != 0 ? (result &<< 1)^0x1021 : result &<< 1 } }
+        return result
+    }
+    static func word(_ value:Int)->Data { Data((0..<4).map { UInt8(truncatingIfNeeded:value>>($0*8)) }) }
+    static func number(_ data:Data,_ offset:Int)->Int { (0..<4).reduce(0) { $0 | Int(data[offset+$1])<<($1*8) } }
+    static func defaultFile(_ file:String)throws->Data {
+        guard let hex=defaults[file] else { throw Failure.invalid }
+        var payload=Data();var position=hex.startIndex
+        while position<hex.endIndex { let end=hex.index(position,offsetBy:2);guard let byte=UInt8(hex[position..<end],radix:16) else { throw Failure.invalid };payload.append(byte);position=end }
+        var data=word(96)
+        for text in [file=="DEVSETTING.DAT" ? "PIONEER DJ" : "PIONEER","rekordbox",file=="DEVSETTING.DAT" ? "7.2.19" : "0.001"] {
+            var string=Data(text.utf8);string.append(Data(repeating:0,count:32-string.count));data.append(string)
+        }
+        data.append(word(payload.count));data.append(payload);data.append(word(Int(crc(payload))));return data
+    }
+    static func validated(_ data:Data,file:String)throws->Data {
+        guard let hex=defaults[file],data.count==108+hex.count/2,number(data,0)==96,number(data,100)==hex.count/2,
+              number(data,data.count-4)==Int(crc(data.subdata(in:104..<(data.count-4)))) else { throw Failure.invalid }
+        return data
+    }
+    func merging(_ original:Data?,file:String)throws->Data {
+        var data=try original.map { try Self.validated($0,file:file) } ?? Self.defaultFile(file)
+        for field in Self.fields where field.file==file {
+            guard let value=values[field.id],value != 0 else { continue }
+            guard field.options.contains(where: { $0.value==value }) else { throw Failure.invalid }
+            data[104+field.offset]=UInt8(value)
+        }
+        data.replaceSubrange((data.count-4)..<data.count,with:Self.word(Int(Self.crc(data.subdata(in:104..<(data.count-4))))))
+        return try Self.validated(data,file:file)
+    }
+    func apply(under root:URL)throws->Set<String> {
+        var updates=[(URL,Data,String)]()
+        for name in Set(Self.fields.filter { (values[$0.id] ?? 0) != 0 }.map(\.file)) {
+            let path="PIONEER/"+name,url=try DeviceLibrary.resolve(path,under:root)
+            let exists=FileManager.default.fileExists(atPath:url.path)
+            if exists {
+                let info=try url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+                guard info.isRegularFile==true,info.isSymbolicLink != true,(info.fileSize ?? Int.max)<=4096 else { throw Failure.invalid }
+            }
+            let old=exists ? try Data(contentsOf:url) : nil,new=try merging(old,file:name)
+            if old != new { updates.append((url,new,path)) }
+        }
+        // Validate every existing file before changing any. Each file is atomically
+        // replaced; an interrupted multi-file update is safely idempotent on retry.
+        for (url,data,_) in updates {
+            try Task.checkCancellation();try FileManager.default.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try data.write(to:url,options:.atomic)
+        }
+        return Set(updates.map { $0.2 })
+    }
+}
+
 /// Independent, read-only implementation of the legacy DeviceSQL export format.
 /// Format reference: https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/exports.html
 enum DeviceLibrary {
@@ -603,7 +689,7 @@ extension DeviceAnalysis {
         var extra: Data
         var revision: String
     }
-    struct HardwareReference {
+    struct HardwareReference:Codable,Sendable {
         var audioPath: String
         var analysisPath: String
         var revision: String

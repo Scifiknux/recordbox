@@ -571,6 +571,7 @@ struct USBInboundOffer: Identifiable, Sendable {
     var playlistOrigins: [String:UUID]
     var ownExport: Bool
     var manualAnalysisTitles:[String] = []
+    var trackMapping:[UUID:UUID] = [:]
     var hasChanges: Bool { newTracks+updatedTracks+changedPlaylists>0 }
     var summary: String { "\(newTracks) new · \(updatedTracks) updated tracks · \(changedPlaylists) playlists" }
 }

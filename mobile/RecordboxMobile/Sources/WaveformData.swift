@@ -1805,6 +1805,38 @@ enum USBVerifiedContentIndex {
     }
 }
 
+/// Per-volume metadata cache, never an audio backup. Unknown or changed stamps
+/// require reading their bytes; catalog/WAL fingerprints are always refreshed.
+struct USBInboundContentIndex:Codable {
+    struct Audio:Codable { var stamp:USBChangeSnapshot.File;var sha256:String }
+    var version=1
+    var audio:[String:Audio]=[:]
+    var snapshot:USBChangeSnapshot?
+    var analysis:[DeviceAnalysis.HardwareReference]=[]
+    func hash(_ path:String,in current:USBChangeSnapshot?) -> String? {
+        guard version==1,current?.version==2,let saved=audio[path],let stamp=current?.files[path],saved.stamp==stamp else { return nil }
+        return saved.sha256
+    }
+    mutating func hardware(under root:URL,current:USBChangeSnapshot) throws -> [DeviceAnalysis.HardwareReference] {
+        let old=Dictionary(grouping:analysis,by:\.analysisPath)
+        var references=[DeviceAnalysis.HardwareReference]()
+        for path in current.files.keys.sorted() where path.hasPrefix("PIONEER/USBANLZ/") && path.hasSuffix(".DAT") {
+            try Task.checkCancellation()
+            let base=(path as NSString).deletingPathExtension
+            let same=version==1 && snapshot?.version==2 && [".DAT",".EXT",".2EX"].allSatisfy { snapshot?.files[base+$0]==current.files[base+$0] }
+            if same,let candidates=old[path],candidates.count==1 { references.append(candidates[0]);continue }
+            let file=try DeviceAnalysis.hardwareFile(path,under:root)
+            references.append(.init(audioPath:file.audioPath,analysisPath:path,revision:file.revision))
+        }
+        analysis=references;snapshot=current
+        return Dictionary(grouping:references,by:\.audioPath).values.compactMap { $0.count==1 ? $0.first : nil }.sorted { $0.audioPath<$1.audioPath }
+    }
+    mutating func record(_ hashes:[String:String],snapshot:USBChangeSnapshot?) {
+        guard let snapshot,snapshot.version==2 else { return }
+        audio=hashes.reduce(into:[:]) { result,pair in if let stamp=snapshot.files[pair.key] { result[pair.key]=Audio(stamp:stamp,sha256:pair.value) } }
+    }
+}
+
 struct USBChangeSnapshot:Codable,Equatable,Sendable {
     struct File:Codable,Equatable,Sendable {
         var bytes:Int64
@@ -1830,7 +1862,7 @@ struct USBChangeSnapshot:Codable,Equatable,Sendable {
         }
         return false
     }
-    static func capture(under root:URL) throws -> USBChangeSnapshot {
+    static func capture(under root:URL,previous:USBChangeSnapshot?=nil) throws -> USBChangeSnapshot {
         let fm=FileManager.default,root=root.resolvingSymlinksInPath().standardizedFileURL
         guard !fm.fileExists(atPath:root.appendingPathComponent(".recordbox-export-transaction.json").path), !fm.fileExists(atPath:root.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path), !fm.fileExists(atPath:root.appendingPathComponent(USBIncrementalSync.marker).path) else { throw DeviceLibrary.Failure.invalid }
         let keys:Set<URLResourceKey>=[.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey]
@@ -1850,7 +1882,9 @@ struct USBChangeSnapshot:Codable,Equatable,Sendable {
                 let path=try relativePath(url,depth:enumerator.level),name=url.lastPathComponent.lowercased(),ext=url.pathExtension.lowercased()
                 if name.hasSuffix("-shm") { return }
                 let control=["dat","ext","pdb","db"].contains(ext) || name.hasSuffix("-wal") || name=="recordbox-experimental-export.json"
-                let digest=control ? try LibraryTransfer.hash(url) : nil
+                let cached=previous?.version==2 ? previous?.files[path] : nil
+                let unchangedAnalysis=path.hasPrefix("PIONEER/USBANLZ/") && cached?.bytes==Int64(bytes) && cached?.modified==modified && cached?.digest != nil
+                let digest=control ? (unchangedAnalysis ? cached?.digest : try LibraryTransfer.hash(url)) : nil
                 if control {
                     var fresh=url;fresh.removeAllCachedResourceValues()
                     let after=try fresh.resourceValues(forKeys:keys)
