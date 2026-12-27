@@ -10,6 +10,10 @@ import Darwin
     @Published private(set) var library = Library()
     @Published var error: String? { didSet { persistOperationStatus(force:true) } }
     @Published private(set) var importing = false
+    @Published private(set) var playerHistory = [PlayerSession]()
+    @Published private(set) var ratingConflicts = [PlayerRatingConflict]()
+    @Published private(set) var recoveryPending = false
+    private var ratingDecisions = [String:Int]()
     @Published private(set) var usbName: String?
     @Published private(set) var usbHasOneLibrary = false
     @Published private(set) var usbAudioOnly = false
@@ -119,7 +123,7 @@ import Darwin
             if let name=try? String(contentsOf:pointer,encoding:.utf8),name==URL(fileURLWithPath:name).lastPathComponent {
                 let stage=root.appendingPathComponent("Experimental Exports").appendingPathComponent(name)
                 if let data=try? Data(contentsOf:stage.appendingPathComponent("Recordbox-Experimental-Export.json")),let manifest=try? JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:data) {
-                    experimentalStage=stage;experimentalSummary="\(manifest.tracks) tracks · \(manifest.playlists) playlists"
+                    experimentalStage=stage;experimentalSummary=manifest.summary
                     experimentalWarnings=manifest.warnings ?? []
                     experimentalConversions=manifest.conversions ?? []
                 }
@@ -303,7 +307,22 @@ import Darwin
                 if let coordinatorError { throw coordinatorError }
                 guard let readResult else { throw DeviceLibrary.Failure.invalid }
                 let data = try readResult.get()
-                let parsed = try hasPlus ? OneLibrary.read(data, wal: walData) : DeviceLibrary.read(data)
+                var parsed = try hasPlus ? OneLibrary.read(data, wal: walData) : DeviceLibrary.read(data)
+                if hasPlus, FileManager.default.fileExists(atPath: database.path) {
+                    let size = try database.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                    guard size > 0, size <= 256 * 1024 * 1024 else { throw DeviceLibrary.Failure.invalid }
+                    let legacy = try DeviceLibrary.read(Data(contentsOf: database))
+                    var ratings = [String:Int]()
+                    for track in legacy.tracks {
+                        guard let raw = track.usbRelativePath else { continue }
+                        let path = String(raw.drop(while: { $0 == "/" }))
+                        guard ratings.updateValue(track.rating, forKey: path) == nil else { throw DeviceLibrary.Failure.invalid }
+                    }
+                    parsed.secondaryRatings = ratings
+                    var sessions = parsed.playerSessions ?? []
+                    PlayerSession.merge(legacy.playerSessions ?? [], into: &sessions)
+                    if !sessions.isEmpty { parsed.playerSessions = sessions }
+                }
                 var digest = SHA256(); digest.update(data: data); digest.update(data: walData)
                 let hash = digest.finalize().map { String(format: "%02x", $0) }.joined()
                 // Also distinguish identical exports on differently named drives.
@@ -350,7 +369,19 @@ import Darwin
             schedulePreload()
             keepAccess = true
             hardwareCatalog = prepared.1
+            ratingConflicts = []; ratingDecisions = [:]; playerHistory = []
+            recoveryPending = USBReview.hasJournal(folder)
             do {
+                if let file = usbPreferencesFolder?.appendingPathComponent("player-history.json") {
+                    var archive = [PlayerSession]()
+                    if FileManager.default.fileExists(atPath: file.path) {
+                        archive = try JSONDecoder().decode([PlayerSession].self, from: Data(contentsOf: file))
+                    }
+                    let old = archive
+                    PlayerSession.merge(prepared.1.playerSessions ?? [], into: &archive)
+                    if archive != old { try JSONEncoder().encode(archive).write(to: file, options: .atomic) }
+                    playerHistory = archive
+                }
                 let pendingReplacement=FileManager.default.fileExists(atPath:folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path)
                 let pendingExport=FileManager.default.fileExists(atPath:folder.appendingPathComponent(".recordbox-export-transaction.json").path)
                 if !pendingReplacement && !pendingExport && !FileManager.default.fileExists(atPath:folder.appendingPathComponent(USBIncrementalSync.marker).path) {
@@ -388,6 +419,7 @@ import Darwin
         usbSyncOffer=nil;manualAnalysisDecision=nil;usbOutboundOffer=nil;usbDriveIdentity=nil;usbConnection=UUID()
         usbFile = nil; usbName = nil; usbHasOneLibrary = false; usbAudioOnly = false; usbUsesOneLibrary = false
         usbLibrary = Library()
+        playerHistory = []; ratingConflicts = []; ratingDecisions = [:]; recoveryPending = false
         schedulePreload()
     }
 
@@ -555,7 +587,7 @@ import Darwin
                 try ExperimentalUSBWriter.require(FileManager.default.fileExists(atPath:retained.appendingPathComponent("Recordbox-Experimental-Export.json").path),"Active export disappeared during cache cleanup")
             }
             try stage.lastPathComponent.write(to:root.appendingPathComponent("last-experimental-export.txt"),atomically:true,encoding:.utf8)
-            experimentalStage=stage;experimentalSummary="\(manifest.tracks) tracks · \(manifest.playlists) playlists"
+            experimentalStage=stage;experimentalSummary=manifest.summary
             experimentalWarnings=manifest.warnings ?? []
             experimentalConversions=manifest.conversions ?? []
             try JSONEncoder().encode(experimentalConversions).write(to:root.appendingPathComponent("last-export-audio-adjustments.json"),options:.atomic)
@@ -630,10 +662,14 @@ import Darwin
                 if replaceExisting || updateExisting || confirmedIdentity != nil { try ExperimentalUSBWriter.require(confirmedIdentity==drive.identity,"The selected USB changed. Choose it again before syncing.") }
                 if rollback { try ExperimentalUSBWriter.rollback(stage:stage,target:folder) }
                 else if updateExisting || FileManager.default.fileExists(atPath:folder.appendingPathComponent(USBIncrementalSync.marker).path) {
-                    let previous=try USBIncrementalSync.manifest(under:folder)
+                    let previous:ExperimentalUSBWriter.Manifest
+                    if let pending=try USBIncrementalSync.pending(under:folder) { previous=pending.previous }
+                    else { previous=try USBIncrementalSync.manifest(under:folder) }
                     let proof=publicationState?.manifestID==previous.id ? publicationState?.verified : nil
                     let result=try USBIncrementalSync.publish(stage:stage,to:folder,verified:proof,progress:report)
                     try JSONEncoder().encode(result).write(to:resultFile,options:.atomic)
+                    let legacyMarker=folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker)
+                    if FileManager.default.fileExists(atPath:legacyMarker.path) { try FileManager.default.removeItem(at:legacyMarker) }
                     return result
                 } else {
                     if replaceExisting || FileManager.default.fileExists(atPath:folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path) {
@@ -644,19 +680,14 @@ import Darwin
                         if let capacity=USBStorageCapacity.trusted(folder)?.total {
                             try ExperimentalUSBWriter.require(Int64(capacity)>=required+16*1024*1024,"This USB's total capacity is smaller than the staged export.")
                         }
-                        report(0,1,"Replacing confirmed USB contents…")
+                        report(0,1,"Publishing confirmed USB catalogues…")
                         let current=try inspector(folder)
                         try ExperimentalUSBWriter.require(current.identity==confirmedIdentity && !current.readOnly,"The USB changed before replacement. Nothing was reset.")
-                        if try ExperimentalUSBWriter.beginReplacement(manifest,under:folder) {
-                            try ExperimentalUSBWriter.eraseDisposableContents(folder,preserving:[ExperimentalUSBWriter.replacementMarker],progress:report)
-                            try ExperimentalUSBWriter.markReplacementCleared(manifest,under:folder)
-                            let fresh=URL(fileURLWithPath:folder.path)
-                            if let available=USBStorageCapacity.trusted(fresh)?.available {
-                                try ExperimentalUSBWriter.require(Int64(available)>=required+16*1024*1024,"The export needs "+ByteCountFormatter.string(fromByteCount:required,countStyle:.file)+"; the USB still has only "+ByteCountFormatter.string(fromByteCount:Int64(available),countStyle:.file)+" free after clearing previous libraries. The staged export is retained.")
-                            }
-                        }
-                        // A publishing-phase resume already occupies USB space;
-                        // do not require room for another complete payload.
+                        let result=try USBIncrementalSync.publish(stage:stage,to:folder,replaceExisting:true,progress:report)
+                        try JSONEncoder().encode(result).write(to:resultFile,options:.atomic)
+                        let legacyMarker=folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker)
+                        if FileManager.default.fileExists(atPath:legacyMarker.path) { try FileManager.default.removeItem(at:legacyMarker) }
+                        return result
                     }
                     try ExperimentalUSBWriter.publish(stage:stage,to:folder,progress:report)
                     let replacement=folder.appendingPathComponent(ExperimentalUSBWriter.replacementMarker)
@@ -680,6 +711,7 @@ import Darwin
                 }
                 hardwareCatalog=refreshed.0;usbLibrary=refreshed.0;usbFile=refreshed.1;usbCatalogDigest=refreshed.2
                 usbHasOneLibrary=true;usbUsesOneLibrary=true;usbAudioOnly=false
+                recoveryPending = false; ratingDecisions = [:]
             }
             notice=rollback ? "Interrupted sync rolled back." : nil
             if !rollback {
@@ -694,6 +726,8 @@ import Darwin
                 do {
                     try FileManager.default.createDirectory(at:preferences,withIntermediateDirectories:true)
                     if let publishedBaseline { try saveInboundBaseline(publishedBaseline) }
+                    let pendingRatings = preferences.appendingPathComponent("ratings-pending")
+                    if FileManager.default.fileExists(atPath: pendingRatings.path) { try FileManager.default.removeItem(at: pendingRatings) }
                     try fingerprint.write(to:preferences.appendingPathComponent("last-outbound-fingerprint.txt"),atomically:true,encoding:.utf8)
                     if let deltaResult,let reviewed=checkedUSBRevision {
                         let paths=Set(deltaResult.writtenPaths+["Recordbox-Experimental-Export.json"]),removed=Set(deltaResult.removedPaths)
@@ -706,7 +740,7 @@ import Darwin
                             // merely reviewing a new stamp never proves old manifest bytes.
                             var proof=publicationState?.verified
                             if proof != nil,let current=checkedUSBRevision {
-                                for path in ["PIONEER/rekordbox/exportLibrary.db","Recordbox-Experimental-Export.json"] { proof?.files[path]=current.files[path] }
+                                for path in ["PIONEER/rekordbox/exportLibrary.db",LegacyDeviceLibrary.path,"Recordbox-Experimental-Export.json"] { proof?.files[path]=current.files[path] }
                             }
                             await savePublishedTracks(verified:proof != nil,inherited:proof)
                         } else { await savePublishedTracks(verified:true) }
@@ -743,6 +777,10 @@ import Darwin
         preloadTask?.cancel(); preloadIdentity = ""
         transferProgress = "Reading USB analysis…"
         error = nil; notice = nil
+        if !copyOnly && !ratingConflicts.isEmpty && profile.fields.metadata {
+            error = "Review conflicting ratings in USB Sync Manager first."
+            return
+        }
         if !copyOnly { saveUSBImportProfile(profile) }
         if let approval,approval.connection != usbConnection { error="This USB connection changed. Check for updates again.";return }
         lastInboundSuccessfulIDs=[];lastInboundPlaylistsSucceeded=false
@@ -854,7 +892,11 @@ import Darwin
                         if applyChanges {
                             let fields=USBInboundComparison.fields(for:&incoming,existing:existing,selected:profile.fields)
                             var result=fields.applying(incoming,to:existing,allowManualAnalysis:allowManualAnalysis)
-                            if approval != nil {
+                            if approval?.ratingOnly.contains(original.id) == true {
+                                result = existing
+                                if fields.metadata { result.rating = incoming.rating }
+                            }
+                            if approval != nil && approval?.ratingOnly.contains(original.id) != true {
                                 next.hardwareCueConflicts=next.hardwareCueConflicts?.compactMap { conflict in
                                     guard conflict.trackID==existing.id else { return conflict }
                                     var kept=conflict
@@ -862,7 +904,7 @@ import Darwin
                                     kept.hotCues=(conflict.hotCues ?? true) && !fields.hotCues
                                     return kept.memoryCues==true || kept.hotCues==true ? kept : nil
                                 }
-                            } else if let cues=incoming.cues,!HardwareMerge.sameCues(result.cues ?? [],existing.cues ?? []) {
+                            } else if approval == nil, let cues=incoming.cues,!HardwareMerge.sameCues(result.cues ?? [],existing.cues ?? []) {
                                 var conflicts=next.hardwareCueConflicts ?? []
                                 conflicts.removeAll { $0.trackID==existing.id }
                                 conflicts.append(HardwareCueConflict(id:UUID().uuidString,trackID:existing.id,title:existing.title,usbCues:cues,memoryCues:fields.memoryCues,hotCues:fields.hotCues))
@@ -1730,6 +1772,7 @@ extension LibraryStore {
             checkedUSBRevision=revision;usbSyncOffer=nil;notice=nil;return
         }
         usbDeepCheckCount += 1
+        let decisions = ratingDecisions
         let sourceCatalog=hardwareCatalog,draft=usbLibrary,phone=library,audio=audioFolder,connection=usbConnection
         let identityFile=root.appendingPathComponent("audio-identities.json")
         let digest=try await runUSBWorker(priority:.utility) { try USBInboundFingerprint.catalog(under:usbRoot) }
@@ -1782,6 +1825,10 @@ extension LibraryStore {
             var observed=baseline,fingerprints=USBInboundBaseline(),hashes=[String:String](),revisions=[String:String](),trackHashes=[UUID:String](),mapping=[UUID:UUID]()
             var changed=Set<UUID>(),newHashes=Set<String>(),updatedIDs=Set<UUID>()
             var manualTitles=[String]()
+            var conflicts = [PlayerRatingConflict](), ratingOnly = Set<UUID>()
+            var redistribute = false
+            fingerprints.ratings = [:]
+            if observed.ratings == nil { observed.ratings = [:] }
             for (i,track) in source.tracks.enumerated() {
                 try Task.checkCancellation()
                 progress("\(i+1)/\(source.tracks.count) · \(track.title)",0.2+0.75*Double(i)/Double(max(1,source.tracks.count)))
@@ -1792,8 +1839,6 @@ extension LibraryStore {
                     let hash=try contentIndex.hash(path,in:revision) ?? verifiedHashes[path] ?? LibraryTransfer.hash(url),reference=byPath[path]
                     hashes[path]=hash;trackHashes[track.id]=hash
                     if let reference { revisions[path]=reference.revision }
-                    let fingerprint=try USBInboundFingerprint.track(track,hash:hash,revision:reference?.revision ?? "")
-                    fingerprints.tracks[path]=fingerprint
                     let origin=origins[path].flatMap { $0.exportSHA256==hash ? $0.sourceSHA256 : nil }
                     var candidates=(locals[hash] ?? [])+(origin.flatMap { locals[$0] } ?? [])
                     if candidates.isEmpty,let payload=try identityCache.identity(url,hash:hash) {
@@ -1802,9 +1847,56 @@ extension LibraryStore {
                     }
                     let localMatch=AudioIdentityCache.preferred(candidates)
                     if let local=localMatch { mapping[track.id]=local.id }
+                    var player = track
+                    var base = baseline.ratings?[path]
+                    let legacy = sourceCatalog.secondaryRatings?[path]
+                    // Older receipts stored only a full track fingerprint. Accept a
+                    // proposed baseline only when every other field also matches.
+                    if base == nil, let saved = baseline.tracks[path], let local = localMatch {
+                        for value in Set([track.rating, local.rating, legacy ?? track.rating]) {
+                            var candidate = track
+                            candidate.rating = value
+                            if try USBInboundFingerprint.track(candidate,hash:hash,revision:reference?.revision ?? "") == saved {
+                                base = value
+                                break
+                            }
+                        }
+                    }
+                    if let local = localMatch, track.sourceTrackID?.hasPrefix("loose:") != true {
+                        let conflict = PlayerRatingConflict(id: path, title: track.title, phone: local.rating, plus: track.rating, legacy: legacy)
+                        let decision = decisions[path] ?? conflict.resolve(base: base)
+                        if let decision {
+                            if decision != track.rating || (legacy != nil && legacy != decision) { redistribute = true }
+                            // A phone-only edit must not look like an inbound change.
+                            if decision != local.rating || decisions[path] != nil || legacy != track.rating && legacy != nil {
+                                player.rating = decision
+                            }
+                            source.tracks[i].rating = decision
+                        } else { conflicts.append(conflict) }
+                    }
+                    let fingerprint = try USBInboundFingerprint.track(player, hash:hash, revision:reference?.revision ?? "")
+                    fingerprints.tracks[path] = fingerprint
+                    fingerprints.ratings?[path] = player.rating
+                    if baseline.tracks[path] == fingerprint { observed.ratings?[path] = player.rating }
+                    if baseline.tracks[path] == fingerprint, let choice = decisions[path], let local = localMatch, local.rating != choice {
+                        ratingOnly.insert(track.id); changed.insert(track.id); updatedIDs.insert(local.id)
+                        return
+                    }
                     if baseline.tracks[path]==fingerprint,(localMatch?.confirmedAnalysis != nil || localMatch?.hasManualBeatGrid==true) { return }
                     guard let local=localMatch else { changed.insert(track.id);newHashes.insert(hash);return }
-                    var incoming=track
+                    var incoming = player
+                    if let base, player.rating != base {
+                        var prior = player
+                        prior.rating = base
+                        if try USBInboundFingerprint.track(prior,hash:hash,revision:reference?.revision ?? "") == baseline.tracks[path] {
+                            if local.rating != player.rating {
+                                ratingOnly.insert(track.id); changed.insert(track.id); updatedIDs.insert(local.id)
+                            } else {
+                                observed.tracks[path] = fingerprint; observed.ratings?[path] = player.rating
+                            }
+                            return
+                        }
+                    }
                     if let reference {
                         let file=try reference.load(under:usbRoot)
                         incoming.beatGrid=try DeviceAnalysis.grid(file.dat,extended:file.ext)
@@ -1818,7 +1910,7 @@ extension LibraryStore {
                     let manualConflict=local.hasManualBeatGrid && ((incoming.bpm.map { abs($0-(local.beatGrid?.bpm ?? 0))>0.03 } ?? false) || (incoming.beatGrid != nil && !USBInboundComparison.equivalentGrid(incoming.beatGrid,local.beatGrid)))
                     if manualConflict { manualTitles.append(local.title) }
                     if manualConflict || local.confirmedAnalysis == nil || USBInboundComparison.differs(incoming,from:local) { changed.insert(track.id);updatedIDs.insert(local.id) }
-                    else { observed.tracks[path]=fingerprint }
+                    else { observed.tracks[path]=fingerprint; observed.ratings?[path] = player.rating }
                 }
             }
             var changedPlaylists=Set<String>()
@@ -1833,14 +1925,25 @@ extension LibraryStore {
             }
             contentIndex.record(hashes,snapshot:revision)
             if let indexFile { try JSONEncoder().encode(contentIndex).write(to:indexFile,options:.atomic) }
-            let offer=USBInboundOffer(connection:connection,newTracks:newHashes.count,updatedTracks:updatedIDs.count,changedPlaylists:changedPlaylists.count,changedIDs:changed,changedPlaylistIDs:changedPlaylists,hashes:hashes,revisions:revisions,fingerprints:fingerprints,catalogDigest:digest,playlistOrigins:playlistOrigins,ownExport:ownExport,manualAnalysisTitles:manualTitles,trackMapping:mapping)
+            var offer=USBInboundOffer(connection:connection,newTracks:newHashes.count,updatedTracks:updatedIDs.count,changedPlaylists:changedPlaylists.count,changedIDs:changed,changedPlaylistIDs:changedPlaylists,hashes:hashes,revisions:revisions,fingerprints:fingerprints,catalogDigest:digest,playlistOrigins:playlistOrigins,ownExport:ownExport,manualAnalysisTitles:manualTitles,trackMapping:mapping)
+            offer.ratingOnly = ratingOnly
+            offer.ratingConflicts = conflicts
+            offer.redistributeRatings = redistribute
             return (source,offer,observed)
         }
         guard connection==usbConnection else { return }
         usbLibrary=result.0
+        checkedUSBRevision = revision
+        ratingConflicts = result.1.ratingConflicts
+        if !ratingConflicts.isEmpty {
+            usbSyncOffer = nil
+            throw ExperimentalUSBWriter.Failure.invalid("Choose which ratings to keep in USB Sync Manager.")
+        }
+        if result.1.redistributeRatings && syncProfile().usbExportFields.metadata, let preferences = usbPreferencesFolder {
+            try Data().write(to: preferences.appendingPathComponent("ratings-pending"), options: .atomic)
+        }
         try saveInboundBaseline(result.2)
         usbSyncOffer=result.1.hasChanges ? result.1 : nil
-        checkedUSBRevision=revision
         if !result.1.hasChanges { await rememberUSBRevision(revision) }
         notice=nil
         if !result.1.hasChanges { offerOutboundSyncIfNeeded() }
@@ -1855,10 +1958,11 @@ extension LibraryStore {
         let outboundWasClean=outboundIsCurrent()
         await syncUSBToLibrary(profile,approval:offer,allowManualAnalysis:replaceManual==true)
         var baseline=inboundBaselineFile.flatMap { try? Data(contentsOf:$0) }.flatMap { try? JSONDecoder().decode(USBInboundBaseline.self,from:$0) } ?? USBInboundBaseline()
+        if baseline.ratings == nil { baseline.ratings = [:] }
         let included=profile.selectedIDs(in:usbLibrary)
         for track in usbLibrary.tracks {
             guard let path=track.usbRelativePath,let fingerprint=offer.fingerprints.tracks[path] else { continue }
-            if !included.contains(track.id) || lastInboundSuccessfulIDs.contains(track.id) { baseline.tracks[path]=fingerprint }
+            if !included.contains(track.id) || lastInboundSuccessfulIDs.contains(track.id) { baseline.tracks[path]=fingerprint; baseline.ratings?[path] = offer.fingerprints.ratings?[path] }
         }
         if !profile.playlists || lastInboundPlaylistsSucceeded { baseline.playlists.merge(offer.fingerprints.playlists) { _,new in new } }
         do { try saveInboundBaseline(baseline) } catch { self.error="Sync completed, but its revision record could not be saved: "+error.localizedDescription }
@@ -1983,7 +2087,7 @@ extension LibraryStore {
 
 extension LibraryStore {
     func outboundFingerprint(_ profile:USBSyncProfile,legacyPlaylistIdentity:Bool=false) throws -> String {
-        struct State:Encodable { var library:Library;var fields:USBSyncFields;var all:Bool;var selected:[String] }
+        struct State:Encodable { var writerVersion=6;var library:Library;var fields:USBSyncFields;var all:Bool;var selected:[String] }
         let exportProfile=profile.usbExportProfile
         var selected=exportProfile.selectedLibrary(library)
         selected.tracks=selected.tracks.map { canonicalExportTrack($0,profile:exportProfile) }
@@ -2000,7 +2104,8 @@ extension LibraryStore {
     }
     func currentExportMatches(_ profile:USBSyncProfile) -> Bool {
         guard let expected=try? outboundFingerprint(profile) else { return false }
-        return currentExportManifest()?.sourceFingerprint==expected
+        guard let manifest=currentExportManifest(),manifest.version>=6 else { return false }
+        return manifest.sourceFingerprint==expected
     }
     @discardableResult func prepareCurrentExport(_ profile:USBSyncProfile) async -> Bool {
         guard !importing else { return false }
@@ -2034,7 +2139,7 @@ extension LibraryStore {
         schedulePairedUSBSync()
     }
     private func schedulePairedUSBSync(reuseComparison:Bool=false) {
-        guard isUSBPaired,!suppressAutomaticOutbound,!pairedSyncRunning,!disconnectRequested,!manuallyDisconnected else { return }
+        guard !recoveryPending,isUSBPaired,!suppressAutomaticOutbound,!pairedSyncRunning,!disconnectRequested,!manuallyDisconnected else { return }
         let connection=usbConnection
         pairedSyncTask?.cancel()
         pairedSyncTask=Task { @MainActor [weak self] in
@@ -2089,6 +2194,7 @@ extension LibraryStore {
     }
     func syncPairedUSB(reuseComparison:Bool=false) async {
         guard isUSBPaired,!pairedSyncRunning,!importing,!disconnectRequested,let identity=usbDriveIdentity else { return }
+        if !ratingConflicts.isEmpty { return }
         pairedSyncRunning=true
         defer { pairedSyncRunning=false }
         let profile=syncProfile()
@@ -2112,6 +2218,7 @@ extension LibraryStore {
     /// selection fingerprint alone cannot prove the destination still exists.
     func refreshUSBForOutboundSync(_ profile:USBSyncProfile,expectedIdentity:String,reuseComparison:Bool=false) async -> Bool {
         guard ready,!importing,let folder=usbRoot else { return false }
+        guard ratingConflicts.isEmpty else { error = "Resolve player ratings in USB Sync Manager."; return false }
         saveSyncProfile(profile)
         let previousSuppression=suppressAutomaticOutbound
         suppressAutomaticOutbound=true
@@ -2178,7 +2285,12 @@ extension LibraryStore {
         if let preferences=usbPreferencesFolder,!FileManager.default.fileExists(atPath:preferences.appendingPathComponent("last-export-tracks.json").path) { await savePublishedTracks(verified:false) }
         return true
     }
+    private var ratingsPending: Bool {
+        guard let folder = usbPreferencesFolder else { return false }
+        return FileManager.default.fileExists(atPath: folder.appendingPathComponent("ratings-pending").path)
+    }
     private func outboundIsCurrent() -> Bool {
+        guard !ratingsPending else { return false }
         guard let preferences=usbPreferencesFolder,let previous=try? String(contentsOf:preferences.appendingPathComponent("last-outbound-fingerprint.txt"),encoding:.utf8),let current=try? outboundFingerprint(syncProfile()) else { return false }
         return previous==current || previous == (try? outboundFingerprint(syncProfile(),legacyPlaylistIdentity:true))
     }
@@ -2437,6 +2549,7 @@ extension LibraryStore {
         } catch { /* Unknown exports use the fully checked incremental path instead. */ }
     }
     private func preparePlaylistOnly(_ profile:USBSyncProfile) async -> Bool {
+        guard !ratingsPending else { return false }
         guard let usbRoot,let preferences=usbPreferencesFolder,
               let data=try? Data(contentsOf:preferences.appendingPathComponent("last-export-tracks.json")),
               let saved=try? JSONDecoder().decode(PublishedTracks.self,from:data),saved.digest == (try? trackExportDigest(profile)),
@@ -2456,7 +2569,7 @@ extension LibraryStore {
             manifest.sourceFingerprint=try outboundFingerprint(profile)
             try JSONEncoder().encode(manifest).write(to:stage.appendingPathComponent("Recordbox-Experimental-Export.json"),options:.atomic)
             try stage.lastPathComponent.write(to:root.appendingPathComponent("last-experimental-export.txt"),atomically:true,encoding:.utf8)
-            experimentalStage=stage;experimentalSummary="\(manifest.tracks) tracks · \(manifest.playlists) playlists"
+            experimentalStage=stage;experimentalSummary=manifest.summary
             return true
         } catch { try? FileManager.default.removeItem(at:stage);self.error="Could not prepare playlist changes: "+error.localizedDescription;return false }
     }
@@ -2464,6 +2577,7 @@ extension LibraryStore {
 
 extension LibraryStore {
     private func acceptEquivalentExport(_ profile:USBSyncProfile) async {
+        guard !ratingsPending else { return }
         guard let usbRoot,let preferences=usbPreferencesFolder,
               let data=try? Data(contentsOf:preferences.appendingPathComponent("last-export-tracks.json")),
               let saved=try? JSONDecoder().decode(PublishedTracks.self,from:data),saved.digest == (try? trackExportDigest(profile)) else { return }
@@ -2487,5 +2601,76 @@ extension LibraryStore {
             }
         }
         markOutboundCurrent()
+    }
+}
+
+extension LibraryStore {
+    func chooseRating(_ value: Int, conflict: PlayerRatingConflict) async {
+        guard !usbOperationActive, ratingConflicts.contains(conflict), conflict.choices.contains(value) else { return }
+        ratingDecisions[conflict.id] = value
+        ratingConflicts.removeAll { $0.id == conflict.id }
+        guard ratingConflicts.isEmpty else { return }
+        guard let checkedUSBRevision, await usbRevision() == checkedUSBRevision else {
+            error = "The drive changed during rating review. Check USB updates again."
+            ratingDecisions = [:]
+            await checkUSBForUpdates(automaticSync: false)
+            return
+        }
+        importing = true
+        defer { importing = false }
+        error = nil
+        let previous = suppressAutomaticOutbound
+        suppressAutomaticOutbound = true
+        defer { suppressAutomaticOutbound = previous }
+        do {
+            try await detectUSBUpdates(forceDeep: true)
+            notice = "Ratings reviewed. Sync to apply your choices."
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func reviewUSB(_ profile: USBSyncProfile, identity: String) async throws -> USBReview {
+        guard let stage = experimentalStage else {
+            throw ExperimentalUSBWriter.Failure.invalid("The prepared export is missing. Recovery needs its original candidate. USB files are unchanged.")
+        }
+        guard !usbOperationActive, isUSBPaired, let folder = usbRoot,
+              ratingConflicts.isEmpty, usbSyncOffer == nil else {
+            throw ExperimentalUSBWriter.Failure.invalid("Finish pending USB changes before previewing.")
+        }
+        importing = true; transferProgress = "Comparing USB files…"
+        defer { importing = false; transferProgress = "" }
+        let (drive, action) = try await syncDestination(folder, expectedIdentity: identity)
+        let mode: USBReview.Mode
+        switch action {
+        case .writeEmpty: mode = .initial
+        case .update: mode = .update
+        case .replace: mode = .replacement
+        case .resume: mode = .recovery
+        }
+        guard mode == .recovery || currentExportMatches(profile) else {
+            throw ExperimentalUSBWriter.Failure.invalid("The music selection changed. Preview again.")
+        }
+        let current = hardwareCatalog
+        if mode == .update, let checkedUSBRevision, await usbRevision() != checkedUSBRevision {
+            throw ExperimentalUSBWriter.Failure.invalid("USB contents changed since comparison. Preview again.")
+        }
+        let saved = usbPreferencesFolder.flatMap { try? Data(contentsOf: $0.appendingPathComponent("last-export-tracks.json")) }
+            .flatMap { try? JSONDecoder().decode(PublishedTracks.self, from: $0) }
+        return try await runUSBWorker(priority: .utility) {
+            let prior = try? USBIncrementalSync.manifest(under: folder)
+            let proof = saved?.manifestID == prior?.id ? saved?.verified : nil
+            return try USBReview.make(stage: stage, drive: drive, mode: mode, current: current, verified: proof)
+        }
+    }
+
+    func confirmUSB(_ preview: USBReview, profile: USBSyncProfile) async {
+        do {
+            var fresh = try await reviewUSB(profile, identity: preview.identity)
+            fresh.available = preview.available // Free space is checked again by the writer.
+            guard fresh == preview, let folder = usbRoot, usbDriveIdentity == preview.identity, isUSBPaired else {
+                throw ExperimentalUSBWriter.Failure.invalid("USB changes differ from the preview. Review again.")
+            }
+            await publishExperimentalExport(to: folder, replaceExisting: preview.mode == .replacement,
+                updateExisting: preview.mode == .update, confirmedIdentity: preview.identity)
+        } catch { self.error = error.localizedDescription }
     }
 }

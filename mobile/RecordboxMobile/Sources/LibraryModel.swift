@@ -117,6 +117,8 @@ enum PlaylistDrag {
 }
 
 struct Library: Codable, Equatable {
+    var playerSessions: [PlayerSession]?
+    var secondaryRatings: [String:Int]?
     var tracks: [Track] = []
     var playlists: [Playlist] = []
     // Optional for backward-compatible decoding of the 0.1 library.
@@ -262,8 +264,13 @@ struct BeatGrid: Codable, Hashable, Sendable {
         return Double(a.beat) + (seconds - a.seconds) * Double(b.beat - a.beat) / (b.seconds - a.seconds)
     }
     func bpm(at seconds: Double) -> Double {
-        let beat = self.beat(at: seconds)
-        return 60 / max(0.001, time(for: beat + 0.01) - time(for: beat)) * 0.01
+        // Read the segment slope directly. Differencing two nearby timestamps
+        // introduces position-dependent noise even on a constant grid.
+        guard steadyTempo != true, let anchors, anchors.count > 1 else { return bpm }
+        let upper = anchors.firstIndex { $0.seconds > seconds } ?? (anchors.count - 1)
+        let i = max(0,upper-1), a = anchors[i], b = anchors[i+1]
+        guard b.seconds > a.seconds, b.beat > a.beat else { return bpm }
+        return 60 * (Double(b.beat)-Double(a.beat)) / (b.seconds-a.seconds)
     }
     func adding(beat: Int, seconds: Double, average: Bool = true) -> BeatGrid? {
         guard valid, seconds.isFinite, seconds >= 0, points.count < 4096 else { return nil }
@@ -553,6 +560,7 @@ struct USBImportProfile: Codable, Hashable {
 }
 
 struct USBInboundBaseline: Codable, Sendable {
+    var ratings: [String:Int]?
     var tracks: [String:String] = [:]
     var playlists: [String:String] = [:]
 }
@@ -572,6 +580,9 @@ struct USBInboundOffer: Identifiable, Sendable {
     var ownExport: Bool
     var manualAnalysisTitles:[String] = []
     var trackMapping:[UUID:UUID] = [:]
+    var ratingOnly = Set<UUID>()
+    var ratingConflicts = [PlayerRatingConflict]()
+    var redistributeRatings = false
     var hasChanges: Bool { newTracks+updatedTracks+changedPlaylists>0 }
     var summary: String { "\(newTracks) new · \(updatedTracks) updated tracks · \(changedPlaylists) playlists" }
 }
@@ -719,11 +730,12 @@ extension CuePoint {
         return cues.filter { $0.hotSlot != nil || $0.id==primary?.id }
     }
     static func clearingPrimary(_ cues:[CuePoint]) -> [CuePoint] {
-        cues.filter { $0.hotSlot != nil }
+        guard let point=primary(in:cues) else { return cues }
+        return cues.filter { $0.id != point.id }
     }
     static func settingPrimary(_ cues:[CuePoint],seconds:Double) -> [CuePoint] {
         guard seconds.isFinite,seconds>=0 else { return cues }
-        return (cues.filter { $0.hotSlot != nil }+[CuePoint(seconds:seconds,name:"Main Cue")]).sorted { $0.seconds<$1.seconds }
+        return (clearingPrimary(cues)+[CuePoint(seconds:seconds,name:"Main Cue")]).sorted { $0.seconds<$1.seconds }
     }
 }
 
@@ -747,6 +759,13 @@ enum TrackCardMotion {
 
 /// One pulse on a naturally played beat crossing; never replay missed/seeked beats.
 struct PlaybackBeatPulse {
+    /// Small actuator lead; keep transport/seek detection on the actual clock.
+    static let actuatorLead:Double=0.020
+    mutating func update(position:Double,grid:BeatGrid?,time:Double,frameDuration:Double,enabled:Bool,playing:Bool) -> Bool {
+        let frameLead=frameDuration.isFinite ? min(1.0/60,max(0,frameDuration))/2 : 0
+        let projected=position+Self.actuatorLead+frameLead
+        return update(position:position,beat:grid.flatMap { $0.valid ? $0.beat(at:projected) : nil },time:time,enabled:enabled,playing:playing)
+    }
     private var previous:(position:Double,beat:Double,time:Double)?
     mutating func reset() { previous=nil }
     mutating func update(position:Double,beat:Double?,time:Double,enabled:Bool,playing:Bool) -> Bool {
@@ -757,5 +776,60 @@ struct PlaybackBeatPulse {
         guard elapsed>0,elapsed<=0.15,travel>=0,abs(travel-elapsed)<=0.08,
               beat>=previous.beat,beat-previous.beat<=1.5 else { return false }
         return floor(beat)>floor(previous.beat)
+    }
+}
+
+/// Player history uses audio paths because the two catalogs assign different IDs.
+struct PlayerSession: Codable, Equatable, Identifiable {
+    struct Play: Codable, Equatable {
+        var path: String
+        var title: String
+        init(_ track: Track) {
+            path = String((track.usbRelativePath ?? "").drop(while: { $0 == "/" }))
+            title = track.artist.isEmpty ? track.title : track.artist + " – " + track.title
+        }
+    }
+    var id = UUID()
+    var name: String
+    var plays: [Play]
+    var observed = Date()
+
+    static func merge(_ sessions: [Self], into archive: inout [Self]) {
+        // Match ordered paths, never titles or catalog ordinals alone. A player
+        // may append to a set between connections. Preserve repeated plays.
+        var used = Set<UUID>()
+        for session in sessions where !session.plays.isEmpty {
+            let paths = session.plays.map(\.path)
+            let match = archive.indices.reversed().first { i in
+                let old = archive[i]
+                guard old.name == session.name, !used.contains(old.id) else { return false }
+                let previous = old.plays.map(\.path)
+                return paths.starts(with: previous) || previous.starts(with: paths)
+            }
+            if let i = match {
+                if paths.count > archive[i].plays.count { archive[i].plays = session.plays }
+                used.insert(archive[i].id)
+            } else {
+                archive.append(session)
+                used.insert(session.id)
+            }
+        }
+    }
+}
+
+struct PlayerRatingConflict: Identifiable, Equatable {
+    var id: String
+    var title: String
+    var phone: Int
+    var plus: Int
+    var legacy: Int?
+    var choices: [Int] { Array(Set([phone, plus] + [legacy].compactMap { $0 })).sorted() }
+
+    func resolve(base: Int?) -> Int? {
+        // An unchanged catalog has no vote against a later edit. Zero is
+        // an explicit removal of stars, not an absent value.
+        guard let base else { return legacy == nil || legacy == plus ? plus : nil }
+        let edits = choices.filter { $0 != base }
+        return edits.count > 1 ? nil : edits.first ?? base
     }
 }

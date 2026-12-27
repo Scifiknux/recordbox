@@ -30,7 +30,8 @@ import Foundation
         let archives=try fm.contentsOfDirectory(at:usb,includingPropertiesForKeys:nil).filter { $0.lastPathComponent.hasPrefix(".recordbox-reset-") }
         precondition(archives.isEmpty,"Confirmed replacement must not accumulate old USB archives")
         precondition(!fm.fileExists(atPath:phone.appendingPathComponent("USB Recovery Backups").path),"Full USB copies must not be stored on phone")
-        precondition(!fm.fileExists(atPath:usb.appendingPathComponent("PIONEER/rekordbox/export.pdb").path))
+        let legacy=try DeviceLibrary.read(Data(contentsOf:usb.appendingPathComponent(LegacyDeviceLibrary.path)))
+        precondition(legacy.tracks.count==1 && legacy.tracks[0].title==exported.tracks[0].title)
         let protectedStore=LibraryStore(root:base.appendingPathComponent("protected-phone"))
         await protectedStore.openUSB(usb)
         precondition(protectedStore.error != nil && protectedStore.usbName==nil,"Production inspector must reject a local folder")

@@ -118,11 +118,8 @@ private struct XMLDocument: FileDocument {
     @Published var exportName = "Playlist"
     @Published var skippedTracks = 0
     @Published var confirmPartialExport = false
-    @Published var sort: Sort = .original
+    @Published var sort = TrackSort()
 
-    enum Sort: String, CaseIterable {
-        case original = "Playlist order", title = "Title", artist = "Artist", bpm = "BPM", key = "Key"
-    }
 }
 
 struct WorkspaceView: View {
@@ -132,6 +129,7 @@ struct WorkspaceView: View {
     @FocusState private var searchFocused:Bool
     @State private var reordering = false
     @State private var lastHoldEnd: TimeInterval = 0
+    @AppStorage("library.lastCollection") private var lastCollection=""
     @State private var practiceMode=false
     @State private var pendingReorder:UUID?
 
@@ -172,22 +170,19 @@ struct WorkspaceView: View {
     private var collection: [Track] {
         playlist.map { store.library.tracks(in: $0) } ?? store.library.tracks
     }
+    private var browserPlace:BrowserPlace {
+        BrowserPlace(owner:"export",collection:playlist?.id.uuidString ?? "all")
+    }
     private var visible: [Track] {
         let tracks = collection.filter { $0.matches(ui.search) }
-        switch ui.sort {
-        case .original: return tracks
-        case .title: return tracks.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        case .artist: return tracks.sorted { $0.artist.localizedStandardCompare($1.artist) == .orderedAscending }
-        case .bpm: return tracks.sorted { ($0.bpm ?? .infinity) < ($1.bpm ?? .infinity) }
-        case .key: return tracks.sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
-        }
+        return ui.sort.apply(tracks)
     }
 
     var body: some View {
         NavigationStack {
                 VStack(spacing: 0) {
                     header
-                    if practiceMode { ContentUnavailableView("Practice",systemImage:"headphones",description:Text("Coming soon")) }
+                    if practiceMode { PracticeView { practiceMode = false } }
                     else if !ui.search.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && playlist == nil { librarySearchResults }
                     else if ui.destination == .playlists || ui.destination == nil { playlistBrowser }
                     else if visible.isEmpty {
@@ -208,31 +203,17 @@ struct WorkspaceView: View {
                     } else { tracksList }
                 }
                 // Reserve list space without raising the overlay's own bottom safe area.
-                .padding(.bottom, player.track != nil ? 150 : 0)
+                .padding(.bottom, !practiceMode && player.track != nil ? 150 : 0)
                 .simultaneousGesture(TapGesture().onEnded { searchFocused=false })
                 .background(Theme.bg)
                 .navigationTitle(ui.destination == .playlists ? "Library" : (playlist?.name ?? "All Tracks"))
                 .navigationBarTitleDisplayMode(.inline)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if !practiceMode {
-                    HStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("Playlists, tracks, artists, BPM, key", text: $ui.search)
-                            .focused($searchFocused)
-                            .onSubmit { searchFocused=false }
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .submitLabel(.search).accessibilityLabel("Search tracks, artists, BPM, key")
-                        if !ui.search.isEmpty {
-                            Button { ui.search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                                .accessibilityLabel("Clear search")
-                        }
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 11)
-                    .background(.regularMaterial, in: Capsule())
-                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    LibrarySearchField(query:$ui.search,focused:$searchFocused)
                     }
                 }
-                .toolbar(ui.trackEditor == nil ? .visible : .hidden, for: .navigationBar)
+                .toolbar(!practiceMode && ui.trackEditor == nil ? .visible : .hidden, for: .navigationBar)
                 .navigationBarBackButtonHidden(true)
                 .toolbar {
                     ToolbarItem(placement:.topBarLeading) {
@@ -243,7 +224,7 @@ struct WorkspaceView: View {
                             if playlist == nil && ui.destination != .library {
                             Menu {
                                 Button("Export",systemImage:"externaldrive") { practiceMode=false }
-                                Button("Practice",systemImage:"headphones") { practiceMode=true }
+                                Button("Practice",systemImage:"headphones") { player.stop(); practiceMode=true }
                             } label: { HStack(spacing:4) { Text(practiceMode ? "Practice" : "Export");Image(systemName:"chevron.down").font(.caption2) }.font(.subheadline) }
                             }
                         }
@@ -273,7 +254,7 @@ struct WorkspaceView: View {
         }
         .overlay {
             GeometryReader { geometry in
-                if let current=ui.trackEditor ?? player.track {
+                if !practiceMode, let current=ui.trackEditor ?? player.track {
                     let track=store.library.tracks.first { $0.id==current.id } ?? current
                     ExpandingTrackCard(track:track,availableHeight:geometry.size.height,topEdge:geometry.frame(in:.global).minY,expanded:Binding(
                         get:{ ui.trackEditor != nil },
@@ -294,8 +275,26 @@ struct WorkspaceView: View {
             Button("Choose folder") { ui.folderOptions = true }
             Button("Cancel",role: .cancel) {}
         }
-        .onChange(of:practiceMode,initial:true) { _,practice in AppOrientation.update(practice:practice) }
-        .onChange(of: ui.destination) { _, _ in ui.search = ""; ui.sort = .original; reordering = pendingReorder != nil && playlist?.id == pendingReorder;pendingReorder=nil; clearSelection() }
+        .onChange(of:practiceMode,initial:true) { _,practice in
+            AppOrientation.update(practice:practice)
+            if !practice {
+                if lastCollection=="all" { ui.destination = .library }
+                else if let id=UUID(uuidString:lastCollection), store.library.playlists.contains(where:{ $0.id==id }) {
+                    ui.destination = .playlist(id)
+                }
+            }
+        }
+        .onChange(of: ui.destination) { _, destination in
+            if case .playlist(let id) = destination { lastCollection=id.uuidString }
+            if destination == .library { lastCollection="all" }
+            ui.search = ""
+            ui.sort = pendingReorder == nil ? browserPlace.sort() : TrackSort()
+            reordering = pendingReorder != nil && playlist?.id == pendingReorder
+            pendingReorder=nil; clearSelection()
+        }
+        .onChange(of:ui.sort) { _, sort in
+            if !reordering { browserPlace.save(sort) }
+        }
         .fileImporter(isPresented: $ui.importOpen, allowedContentTypes: ui.openingUSB || ui.openingMusicFolder ? [.folder] : (ui.attachTrackID == nil && store.usbName == nil && playlist == nil ? [.audio, .xml] : [.audio]), allowsMultipleSelection: !ui.openingUSB && !ui.openingMusicFolder && ui.attachTrackID == nil) { result in
             switch result {
             case .success(let urls):
@@ -448,7 +447,7 @@ struct WorkspaceView: View {
     private var librarySearchResults:some View {
         let query=ui.search.trimmingCharacters(in:.whitespacesAndNewlines)
         let playlists=store.library.playlists.filter { $0.name.localizedStandardContains(query) }
-        let tracks=store.library.tracks.filter { $0.matches(query) }
+        let tracks=ui.sort.apply(store.library.tracks.filter { $0.matches(query) })
         return List {
             if !playlists.isEmpty {
                 Section("Playlists") {
@@ -466,21 +465,16 @@ struct WorkspaceView: View {
                 }
             }
             if !tracks.isEmpty {
-                Section("Tracks") {
+                Section {
                     ForEach(tracks) { track in
                         Button { searchFocused=false;ui.trackEditor=track } label: {
-                            HStack(spacing:12) {
-                                TrackArtwork(url:store.audioURL(track),size:44)
-                                VStack(alignment:.leading,spacing:4) {
-                                    Text(track.title).font(.subheadline.weight(.medium)).lineLimit(1)
-                                    Text(track.artist.isEmpty ? "Unknown artist" : track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                Spacer()
-                                Image(systemName:"chevron.right").font(.caption)
-                            }.frame(minHeight:52).contentShape(Rectangle()).foregroundStyle(.primary)
+                            HStack(spacing:8) {
+                                TrackArtwork(url:store.audioURL(track),size:44).frame(width:50,height:52)
+                                LibraryTrackDetails(track:track)
+                            }.contentShape(Rectangle()).foregroundStyle(.primary)
                         }.buttonStyle(.plain).contextMenu { trackActions(track) }
                     }
-                }
+                } header: { TrackSortHeader(sort:$ui.sort) }
             }
             if playlists.isEmpty && tracks.isEmpty { Text("No matching playlists or tracks").foregroundStyle(.secondary) }
         }.listStyle(.plain).scrollContentBackground(.hidden).scrollDismissesKeyboard(.interactively)
@@ -498,13 +492,7 @@ struct WorkspaceView: View {
             Section {
                 ForEach(playlists) { item in
                     Button { ui.destination = .playlist(item.id) } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "music.note.list").foregroundStyle(Theme.accent)
-                            Text(item.name).foregroundStyle(.primary)
-                            Spacer()
-                            Text("\(item.trackIDs.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        }.frame(minHeight: 44).contentShape(Rectangle())
+                        LibraryPlaylistRow(item:item)
                     }
                     .buttonStyle(.plain)
                     .swipeActions(edge: .trailing,allowsFullSwipe: false) { Button("Delete",systemImage: "trash",role: .destructive) { ui.deleteCandidate = item } }
@@ -538,10 +526,11 @@ struct WorkspaceView: View {
         return minutes >= 60 ? "\(minutes / 60)h \(minutes % 60)m" : "\(minutes)m"
     }
     private var tracksList: some View {
-        List {
+        let rows=visible
+        return List {
             Section {
-            ForEach(Array(visible.enumerated()), id: \.offset) { index, track in
-                trackRow(index: index, track: track)
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, track in
+                trackRow(index: index, track: track).rememberRow(track.id)
             }
             .onMove { offsets, destination in
                 guard canReorderTracks, let id = playlist?.id else { return }
@@ -549,14 +538,11 @@ struct WorkspaceView: View {
             }
             .moveDisabled(!canReorderTracks || !reordering)
             } header: {
-                HStack(spacing: 8) {
-                    Text("TRACK / ARTIST").frame(maxWidth: .infinity, alignment: .leading)
-                    Text("BPM").frame(width: 48, alignment: .trailing)
-                    Text("KEY").frame(width: 36)
-                }.font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                TrackSortHeader(sort:$ui.sort).disabled(reordering)
             }
         }
         .listStyle(.plain)
+        .rememberList(ui.search.isEmpty && !reordering ? browserPlace:nil,tracks:rows)
         .environment(\.editMode, .constant(reordering ? .active : .inactive))
         .scrollContentBackground(.hidden)
         .safeAreaInset(edge: .top, spacing: 0) { if ui.selectionMode { Color.clear.frame(height: 58) } }
@@ -586,21 +572,7 @@ struct WorkspaceView: View {
                     }.buttonStyle(.borderless)
                         .accessibilityLabel(player.track?.id == track.id && player.playing ? "Pause " + track.title : "Play " + track.title)
                     Button { handleTrackTap(track, thumbnail: false) } label: {
-                    HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(track.title).font(.subheadline.weight(.medium)).lineLimit(1)
-                        Text(track.artist.isEmpty ? "Unknown artist" : track.artist).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                    VStack(alignment: .trailing, spacing: 4) {
-                        Text((track.estimatedBPM ? "≈" : "") + track.bpmLabel).font(.caption.weight(.semibold).monospacedDigit())
-                        Text(track.durationLabel).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                    }.frame(width: 48, alignment: .trailing)
-                    Text(track.preparationKey.isEmpty ? "—" : track.preparationKey.replacingOccurrences(of: " major", with: "").replacingOccurrences(of: " minor", with: "m"))
-                        .font(.caption.weight(.bold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
-                        .foregroundStyle(track.preparationKey.isEmpty ? Color.secondary : Color.black)
-                        .frame(width: 36, height: 24)
-                        .background(track.preparationKey.isEmpty ? Color.gray.opacity(0.15) : Theme.accent, in: RoundedRectangle(cornerRadius: 4))
-                    }.frame(maxWidth: .infinity, minHeight: 52).contentShape(Rectangle())
+                    LibraryTrackDetails(track:track)
                     }.buttonStyle(.borderless).foregroundStyle(.primary)
 
                 }
@@ -683,7 +655,7 @@ struct WorkspaceView: View {
     private func clearSelection() { ui.selectionMode = false; ui.selectedTrackIDs = [] }
     private func selectTrack(_ track: Track) { ui.selectionMode = true; ui.selectedTrackIDs.insert(track.id) }
 
-    private var canReorderTracks: Bool { playlist != nil && ui.search.isEmpty && ui.sort == .original && !ui.selectionMode }
+    private var canReorderTracks: Bool { playlist != nil && ui.search.isEmpty && ui.sort == TrackSort() && !ui.selectionMode }
 
     private func moveTrack(_ index: Int, by step: Int) {
         guard canReorderTracks, let playlistID = playlist?.id,
@@ -879,6 +851,47 @@ struct USBSyncManagerView: View {
                     }
                     Text(store.usbName == nil ? "Select the USB drive itself under Locations. Local, cloud and network storage are not accepted." : (store.usbUsesOneLibrary ? "OneLibrary catalog" : (store.usbAudioOnly ? "Audio/preparation USB" : "Legacy DeviceSQL catalog")))
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if store.recoveryPending {
+                    Section("Interrupted sync") {
+                        NavigationLink("Review recovery") { LibraryToUSBSyncView() }
+                        Text("Review the outstanding files before resuming. The original prepared export is required.").font(.caption)
+                    }
+                }
+                if !store.ratingConflicts.isEmpty {
+                    Section("Choose ratings to keep") {
+                        ForEach(store.ratingConflicts) { conflict in
+                            VStack(alignment: .leading) {
+                                Text(conflict.title).font(.headline)
+                                Text("Phone \(conflict.phone) · OneLibrary \(conflict.plus)" + (conflict.legacy.map { " · Legacy " + String($0) } ?? "")).font(.caption)
+                                HStack {
+                                    ForEach(conflict.choices, id: \.self) { rating in
+                                        Button(rating == 0 ? "Clear stars" : "Keep \(rating) ★") {
+                                            Task { await store.chooseRating(rating, conflict: conflict) }
+                                        }.buttonStyle(.bordered)
+                                    }
+                                }
+                            }
+                        }
+                    }.disabled(store.usbOperationActive)
+                }
+                if !store.playerHistory.isEmpty {
+                    Section("Player activity") {
+                        NavigationLink("Play history (\(store.playerHistory.count))") {
+                            List(store.playerHistory.reversed()) { session in
+                                NavigationLink {
+                                    List(session.plays.indices, id: \.self) { i in
+                                        Text("\(i + 1). " + session.plays[i].title)
+                                    }.navigationTitle(session.name)
+                                } label: {
+                                    VStack(alignment: .leading) {
+                                        Text(session.name)
+                                        Text("\(session.plays.count) plays · First seen " + session.observed.formatted()).font(.caption)
+                                    }
+                                }
+                            }.navigationTitle("Play history")
+                        }
+                    }
                 }
                 Section("Sync direction") {
                     NavigationLink { USBToLibrarySyncView() } label: {
@@ -1213,6 +1226,7 @@ private struct LibraryToUSBSyncView: View {
     @State private var selectingData=false
     @State private var choosingUSB=false
     @State private var working=false
+    @State private var preview: USBReview?
     private var count:Int { profile.selectedTrackIDs(in:store.library).count }
     private var busy:Bool { working || store.usbOperationActive }
     private var dataCount:Int {
@@ -1253,9 +1267,21 @@ private struct LibraryToUSBSyncView: View {
         .buttonStyle(.plain)
         .navigationTitle("Library → USB").navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement:.topBarTrailing) {
-            Button("Sync") { Task { await sync() } }.fontWeight(.semibold).disabled(busy || count==0)
+            Button(store.recoveryPending ? "Review recovery" : "Preview") { Task { await sync() } }
+                .fontWeight(.semibold).disabled(busy || (!store.recoveryPending && count==0))
         } }
         .disabled(busy)
+        .sheet(item: $preview) { review in
+            USBReviewSheet(review: review) {
+                preview = nil
+                working = true
+                Task {
+                    defer { working = false }
+                    await store.confirmUSB(review, profile: profile)
+                    if store.error == nil { store.notice = "USB sync complete."; onCompleted?() }
+                }
+            }
+        }
         .navigationDestination(isPresented:$selectingPlaylists) { USBSyncPlaylistSelection(profile:$profile) }
         .navigationDestination(isPresented:$selectingData) { USBSyncDataSelection(profile:$profile) }
         .task {
@@ -1285,24 +1311,16 @@ private struct LibraryToUSBSyncView: View {
         do {
             let original=try await store.inspectUSBRoot(usb)
             guard !original.readOnly else { store.error="The USB is read-only.";return }
+            if USBReview.hasJournal(usb) {
+                preview = try await store.reviewUSB(profile, identity: original.identity)
+                return
+            }
             if await store.refreshUSBForOutboundSync(profile,expectedIdentity:original.identity) {
-                onCompleted?();return
+                store.notice = "Already up to date. No files to write."; onCompleted?();return
             }
             guard store.isUSBPaired,store.connectedUSBIdentity==original.identity,store.error==nil,store.usbSyncOffer==nil else { return }
             guard await store.prepareCurrentExport(profile) else { return }
-            let (drive,action)=try await store.syncDestination(usb,expectedIdentity:original.identity)
-            switch action {
-            case .writeEmpty,.resume:
-                await store.publishExperimentalExport(to:drive.url,confirmedIdentity:drive.identity)
-                if store.error==nil { onCompleted?() }
-            case .update:
-                await store.publishExperimentalExport(to:drive.url,updateExisting:true,confirmedIdentity:drive.identity)
-                if store.error==nil { onCompleted?() }
-            case .replace:
-                guard store.isUSBPaired else { return }
-                await store.publishExperimentalExport(to:drive.url,replaceExisting:true,confirmedIdentity:drive.identity)
-                if store.error==nil { onCompleted?() }
-            }
+            preview = try await store.reviewUSB(profile, identity: original.identity)
         } catch { store.error="Could not sync USB: "+error.localizedDescription }
     }
 }
@@ -1413,7 +1431,7 @@ struct TrackEditor: View {
     private func returnToCue() {
         guard canRecordCue else { return }
         TransportHaptics.button()
-        if let cue=CuePoint.primary(in:ui.track.cues ?? []) {
+        if player.playing, let cue=CuePoint.primary(in:ui.track.cues ?? []) {
             player.pause();player.seek(cue.seconds)
         } else {
             ui.track.cues=CuePoint.settingPrimary(ui.track.cues ?? [],seconds:player.position)
@@ -1730,6 +1748,11 @@ struct TrackEditor: View {
 
 
 enum TrackTime {
+    static func precise(_ seconds:Double) -> String {
+        guard seconds.isFinite, seconds>=0, seconds<1e9 else { return "—" }
+        let ms=Int((seconds*1000).rounded())
+        return String(format:"%d:%02d.%03d",ms/60000,(ms/1000)%60,ms%1000)
+    }
     static func label(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return "—" }
         return String(format: "%d:%02d",Int(seconds)/60,Int(seconds)%60)
@@ -1876,6 +1899,255 @@ private struct LibraryStorageView:View {
             UIApplication.shared.isIdleTimerDisabled=true
         } else if let restore=previous {
             UIApplication.shared.isIdleTimerDisabled=restore;previous=nil
+        }
+    }
+}
+
+private struct USBReviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let review: USBReview
+    let confirm: () -> Void
+    private func size(_ value: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
+    private var insufficient: Bool {
+        guard let free = review.available, let required = review.required else { return false }
+        return free < required
+    }
+    @ViewBuilder private func details(_ title: String, _ lines: [String]) -> some View {
+        if lines.isEmpty { LabeledContent(title, value: "0") }
+        else {
+            NavigationLink {
+                List(lines.indices, id: \.self) { index in Text(lines[index]).font(.callout) }.navigationTitle(title)
+            } label: { LabeledContent(title, value: String(lines.count)) }
+        }
+    }
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(review.drive) {
+                    Text(review.message)
+                    if review.mode != .recovery {
+                        details("New tracks", review.added)
+                        details("Updated tracks", review.updated)
+                        LabeledContent("Unchanged tracks", value: String(review.unchanged))
+                        details("Playlist changes", review.playlists)
+                    }
+                }
+                Section("Files") {
+                    details("To write", review.writes)
+                    details("To remove", review.removals)
+                    LabeledContent("Reused", value: String(review.reused))
+                    LabeledContent("Write payload", value: size(review.payload))
+                }
+                Section("USB storage") {
+                    LabeledContent("Format", value: review.format?.uppercased() ?? "Unknown")
+                    LabeledContent("Free", value: review.available.map(size) ?? "Unknown")
+                    if let required = review.required { LabeledContent("Estimated peak space", value: size(required)) }
+                    if insufficient { Text("Not enough free space for this sync and its recovery copies.").foregroundStyle(.red) }
+                    if review.format == nil { Text("The provider did not report a recognized format. The FAT file limit could not be checked.").font(.caption) }
+                    if !review.warnings.isEmpty { details("Export warnings", review.warnings) }
+                }
+            }
+            .navigationTitle(review.mode == .recovery ? "Recovery preview" : "Sync preview")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(review.mode == .recovery ? "Resume" : "Sync", action: confirm).disabled(insufficient)
+                }
+            }
+        }
+    }
+}
+
+
+struct LibrarySearchField:View {
+    @Binding var query:String
+    let focused:FocusState<Bool>.Binding
+    var body:some View {
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("Playlists, tracks, artists, BPM, key", text: $query)
+                            .focused(focused)
+                            .onSubmit { focused.wrappedValue=false }
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .submitLabel(.search).accessibilityLabel("Search tracks, artists, BPM, key")
+                        if !query.isEmpty {
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                                .accessibilityLabel("Clear search")
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 11)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+    }
+}
+
+struct LibraryTrackDetails:View {
+    let track:Track
+    var compatible:Bool?=nil
+    var played=false
+    private var badge:Color {
+        if track.preparationKey.isEmpty { return .gray.opacity(0.15) }
+        guard let compatible else { return Theme.accent }
+        return compatible ? .green : Color(white:0.72)
+    }
+    var body:some View {
+                    HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(track.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                        Text(track.artist.isEmpty ? "Unknown artist" : track.artist).font(.caption2).foregroundStyle(played ? Color.green : Color.secondary).lineLimit(1)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Text((track.estimatedBPM ? "≈" : "") + track.bpmLabel).font(.caption.weight(.semibold).monospacedDigit())
+                        Text(track.durationLabel).font(.caption2.monospacedDigit()).foregroundStyle(played ? Color.green : Color.secondary)
+                    }.frame(width: 48, alignment: .trailing)
+                    Text(track.preparationKey.isEmpty ? "—" : track.preparationKey.replacingOccurrences(of: " major", with: "").replacingOccurrences(of: " minor", with: "m"))
+                        .font(.caption.weight(.bold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
+                        .foregroundStyle(track.preparationKey.isEmpty ? Color.secondary : Color.black)
+                        .frame(width: 36, height: 24)
+                        .background(track.preparationKey.isEmpty ? Color.gray.opacity(0.15) : badge, in: RoundedRectangle(cornerRadius: 4))
+                    }.foregroundStyle(played ? Color.green : Color.primary)
+                    .frame(maxWidth: .infinity, minHeight: 52).contentShape(Rectangle())
+    }
+}
+
+struct LibraryPlaylistRow:View {
+    let item:Playlist
+    var body:some View {
+                        HStack(spacing: 12) {
+                            Image(systemName: "music.note.list").foregroundStyle(Theme.accent)
+                            Text(item.name).foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(item.trackIDs.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        }.frame(minHeight: 44).contentShape(Rectangle())
+    }
+}
+
+struct TrackSort: Equatable, Codable {
+    enum Column: String, CaseIterable, Codable { case order="Order", title="Title", bpm="BPM", key="Key" }
+    var column:Column = .order
+    var descending=false
+
+    mutating func select(_ field:Column) {
+        descending = column == field && !descending
+        column=field
+    }
+
+    func apply(_ tracks:[Track]) -> [Track] {
+        if column == .order { return descending ? Array(tracks.reversed()) : tracks }
+        let direction:ComparisonResult = descending ? .orderedDescending : .orderedAscending
+        return tracks.sorted { a,b in
+            switch column {
+            case .order: return false
+            case .title: return a.title.localizedStandardCompare(b.title)==direction
+            case .bpm:
+                guard let x=a.preparationBPM else { return false }
+                guard let y=b.preparationBPM else { return true }
+                return descending ? x>y : x<y
+            case .key:
+                let x=a.preparationKey, y=b.preparationKey
+                if x.isEmpty || y.isEmpty { return !x.isEmpty }
+                return x.localizedStandardCompare(y)==direction
+            }
+        }
+    }
+}
+
+struct TrackSortHeader:View {
+    @Binding var sort:TrackSort
+    var ranked=false
+    var body:some View {
+        HStack(spacing:8) {
+            column(.order).frame(width:50)
+            column(.title).frame(maxWidth:.infinity,alignment:.leading)
+            column(.bpm).frame(width:48,alignment:.trailing)
+            column(.key).frame(width:36)
+        }.font(.system(size:10,weight:.semibold)).textCase(.uppercase)
+    }
+    private func column(_ field:TrackSort.Column) -> some View {
+        let active = !ranked && sort.column == field
+        return Button {
+            if ranked { sort = TrackSort(column:field) }
+            else { sort.select(field) }
+        } label: {
+            HStack(spacing:2) {
+                Text(field.rawValue)
+                if active { Image(systemName:sort.descending ? "chevron.down":"chevron.up").font(.system(size:8,weight:.bold)) }
+            }.lineLimit(1).minimumScaleFactor(0.75).frame(minHeight:30).contentShape(Rectangle())
+        }.buttonStyle(.plain).foregroundStyle(active ? Theme.accent : Color.secondary)
+        .accessibilityValue(active ? (sort.descending ? "Descending":"Ascending") : "Unsorted")
+    }
+}
+
+struct BrowserPlace:Equatable {
+    let owner:String
+    let collection:String
+    private var key:String { "browser.\(owner).\(collection)" }
+    static func deck(_ i:Int,collection:String) -> Self { Self(owner:"deck\(i)",collection:collection) }
+
+    func sort(in defaults:UserDefaults = .standard) -> TrackSort {
+        guard let data=defaults.data(forKey:key+".sort") else { return TrackSort() }
+        return (try? JSONDecoder().decode(TrackSort.self,from:data)) ?? TrackSort()
+    }
+    func save(_ sort:TrackSort,in defaults:UserDefaults = .standard) {
+        defaults.set(try? JSONEncoder().encode(sort),forKey:key+".sort")
+    }
+    func position(in defaults:UserDefaults = .standard) -> UUID? {
+        defaults.string(forKey:key+".top").flatMap(UUID.init(uuidString:))
+    }
+    func saveTop(_ id:UUID?,in defaults:UserDefaults = .standard) {
+        defaults.set(id?.uuidString,forKey:key+".top")
+    }
+}
+
+// Keep a track identity so inserts and removals above it don't move the bookmark.
+private struct TopTrack:PreferenceKey {
+    static let defaultValue:UUID?=nil
+    static func reduce(value:inout UUID?,nextValue:()->UUID?) {
+        if value==nil { value=nextValue() }
+    }
+}
+
+extension View {
+    func rememberRow(_ id:UUID) -> some View {
+        background {
+            GeometryReader { geometry in
+                let frame=geometry.frame(in:.named("trackViewport"))
+                // First row with its center below the pinned column header.
+                Color.clear.preference(key:TopTrack.self,value:frame.midY>50 ? id:nil)
+            }
+        }
+    }
+
+    func rememberList(_ place:BrowserPlace?,tracks:[Track]) -> some View {
+        modifier(TrackPosition(place:place,tracks:tracks))
+    }
+}
+
+private struct TrackPosition:ViewModifier {
+    let place:BrowserPlace?
+    let tracks:[Track]
+    @State private var ready:BrowserPlace?
+    func body(content:Content) -> some View {
+        ScrollViewReader { reader in
+            content.coordinateSpace(name:"trackViewport")
+                .task(id:place) {
+                    ready=nil
+                    guard let place else { return }
+                    if let id=place.position(), let index=tracks.firstIndex(where:{ $0.id==id }) {
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        reader.scrollTo(index,anchor:.top)
+                    }
+                    await Task.yield()
+                    if !Task.isCancelled { ready=place }
+                }
+                .onPreferenceChange(TopTrack.self) { top in
+                    if let top, let place, ready==place { place.saveTop(top) }
+                }
         }
     }
 }

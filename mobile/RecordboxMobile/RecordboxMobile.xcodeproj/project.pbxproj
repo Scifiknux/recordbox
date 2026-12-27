@@ -7,6 +7,12 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        AABC00000000000000000001 /* LegacyDeviceLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = AABC00000000000000000002 /* LegacyDeviceLibrary.swift */; };
+        ACD300000000000000000001 /* PracticeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD300000000000000000002 /* PracticeView.swift */; };
+        ACD400000000000000000001 /* PracticeHardware.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD400000000000000000002 /* PracticeHardware.swift */; };
+        ACD200000000000000000001 /* PracticeSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD200000000000000000002 /* PracticeSession.swift */; };
+        ACD100000000000000000001 /* PracticeAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD100000000000000000002 /* PracticeAudio.swift */; };
+        ACD000000000000000000001 /* PracticeDSP.c in Sources */ = {isa = PBXBuildFile; fileRef = ACD000000000000000000002 /* PracticeDSP.c */; settings = {COMPILER_FLAGS = "-O2"; }; };
 		00000000000000000000006E /* CollectionXML.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000000A /* CollectionXML.swift */; };
 		00000000000000000000006F /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000000B /* LibraryModel.swift */; };
 		000000000000000000000070 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000000C /* LibraryStore.swift */; };
@@ -25,6 +31,12 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+        AABC00000000000000000002 /* LegacyDeviceLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegacyDeviceLibrary.swift; sourceTree = "<group>"; };
+        ACD300000000000000000002 /* PracticeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PracticeView.swift; sourceTree = "<group>"; };
+        ACD400000000000000000002 /* PracticeHardware.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PracticeHardware.swift; sourceTree = "<group>"; };
+        ACD200000000000000000002 /* PracticeSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PracticeSession.swift; sourceTree = "<group>"; };
+        ACD100000000000000000002 /* PracticeAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PracticeAudio.swift; sourceTree = "<group>"; };
+        ACD000000000000000000002 /* PracticeDSP.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PracticeDSP.c; sourceTree = "<group>"; };
 		000000000000000000000002 /* RecordboxMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = RecordboxMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		00000000000000000000000A /* CollectionXML.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionXML.swift; sourceTree = "<group>"; };
 		00000000000000000000000B /* LibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
@@ -88,6 +100,12 @@
 				00000000000000000000000F /* DesktopSyncClient.swift */,
 				000000000000000000000010 /* DesktopSyncView.swift */,
 				000000000000000000000011 /* DeviceLibrary.swift */,
+                AABC00000000000000000002 /* LegacyDeviceLibrary.swift */,
+                ACD300000000000000000002 /* PracticeView.swift */,
+                ACD400000000000000000002 /* PracticeHardware.swift */,
+                ACD200000000000000000002 /* PracticeSession.swift */,
+                ACD100000000000000000002 /* PracticeAudio.swift */,
+                ACD000000000000000000002 /* PracticeDSP.c */,
 				90179EF730D11D62004C3994 /* AudioAnalysis.swift */,
 				90179EF930D11F39004C3994 /* FolderImport.swift */,
 				90179EFB30D120EE004C3994 /* MusicFolderPicker.swift */,
@@ -186,6 +204,12 @@
 				90179EFA30D11F39004C3994 /* FolderImport.swift in Sources */,
 				9017A19A30D1F09E004C3994 /* WaveformData.swift in Sources */,
 				000000000000000000000075 /* DeviceLibrary.swift in Sources */,
+                AABC00000000000000000001 /* LegacyDeviceLibrary.swift in Sources */,
+                ACD300000000000000000001 /* PracticeView.swift in Sources */,
+                ACD400000000000000000001 /* PracticeHardware.swift in Sources */,
+                ACD200000000000000000001 /* PracticeSession.swift in Sources */,
+                ACD100000000000000000001 /* PracticeAudio.swift in Sources */,
+                ACD000000000000000000001 /* PracticeDSP.c in Sources */,
 				9017A19E30D1F0FA004C3994 /* AudioImport.swift in Sources */,
 				9017A1A030D1F231004C3994 /* TrackArtwork.swift in Sources */,
 			);
@@ -234,6 +258,7 @@
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_OBJC_BRIDGING_HEADER = "Sources/PracticeDSP.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -266,6 +291,7 @@
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_OBJC_BRIDGING_HEADER = "Sources/PracticeDSP.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};

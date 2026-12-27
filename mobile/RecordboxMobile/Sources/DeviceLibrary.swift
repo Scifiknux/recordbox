@@ -175,7 +175,7 @@ enum DeviceLibrary {
               data.count >= pageSize, data.count % pageSize == 0,
               tableCount > 0, tableCount <= (pageSize - 28) / 16 else { throw Failure.invalid }
         let pageCount = data.count / pageSize
-        let supported: Set<Int> = [0, 1, 2, 3, 5, 7, 8]
+        let supported: Set<Int> = [0, 1, 2, 3, 5, 7, 8, 11, 12]
         var tables: [Int: [Row]] = [:]
         for table in 0..<tableCount {
             let pointer = 28 + table * 16
@@ -248,7 +248,7 @@ enum DeviceLibrary {
                               rating: min(5, try row.n(0x59, 1)),
                               notes: try row.trackString(16),
                               sourceTrackID: String(id), usbRelativePath: path,
-                              analysisRelativePath: try row.trackString(14))
+                              analysisRelativePath: try row.trackString(14), playCount:try row.n(0x4e,2))
             tracks.append(track)
             ids[id] = track.id
         }
@@ -280,7 +280,21 @@ enum DeviceLibrary {
             let order = (entries[node.id] ?? []).sorted { $0.0 < $1.0 }.map(\.1)
             return Playlist(name: path.joined(separator: " / "), trackIDs: order)
         }
-        return Library(tracks: tracks, playlists: playlists)
+        var library = Library(tracks: tracks, playlists: playlists)
+        if let lists = tables[11], !lists.isEmpty {
+            let byID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, PlayerSession.Play($0)) })
+            var history = [Int:[(Int,PlayerSession.Play)]]()
+            for row in tables[12] ?? [] {
+                if let id = ids[try row.n(0)], let play = byID[id] {
+                    history[try row.n(4), default: []].append((try row.n(8), play))
+                }
+            }
+            library.playerSessions = try lists.map { row in
+                let plays = (history[try row.n(0)] ?? []).sorted { $0.0 < $1.0 }.map(\.1)
+                return PlayerSession(name: try row.s(4), plays: plays)
+            }
+        }
+        return library
     }
 }
 
@@ -620,6 +634,25 @@ enum OneLibrary {
                 guard parts.count < 64 else { throw Failure.invalid }; parts.insert(name, at: 0); parent = parents[parent] ?? 0
             }
             library.playlists.append(Playlist(id: playlistIDs[id]!, transferIdentity: "onelibrary:" + origin + ":" + String(id), name: parts.joined(separator: " / "), trackIDs: memberships[id] ?? []))
+        }
+        var historyTables = 0
+        try rows("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('history','history_content')") {
+            historyTables = Int(sqlite3_column_int($0, 0))
+        }
+        if historyTables == 2 {
+            var sessions = [PlayerSession]()
+            var lastID: Int64?
+            let byID = Dictionary(uniqueKeysWithValues: library.tracks.map { ($0.id, PlayerSession.Play($0)) })
+            try rows("SELECT h.history_id,h.name,p.content_id FROM history h JOIN history_content p ON p.history_id=h.history_id ORDER BY h.history_id,p.sequenceNo") { row in
+                guard let uuid = ids[sqlite3_column_int64(row, 2)], let play = byID[uuid] else { return }
+                let id = sqlite3_column_int64(row, 0)
+                if lastID != id {
+                    sessions.append(PlayerSession(name: text(row, 1), plays: []))
+                    lastID = id
+                }
+                sessions[sessions.count - 1].plays.append(play)
+            }
+            if !sessions.isEmpty { library.playerSessions = sessions }
         }
         return library
     }

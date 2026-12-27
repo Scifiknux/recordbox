@@ -90,3 +90,44 @@ and comparison receipt all retained their 03:48:12 modification times. A fresh
 volume-info timestamp proves the drive actually reopened rather than remaining
 disconnected. There was no new publication. Final phone counts were 1,548 tracks
 and 34 playlists. No physical power-loss or new CDJ/XDJ load test was induced.
+
+## Check a device run
+
+Rename a selected playlist without changing the music selection and sync a
+paired drive. From this directory, run the following against the phone's
+freshly updated report, substituting its local path.
+
+```sh
+python3 Tools/check_playlist_sync.py /path/to/last-usb-diff.json
+python3 -m unittest test_playlist_sync_budget
+```
+
+The budget allows one or both catalogs and removal of stale SQLite WAL/SHM
+sidecars. Any reported media write or removal fails. For repeat runs on the
+same fixture, add `--max-bytes N` using a measured catalog payload ceiling.
+Check the report timestamp first. A no-op can leave an earlier report in place.
+Counts describe the planned file delta, including work resumed after interruption.
+They cannot measure physical I/O, staging cost, or player compatibility.
+
+## Preview and player activity regression tests
+
+On an Apple Silicon Mac with one booted iOS simulator, run from the repository root.
+
+```bash
+work=$(mktemp -d)
+for test in USBIncrementalSyncTests USBInboundSyncTests USBPlayerActivityTests; do
+  xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator \
+    -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+    mobile/RecordboxMobile/Sources/{LibraryModel,LibrarySync,DeviceLibrary,LegacyDeviceLibrary,AudioAnalysis,AudioImport,WaveformData,LibraryStore,FolderImport,CollectionXML}.swift \
+    "mobile/Tests/$test.swift" -o "$work/$test" || break
+  xcrun simctl spawn booted "$work/$test" "$PWD/mobile/Tests/Fixtures/writer-16bit.flac" || break
+done
+```
+
+These use temporary folders and injected drive identities. The incremental
+suite checks read-only previews and interrupted resume after external edits.
+Player activity tests simulate ratings and histories in both formats, exercise
+explicit conflict resolution, and check the FAT boundary with synthetic sizes.
+Real provider filesystem reporting, free space and player behavior need a
+disposable external drive. Verify that cancel leaves the USB untouched and
+test with metadata import both enabled and disabled.

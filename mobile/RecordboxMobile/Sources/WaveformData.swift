@@ -60,14 +60,14 @@ final class PlaybackClock: @unchecked Sendable {
 enum AudioWaveform {
     /// 100 envelopes/second, bounded to about 16 MB for the highest-detail level.
     /// Independent channel filtering preserves the color of opposite-phase stereo.
-    static func read(_ url: URL) throws -> [WaveformBin] {
+    static func read(_ url: URL, forExport: Bool = false) throws -> [WaveformBin] {
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         let format = file.processingFormat
         guard file.length > 0, format.sampleRate.isFinite, format.sampleRate >= 8000,
               format.channelCount > 0, format.channelCount <= 8,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192) else { return [] }
         let sampleRate = format.sampleRate
-        let count = max(1, Int(min(1_048_576, ceil(Double(file.length) / sampleRate * 100))))
+        let count = max(1, Int(min(1_048_576, ceil(Double(file.length) / sampleRate * (forExport ? 150 : 100)))))
         var bins = [WaveformBin](repeating: WaveformBin(), count: count)
         func coefficients(_ cutoff: Double, highPass: Bool) -> [Double] {
             let w = 2 * Double.pi * min(cutoff, sampleRate * 0.45) / sampleRate
@@ -116,6 +116,7 @@ enum AudioWaveform {
             }
             offset += Int64(frames)
         }
+        if forExport && offset < file.length { throw CocoaError(.fileReadCorruptFile) }
         let maximum = bins.map(\.peak).max() ?? 0
         guard maximum > 0 else { return bins }
         for i in bins.indices {
@@ -362,7 +363,7 @@ extension AudioWaveform {
 }
 
 
-/// Experimental native OneLibrary/ANLZ export. No desktop/runtime dependency.
+/// Experimental native OneLibrary/DeviceSQL/ANLZ export. No desktop/runtime dependency.
 enum ExperimentalUSBWriter {
     static let schema = """
 CREATE TABLE album(album_id integer primary key, name varchar, artist_id integer, image_id integer, isComplation integer, nameForSearch varchar);
@@ -412,11 +413,18 @@ extension ExperimentalUSBWriter {
         var path: String
         var reason: String
     }
+    struct AnalysisCoverage:Codable,Equatable {
+        var trackID:UUID
+        var title:String
+        var beatGrid:Bool
+        var waveform:Bool
+        var phrase:Bool
+    }
     struct Manifest: Codable, Equatable {
-        var version = 5
+        var version = 6
         var id: String
         var state = "validated-experimental-unverified-hardware"
-        var target = "XDJ-AZ / OneLibrary only"
+        var target = "OneLibrary + legacy Device Library"
         var created: Date
         var tracks: Int
         var playlists: Int
@@ -425,7 +433,18 @@ extension ExperimentalUSBWriter {
         var conversions: [AudioConversion]?
         var playlistOrigins: [PlaylistOrigin]?
         var sourceFingerprint:String?
-        var limitations = ["No legacy export.pdb", "Generated waveforms and beat-one identity require hardware review", "Changed grids omit stale phrase sections", "Edited cues use default colors and no decoder seek hints", "New phrase/vocal analysis is not generated", "My Tags, history and cue color editing are not exported"]
+        var analysisCoverage:[AnalysisCoverage]?
+        var summary:String {
+            var result="\(tracks) tracks · \(playlists) playlists"
+            if let coverage=analysisCoverage {
+                let grids=coverage.filter { !$0.beatGrid }.count,waves=coverage.filter { !$0.waveform }.count,phrases=coverage.filter { !$0.phrase }.count
+                if grids>0 { result+=" · \(grids) without beat grids" }
+                if waves>0 { result+=" · \(waves) without waveforms" }
+                if phrases>0 { result+=" · \(phrases) without phrase analysis" }
+            }
+            return result
+        }
+        var limitations = ["Legacy catalogue does not generate grids, waveforms or phrase analysis", "Generated waveforms and beat-one identity require hardware review", "Changed grids omit stale phrase sections", "Edited cues use default colors and no decoder seek hints", "New phrase/vocal analysis is not generated", "My Tags, history and cue color editing are not exported"]
     }
     enum Failure: LocalizedError {
         case invalid(String)
@@ -674,7 +693,7 @@ extension ExperimentalUSBWriter {
         if originals.contains(where: { $0.isEmpty }) {
             if source.track.useLocalWaveform != true, let name=source.track.hardwareWaveformFile,
                let data=try? Data(contentsOf:WaveformCache.hardwareDirectory.appendingPathComponent(name)),let cached=WaveformCache.decodeHardware(data,fileName:name) { bins=cached }
-            else { bins = try AudioWaveform.read(source.audio) }
+            else { bins = try AudioWaveform.read(source.audio, forExport: true) }
         } else { bins=[] }
         let generated = bins.isEmpty ? ([Data](),[Data](),[Data]()) : try generatedWaves(bins,duration:duration,samples:samples)
         var result = [Data]()
@@ -696,6 +715,11 @@ extension ExperimentalUSBWriter {
                 if i==1 && !list.contains(where: { $0.prefix(4)==Data("PCO2".utf8) }) { list += [try cueList(cues,hot:true,modern:true),try cueList(cues,hot:false,modern:true)] }
                 if i==0 && !list.contains(where: { $0.prefix(4)==Data("PQTZ".utf8) }) { if let pqtz { list.append(pqtz) } }
                 if i==1 && !list.contains(where: { $0.prefix(4)==Data("PQT2".utf8) }) { if let pqt2 { list.append(pqt2) } }
+            }
+            if i == 1, audioPath.lowercased().hasSuffix(".flac"),
+               !list.contains(where: { $0.prefix(4) == Data("PVB2".utf8) }),
+               let index = try flacSeekIndex(source.audio, frames: flacInfo(source.audio).frames) {
+                list.append(index)
             }
             result.append(container(list.filter { !$0.isEmpty }))
         }
@@ -731,7 +755,80 @@ extension ExperimentalUSBWriter {
         }
         func finish() throws { try execute("COMMIT; VACUUM;"); try require(sqlite3_close(db)==SQLITE_OK,"Cannot close staged catalog"); db=nil }
     }
-    struct FLACInfo { var bits: Int; var sampleRate: Int; var channels: Int }
+    /// Core Audio reports byte offsets relative to the first audio packet.
+    /// Emit only an exact index. Estimated offsets are unsafe for player seeks.
+    static func flacSeekIndex(_ url: URL, frames: Int64) throws -> Data? {
+        var handle: AudioFileID?
+        guard frames >= 400, AudioFileOpenURL(url as CFURL, .readPermission, 0, &handle) == noErr,
+              let file = handle else { return nil }
+        defer { AudioFileClose(file) }
+        var packetCount: UInt64 = 0
+        var size = UInt32(MemoryLayout<UInt64>.size)
+        guard AudioFileGetProperty(file, kAudioFilePropertyAudioDataPacketCount, &size, &packetCount) == noErr,
+              packetCount > 0 else { return nil }
+        var tag = section("PVB2", header: 32, body: Data(count: 8000))
+        put(Int(frames), at: 16, width: 8, in: &tag)
+        put(400, at: 24, in: &tag)
+        put(20, at: 28, in: &tag)
+        var lastStart: Int64 = -1, lastOffset: Int64 = -1
+        for i in 0..<400 {
+            try Task.checkCancellation()
+            let target = Int64(i) * (frames / 400)
+            var point = AudioFramePacketTranslation()
+            point.mFrame = target
+            size = UInt32(MemoryLayout<AudioFramePacketTranslation>.size)
+            guard AudioFileGetProperty(file, kAudioFilePropertyFrameToPacket, &size, &point) == noErr,
+                  point.mPacket >= 0, UInt64(point.mPacket) < packetCount else { return nil }
+            let start = target - Int64(point.mFrameOffsetInPacket)
+            var end = frames
+            if UInt64(point.mPacket) + 1 < packetCount {
+                var next = AudioFramePacketTranslation()
+                next.mPacket = point.mPacket + 1
+                size = UInt32(MemoryLayout<AudioFramePacketTranslation>.size)
+                guard AudioFileGetProperty(file, kAudioFilePropertyPacketToFrame, &size, &next) == noErr else { return nil }
+                end = next.mFrame
+            }
+            var offset = AudioBytePacketTranslation()
+            offset.mPacket = point.mPacket
+            size = UInt32(MemoryLayout<AudioBytePacketTranslation>.size)
+            guard AudioFileGetProperty(file, kAudioFilePropertyPacketToByte, &size, &offset) == noErr,
+                  offset.mFlags.rawValue == 0, start >= 0, start <= target, target < end,
+                  end <= frames, end - start <= 65535,
+                  i != 0 || offset.mByte == 0,
+                  (start == lastStart && offset.mByte == lastOffset) ||
+                  (start > lastStart && offset.mByte > lastOffset) else { return nil }
+            let at = 32 + 20 * i
+            put(Int(start), at: at, width: 8, in: &tag)
+            put(Int(offset.mByte), at: at + 8, width: 8, in: &tag)
+            put(Int(end - start), at: at + 16, in: &tag)
+            lastStart = start
+            lastOffset = offset.mByte
+        }
+        return tag
+    }
+
+    struct FLACInfo { var bits: Int; var sampleRate: Int; var channels: Int; var frames: Int64 }
+
+    // Exercise random access even when reusing an existing hardware waveform.
+    static func checkFLAC(_ file: AVAudioFile, info: FLACInfo, title: String) throws {
+        let format = file.processingFormat
+        try require(Double(info.sampleRate) == format.sampleRate && info.channels == Int(format.channelCount)
+                    && (info.frames == 0 || info.frames == file.length), title + ": FLAC header/decoder mismatch")
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024) else {
+            throw Failure.invalid(title + ": Cannot allocate FLAC seek buffer")
+        }
+        let original = file.framePosition
+        defer { file.framePosition = original }
+        for frame in [max(0, file.length - 1024), file.length / 2] {
+            try Task.checkCancellation()
+            file.framePosition = frame
+            let count = AVAudioFrameCount(min(1024, file.length - frame))
+            do { try file.read(into: buffer, frameCount: count) }
+            catch { throw Failure.invalid(title + ": FLAC seek failed at frame " + String(frame)) }
+            try require(buffer.frameLength == count && file.framePosition == frame + Int64(count),
+                        title + ": Incomplete FLAC audio at frame " + String(frame))
+        }
+    }
     /// RFC 9639 STREAMINFO; compressed Core Audio descriptions may report zero PCM bits.
     static func flacInfo(_ url: URL) throws -> FLACInfo {
         let file=try FileHandle(forReadingFrom:url);defer { try? file.close() }
@@ -747,7 +844,7 @@ extension ExperimentalUSBWriter {
         let bytes=try file.read(upToCount:42) ?? Data()
         try require(bytes.count==42 && bytes.prefix(4)==Data("fLaC".utf8) && bytes[4]&0x7f==0 && number(bytes,5,3)==34,"Missing or invalid FLAC STREAMINFO")
         let packed=bytes[18..<26].reduce(UInt64(0)) { ($0<<8)|UInt64($1) }
-        let info=FLACInfo(bits:Int((packed>>36)&31)+1,sampleRate:Int(packed>>44),channels:Int((packed>>41)&7)+1)
+        let info=FLACInfo(bits:Int((packed>>36)&31)+1,sampleRate:Int(packed>>44),channels:Int((packed>>41)&7)+1,frames:Int64(packed & 0xfffffffff))
         try require(info.sampleRate>0,"Invalid FLAC sample rate")
         return info
     }
@@ -820,7 +917,7 @@ extension ExperimentalUSBWriter {
         let url=root.appendingPathComponent("Recordbox-Experimental-Export.json")
         guard FileManager.default.fileExists(atPath:url.path) else { return [:] }
         let size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
-        guard size>0,size<=8*1024*1024,let manifest=try? JSONDecoder().decode(Manifest.self,from:Data(contentsOf:url)),(1...5).contains(manifest.version),manifest.state=="validated-experimental-unverified-hardware" else { return [:] }
+        guard size>0,size<=8*1024*1024,let manifest=try? JSONDecoder().decode(Manifest.self,from:Data(contentsOf:url)),(1...6).contains(manifest.version),manifest.state=="validated-experimental-unverified-hardware" else { return [:] }
         let files=Dictionary(grouping:manifest.files,by: \.path)
         func hash(_ text: String) -> Bool { text.utf8.count==64 && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }
         var result=[String:AudioConversion](),duplicate=Set<String>()
@@ -950,7 +1047,7 @@ extension ExperimentalUSBWriter {
             }
             if type==4 { try require([kAudioFormatMPEG4AAC,kAudioFormatAppleLossless].contains(description.mFormatID),"Unsupported AAC profile/container: "+source.track.title) }
             if description.mFormatID==kAudioFormatAppleLossless { try require([1,3].contains(Int(description.mFormatFlags)),"ALAC export requires a 16/24-bit source: "+source.track.title) }
-            if let flac { try require(Double(flac.sampleRate)==format.sampleRate && flac.channels==Int(format.channelCount),"FLAC header/decoder mismatch: "+source.track.title) }
+            if let flac { try checkFLAC(audio, info: flac, title: source.track.title) }
             let sourceBits=flac?.bits ?? (description.mFormatID==kAudioFormatAppleLossless ? (description.mFormatFlags==3 ? 24 : 16) : (description.mBitsPerChannel>0 ? Int(description.mBitsPerChannel) : 16))
             let contentID=index+1, basename=source.track.id.uuidString.lowercased()
             var suffix=0,filename=basename+"."+ext,audioPath="/Contents/"+basename+"."+ext
@@ -1009,6 +1106,10 @@ extension ExperimentalUSBWriter {
         try catalog.execute("INSERT INTO property VALUES('', '1000', \(sources.count), \(try quote(formatter.string(from:started))), 0, \(dbID))")
         try catalog.finish()
         let plainData=try Data(contentsOf:plain); try require(plainData[20]==80,"Catalog reserve-byte setup failed")
+        let legacy=try LegacyDeviceLibrary.build(catalog:plain,library:library,assetsRoot:root)
+        let legacyModel=Library(tracks:intended.map { $0.0 },playlists:library.playlists)
+        try LegacyDeviceLibrary.validate(legacy,library:legacyModel,under:root)
+        try legacy.write(to:root.appendingPathComponent(LegacyDeviceLibrary.path),options:.atomic)
         let encrypted=try OneLibrary.encode(plainData), dbURL=catalogFolder.appendingPathComponent("exportLibrary.db")
         try encrypted.write(to:dbURL,options:.atomic); try fm.removeItem(at:plain)
         let parsed=try OneLibrary.read(encrypted)
@@ -1031,11 +1132,17 @@ extension ExperimentalUSBWriter {
             }
             let extra=try read(datURL.deletingPathExtension().appendingPathExtension("2EX")); _=try AudioWaveform.hardware(extra)
         }
+        try LegacyDeviceLibrary.validatePair(legacy:legacy,plus:encrypted,root:root)
         let entries=try entries(under:root,ignoreControlFiles:true)
         var manifest=Manifest(id:id,created:started,tracks:sources.count,playlists:playlistCount,files:entries.sorted { $0.path<$1.path })
         manifest.warnings=artworkWarnings.isEmpty ? nil : artworkWarnings
         manifest.conversions=conversions.isEmpty ? nil : conversions
         manifest.playlistOrigins=playlistOrigins
+        manifest.analysisCoverage=try intended.map { track,_,path,_,grid in
+            let url=root.appendingPathComponent(String(path.dropFirst()))
+            let tags=try ["DAT","EXT","2EX"].flatMap { ext in try DeviceAnalysis.sections(read(url.deletingPathExtension().appendingPathExtension(ext))).map { $0.0 } }
+            return AnalysisCoverage(trackID:track.id,title:track.title,beatGrid:grid != nil,waveform:tags.contains { ["PWAV","PWV2","PWV3","PWV4","PWV5","PWV6","PWV7"].contains($0) },phrase:tags.contains("PSSI"))
+        }
         try JSONEncoder().encode(manifest).write(to:root.appendingPathComponent("Recordbox-Experimental-Export.json"),options:.atomic)
         try fm.removeItem(at:root.appendingPathComponent("BUILDING.txt")); progress(sources.count,sources.count,"USB sync prepared")
         return manifest
@@ -1076,9 +1183,10 @@ extension ExperimentalUSBWriter {
         try fm.moveItem(at:partial,to:destination)
     }
     static func validate(_ manifest: Manifest, under root: URL, prefix: String? = nil) throws {
-        try require((1...5).contains(manifest.version) && manifest.state=="validated-experimental-unverified-hardware" && manifest.tracks>0 && !manifest.files.isEmpty,"Invalid USB sync manifest")
+        try require((1...6).contains(manifest.version) && UUID(uuidString:manifest.id) != nil && manifest.state=="validated-experimental-unverified-hardware" && manifest.tracks>0 && !manifest.files.isEmpty,"Invalid USB sync manifest")
         try require(Set(manifest.files.map(\.path)).count==manifest.files.count && manifest.files.allSatisfy { ($0.path.hasPrefix("Contents/") || $0.path.hasPrefix("PIONEER/")) && $0.bytes>=0 },"Invalid or duplicate manifest paths")
         try require(manifest.files.contains { $0.path=="PIONEER/rekordbox/exportLibrary.db" },"Manifest has no OneLibrary catalog")
+        if manifest.version>=6 { try require(manifest.files.contains { $0.path==LegacyDeviceLibrary.path },"Manifest has no legacy catalogue") }
         for entry in manifest.files where prefix == nil || entry.path.hasPrefix(prefix!) {
             try Task.checkCancellation()
             try autoreleasepool {
@@ -1099,6 +1207,7 @@ extension ExperimentalUSBWriter {
         let data=try Data(contentsOf:manifestURL),manifest=try JSONDecoder().decode(Manifest.self,from:data)
         try require(manifest.version >= 5,"This USB sync was prepared by an older app version. Prepare it again before writing; the previous candidate is retained for recovery.")
         try validate(manifest,under:stage)
+        try USBPreflight.checkFiles(manifest.files, format: USBPreflight.format(target))
         let marker=target.appendingPathComponent(".recordbox-export-transaction.json"), partial=target.appendingPathComponent(".Recordbox-Export-"+manifest.id)
         let visible=try fm.contentsOfDirectory(at:target,includingPropertiesForKeys:nil).filter { !$0.lastPathComponent.hasPrefix(".") }
         if fm.fileExists(atPath:marker.path) {
@@ -1399,10 +1508,11 @@ enum USBInboundFingerprint {
         let library=try OneLibrary.read(Data(contentsOf:root.appendingPathComponent("PIONEER/rekordbox/exportLibrary.db")))
         let references=try DeviceAnalysis.hardwareIndex(under:root)
         let hashes=Dictionary(uniqueKeysWithValues:manifest.files.map { ($0.path,$0.sha256) })
-        var baseline=USBInboundBaseline(),trackHashes=[UUID:String]()
+        var baseline=USBInboundBaseline(ratings: [:]),trackHashes=[UUID:String]()
         for item in library.tracks {
             guard let path=item.usbRelativePath,let hash=hashes[path] else { throw DeviceLibrary.Failure.invalid }
             let revision=references.first { $0.audioPath==path }?.revision ?? ""
+            baseline.ratings?[path] = item.rating
             baseline.tracks[path]=try track(item,hash:hash,revision:revision)
             trackHashes[item.id]=hash
         }
@@ -1425,7 +1535,7 @@ enum USBInboundFingerprint {
         let file=fm.fileExists(atPath:plus.path) ? plus : legacy
         guard fm.fileExists(atPath:file.path) else { return "audio" }
         var digest=SHA256()
-        for url in [file,URL(fileURLWithPath:file.path+"-wal")] where fm.fileExists(atPath:url.path) {
+        for url in [file,URL(fileURLWithPath:file.path+"-wal")] + (file == plus ? [legacy] : []) where fm.fileExists(atPath:url.path) {
             let handle=try FileHandle(forReadingFrom:url);defer { try? handle.close() }
             while let data=try handle.read(upToCount:524288),!data.isEmpty { try Task.checkCancellation();digest.update(data:data) }
         }
@@ -1910,6 +2020,8 @@ enum USBIncrementalSync {
         var removed:[String]
         var before:[String:String]
         var published=false
+        var recoverable:Bool? // nil for transactions prepared by the older writer
+        var prepared:Bool?
     }
     struct Result: Codable { var written:Int;var reused:Int;var removed:Int;var bytes:Int64;var writtenPaths:[String];var removedPaths:[String] }
     static func manifest(under root:URL) throws -> ExperimentalUSBWriter.Manifest {
@@ -1917,7 +2029,7 @@ enum USBIncrementalSync {
         let info=try url.resourceValues(forKeys:[.isSymbolicLinkKey,.fileSizeKey])
         try ExperimentalUSBWriter.require(info.isSymbolicLink != true && (info.fileSize ?? Int.max)<=8*1024*1024,"Invalid incremental manifest")
         let value=try JSONDecoder().decode(ExperimentalUSBWriter.Manifest.self,from:Data(contentsOf:url))
-        try ExperimentalUSBWriter.require(value.version>=5 && value.state=="validated-experimental-unverified-hardware" && Set(value.files.map(\.path)).count==value.files.count,"Unsupported incremental manifest")
+        try ExperimentalUSBWriter.require((5...6).contains(value.version) && UUID(uuidString:value.id) != nil && value.state=="validated-experimental-unverified-hardware" && Set(value.files.map(\.path)).count==value.files.count,"Unsupported incremental manifest")
         for entry in value.files {
             try ExperimentalUSBWriter.require((entry.path.hasPrefix("Contents/") || entry.path.hasPrefix("PIONEER/")) && entry.bytes>=0,"Invalid incremental file")
             let parts=entry.path.split(separator:"/")
@@ -1932,6 +2044,7 @@ enum USBIncrementalSync {
         let info=try url.resourceValues(forKeys:[.isSymbolicLinkKey,.fileSizeKey])
         try ExperimentalUSBWriter.require(info.isSymbolicLink != true && (info.fileSize ?? Int.max)<=24*1024*1024,"Invalid incremental transaction")
         let state=try JSONDecoder().decode(State.self,from:Data(contentsOf:url))
+        try ExperimentalUSBWriter.require(UUID(uuidString:state.manifest.id) != nil,"Invalid transaction identity")
         let wanted=Set(state.manifest.files.map(\.path)),owned=Set(state.previous.files.map(\.path)).union(["PIONEER/rekordbox/exportLibrary.db-wal","PIONEER/rekordbox/exportLibrary.db-shm"])
         for path in wanted.union(owned) {
             let parts=path.split(separator:"/")
@@ -1955,15 +2068,32 @@ enum USBIncrementalSync {
         guard rename(temporary.path,destination.path)==0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
         try ExperimentalUSBWriter.require(try LibraryTransfer.hash(destination)==hash,"Incremental USB file differs")
     }
-    static func publish(stage:URL,to root:URL,verified:USBChangeSnapshot?=nil,progress:@Sendable(Int,Int,String)->Void={_,_,_ in}) throws -> Result {
-        let fm=FileManager.default,wanted=try manifest(under:stage),catalog="PIONEER/rekordbox/exportLibrary.db"
-        let resumed=try pending(under:root)
+    /// Shared read-only planner for both the review screen and publication.
+    static func plan(stage: URL, root: URL, wanted: ExperimentalUSBWriter.Manifest,
+                     verified: USBChangeSnapshot?, replaceExisting: Bool, resumed: State? = nil,
+                     progress: @Sendable (Int,Int,String)->Void = {_,_,_ in}) throws -> State {
+        let fm = FileManager.default, catalog = "PIONEER/rekordbox/exportLibrary.db"
         var state:State
         if let resumed {
             try ExperimentalUSBWriter.require(resumed.manifest==wanted,"Another candidate owns the interrupted incremental update")
             state=resumed
         } else {
-            let previous=try manifest(under:root)
+            let previous:ExperimentalUSBWriter.Manifest
+            if replaceExisting {
+                // Replace only catalogue control files. Older assets and unrelated
+                // USB data remain; no whole-drive erase or whole-audio backup.
+                let controls=[catalog,LegacyDeviceLibrary.path,catalog+"-wal",catalog+"-shm"]
+                var files=[ExperimentalUSBWriter.Entry]()
+                for path in controls {
+                    let url=try DeviceLibrary.resolve(path,under:root)
+                    if fm.fileExists(atPath:url.path) {
+                        let info=try url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+                        try ExperimentalUSBWriter.require(info.isRegularFile==true && info.isSymbolicLink != true,"Unsafe existing catalogue")
+                        files.append(.init(path:path,bytes:info.fileSize ?? 0,sha256:try LibraryTransfer.hash(url)))
+                    }
+                }
+                previous = .init(id:"replacement",created:Date(),tracks:0,playlists:0,files:files)
+            } else { previous=try manifest(under:root) }
             let sparseData=try? Data(contentsOf:stage.appendingPathComponent(sparseFile))
             if let data=sparseData {
                 let sparse=try JSONDecoder().decode(Sparse.self,from:data)
@@ -1972,9 +2102,9 @@ enum USBIncrementalSync {
             let old=Dictionary(uniqueKeysWithValues:previous.files.map { ($0.path,$0) })
             var changed=[String](),before=[String:String]()
             let sparse=sparseData != nil
-            if sparse { try ExperimentalUSBWriter.require(wanted.files.filter { $0.path != catalog }==previous.files.filter { $0.path != catalog },"Playlist update changed non-catalog assets") }
+            if sparse { try ExperimentalUSBWriter.require(wanted.files.filter { $0.path != catalog && $0.path != LegacyDeviceLibrary.path }==previous.files.filter { $0.path != catalog && $0.path != LegacyDeviceLibrary.path },"Playlist update changed non-catalog assets") }
             for (i,entry) in wanted.files.enumerated() {
-                if sparse && entry.path != catalog { continue }
+                if sparse && entry.path != catalog && entry.path != LegacyDeviceLibrary.path { continue }
                 try Task.checkCancellation();if i%64==0 { progress(i,wanted.files.count,"Comparing USB files…") }
                 let destination=try DeviceLibrary.resolve(entry.path,under:root)
                 if fm.fileExists(atPath:destination.path) {
@@ -1984,6 +2114,7 @@ enum USBIncrementalSync {
                        info.fileSize==entry.bytes,info.contentModificationDate==stamp.modified { continue }
                     let hash=try LibraryTransfer.hash(destination)
                     if hash==entry.sha256 { continue }
+                    try ExperimentalUSBWriter.require(old[entry.path] != nil,"An unrelated USB file occupies an export path; it was kept: "+entry.path)
                     before[entry.path]=hash
                 }
                 let source=try DeviceLibrary.resolve(entry.path,under:stage)
@@ -1993,24 +2124,76 @@ enum USBIncrementalSync {
             let desired=Set(wanted.files.map(\.path))
             var removed=previous.files.map(\.path).filter { !desired.contains($0) }
             for suffix in ["-wal","-shm"] where fm.fileExists(atPath:root.appendingPathComponent(catalog+suffix).path) { removed.append(catalog+suffix) }
+            removed=Array(Set(removed)).sorted()
             for path in removed {
                 let url=try DeviceLibrary.resolve(path,under:root)
                 if fm.fileExists(atPath:url.path) { before[path]=try LibraryTransfer.hash(url) }
             }
             state=State(manifest:wanted,previous:previous,changed:changed,removed:removed,before:before)
-            try save(state,under:root) // Durable before any existing file is replaced.
+            state.recoverable=true;state.prepared=false
+        }
+        return state
+    }
+    static func publish(stage:URL,to root:URL,verified:USBChangeSnapshot?=nil,replaceExisting:Bool=false,progress:@Sendable(Int,Int,String)->Void={_,_,_ in}) throws -> Result {
+        let fm=FileManager.default,wanted=try manifest(under:stage),catalog="PIONEER/rekordbox/exportLibrary.db"
+        if fm.fileExists(atPath:stage.appendingPathComponent(sparseFile).path) {
+            if wanted.version>=6 { try LegacyDeviceLibrary.validatePair(legacy:Data(contentsOf:stage.appendingPathComponent(LegacyDeviceLibrary.path)),plus:Data(contentsOf:stage.appendingPathComponent(catalog)),root:root) }
+        } else {
+            try ExperimentalUSBWriter.validate(wanted,under:stage)
+            if wanted.version>=6 { try LegacyDeviceLibrary.validatePair(legacy:Data(contentsOf:stage.appendingPathComponent(LegacyDeviceLibrary.path)),plus:Data(contentsOf:stage.appendingPathComponent(catalog)),root:stage) }
+        }
+        let resumed = try pending(under: root)
+        var state = try plan(stage: stage, root: root, wanted: wanted, verified: verified,
+                             replaceExisting: replaceExisting, resumed: resumed, progress: progress)
+        try USBPreflight.checkFiles(wanted.files, format: USBPreflight.format(root))
+        if resumed == nil {
+            try USBPreflight.checkSpace(state, root: root)
+            try save(state,under:root)
+        }
+        let recovery=root.appendingPathComponent(".recordbox-transaction-"+wanted.id)
+        let entries=Dictionary(uniqueKeysWithValues:wanted.files.map { ($0.path,$0) })
+        if state.recoverable==true && state.prepared != true {
+            for path in state.before.keys.sorted() {
+                let source=try DeviceLibrary.resolve(path,under:root)
+                let backup=try DeviceLibrary.resolve("old/"+path,under:recovery)
+                try fm.createDirectory(at:backup.deletingLastPathComponent(),withIntermediateDirectories:true)
+                if fm.fileExists(atPath:backup.path) {
+                    try ExperimentalUSBWriter.require(try LibraryTransfer.hash(backup)==state.before[path],"Rollback copy differs")
+                } else { try ExperimentalUSBWriter.copyFile(source,to:backup,expected:state.before[path]!) }
+            }
+            // Copy/check every replacement before publishing even the first file.
+            for path in state.changed {
+                guard let entry=entries[path] else { throw DeviceLibrary.Failure.invalid }
+                let target=try DeviceLibrary.resolve("new/"+path,under:recovery)
+                try fm.createDirectory(at:target.deletingLastPathComponent(),withIntermediateDirectories:true)
+                if fm.fileExists(atPath:target.path) {
+                    try ExperimentalUSBWriter.require(try LibraryTransfer.hash(target)==entry.sha256,"Staged USB replacement differs")
+                } else { try ExperimentalUSBWriter.copyFile(DeviceLibrary.resolve(path,under:stage),to:target,expected:entry.sha256) }
+            }
+            state.prepared=true;try save(state,under:root)
         }
         if resumed != nil {
             let changed=Set(state.changed)
-            for (i,entry) in wanted.files.enumerated() where !changed.contains(entry.path) {
+            for (i,entry) in wanted.files.enumerated() where state.published || !changed.contains(entry.path) {
                 try Task.checkCancellation()
                 if i%64==0 { progress(i,wanted.files.count,"Checking interrupted USB update…") }
-                try ExperimentalUSBWriter.require(try LibraryTransfer.hash(DeviceLibrary.resolve(entry.path,under:root))==entry.sha256,"Retained USB data changed during interrupted update; its new data was kept")
+                try ExperimentalUSBWriter.require(try LibraryTransfer.hash(DeviceLibrary.resolve(entry.path,under:root))==entry.sha256,"USB data changed during interrupted update; its new data was kept")
             }
         }
-        let entries=Dictionary(uniqueKeysWithValues:wanted.files.map { ($0.path,$0) })
         let ordered=state.changed.sorted { a,b in a==catalog ? false : b==catalog ? true : a<b }
         if !state.published {
+            do {
+            // Old committed WAL frames must never accompany a new database.
+            // Their verified rollback copies were made before this point.
+            if state.recoverable==true {
+                for path in state.removed where path==catalog+"-wal" || path==catalog+"-shm" {
+                    let url=try DeviceLibrary.resolve(path,under:root)
+                    if fm.fileExists(atPath:url.path) {
+                        try ExperimentalUSBWriter.require(try LibraryTransfer.hash(url)==state.before[path],"USB WAL changed during publication")
+                        try fm.removeItem(at:url)
+                    }
+                }
+            }
             for (i,path) in ordered.enumerated() {
                 try Task.checkCancellation();progress(i,max(1,ordered.count),"Updating · "+path)
                 guard let entry=entries[path] else { throw DeviceLibrary.Failure.invalid }
@@ -2021,15 +2204,28 @@ enum USBIncrementalSync {
                     try ExperimentalUSBWriter.require(hash==state.before[path],"USB file changed during an interrupted update; its new data was kept")
                 } else { try ExperimentalUSBWriter.require(state.before[path]==nil,"An existing USB file disappeared during update") }
                 try fm.createDirectory(at:destination.deletingLastPathComponent(),withIntermediateDirectories:true)
-                try replace(DeviceLibrary.resolve(path,under:stage),to:destination,hash:entry.sha256)
+                let source=state.recoverable==true ? try DeviceLibrary.resolve("new/"+path,under:recovery) : try DeviceLibrary.resolve(path,under:stage)
+                try replace(source,to:destination,hash:entry.sha256)
             }
             let parsed=try OneLibrary.read(Data(contentsOf:DeviceLibrary.resolve(catalog,under:root)))
             try ExperimentalUSBWriter.require(parsed.tracks.count==wanted.tracks && parsed.playlists.count==wanted.playlists,"Incremental catalog counts differ")
+            if wanted.version>=6 {
+                try LegacyDeviceLibrary.validatePair(legacy:Data(contentsOf:DeviceLibrary.resolve(LegacyDeviceLibrary.path,under:root)),plus:Data(contentsOf:DeviceLibrary.resolve(catalog,under:root)),root:root)
+                let legacy=try DeviceLibrary.read(Data(contentsOf:DeviceLibrary.resolve(LegacyDeviceLibrary.path,under:root)))
+                try ExperimentalUSBWriter.require(legacy.tracks.count==wanted.tracks && legacy.playlists.count==wanted.playlists,"Incremental legacy catalogue counts differ")
+            }
             state.published=true;try save(state,under:root)
-        } else {
-            // A resumed committed catalog must still be exactly our intended catalog.
-            guard let entry=entries[catalog] else { throw DeviceLibrary.Failure.invalid }
-            try ExperimentalUSBWriter.require(try LibraryTransfer.hash(DeviceLibrary.resolve(catalog,under:root))==entry.sha256,"Committed USB catalog changed during interrupted update")
+            } catch {
+                if state.recoverable==true {
+                    // Cancellation must not prevent restoring the prior catalogue.
+                    // Keep journal + backups if the volume has disconnected; the
+                    // next sync can resume from either the old or new file hashes.
+                    state.published=false
+                    try restore(state,under:root)
+                    state.prepared=false;try save(state,under:root)
+                }
+                throw error
+            }
         }
         for path in state.removed {
             try Task.checkCancellation()
@@ -2041,9 +2237,36 @@ enum USBIncrementalSync {
         }
         try JSONEncoder().encode(wanted).write(to:root.appendingPathComponent("Recordbox-Experimental-Export.json"),options:.atomic)
         try fm.removeItem(at:root.appendingPathComponent(marker))
+        if fm.fileExists(atPath:recovery.path) { try fm.removeItem(at:recovery) }
         let result=Result(written:state.changed.count,reused:wanted.files.count-state.changed.count,removed:state.removed.count,bytes:state.changed.reduce(0) { $0+Int64(entries[$1]?.bytes ?? 0) },writtenPaths:state.changed,removedPaths:state.removed)
         progress(1,1,"USB changes synced")
         return result
+    }
+    /// Restore only journaled replacements. No cancellation checks: failure
+    /// recovery must complete even when the export task was cancelled.
+    static func restore(_ state:State,under root:URL) throws {
+        let fm=FileManager.default,recovery=root.appendingPathComponent(".recordbox-transaction-"+state.manifest.id)
+        let entries=Dictionary(uniqueKeysWithValues:state.manifest.files.map { ($0.path,$0) })
+        func hash(_ url:URL) throws -> String {
+            let file=try FileHandle(forReadingFrom:url);defer { try? file.close() }
+            var digest=SHA256()
+            while let data=try file.read(upToCount:524288),!data.isEmpty { digest.update(data:data) }
+            return digest.finalize().map { String(format:"%02x",$0) }.joined()
+        }
+        for path in (state.changed+state.removed).reversed() {
+            let destination=try DeviceLibrary.resolve(path,under:root)
+            let current=fm.fileExists(atPath:destination.path) ? try hash(destination) : nil
+            if let old=state.before[path] {
+                if current==old { continue }
+                try ExperimentalUSBWriter.require(current==nil || current==entries[path]?.sha256,"USB file changed externally; rollback kept it")
+                let backup=try DeviceLibrary.resolve("old/"+path,under:recovery)
+                try ExperimentalUSBWriter.require(try hash(backup)==old,"Rollback copy differs")
+                try Data(contentsOf:backup).write(to:destination,options:.atomic)
+            } else if let current {
+                try ExperimentalUSBWriter.require(current==entries[path]?.sha256,"New USB file changed externally; rollback kept it")
+                try fm.removeItem(at:destination)
+            }
+        }
     }
     /// Create a catalog-only candidate while preserving content IDs and every asset.
     static func playlists(_ library:Library,from root:URL,at stage:URL,baseline:USBInboundBaseline) throws -> ExperimentalUSBWriter.Manifest {
@@ -2089,6 +2312,10 @@ enum USBIncrementalSync {
             origins.append(.init(usbIdentity:"onelibrary:\(master):\(id)",libraryID:list.id))
         }
         try execute("COMMIT;")
+        try fm.createDirectory(at:stage.appendingPathComponent("PIONEER/rekordbox"),withIntermediateDirectories:true)
+        let legacy=try LegacyDeviceLibrary.build(catalog:plain,library:library,assetsRoot:root)
+        // Assets remain on the paired drive for this sparse candidate.
+        try legacy.write(to:stage.appendingPathComponent(LegacyDeviceLibrary.path),options:.atomic)
         let updated=try OneLibrary.encode(Data(contentsOf:plain)),destination=try DeviceLibrary.resolve(catalog,under:stage)
         try fm.createDirectory(at:destination.deletingLastPathComponent(),withIntermediateDirectories:true)
         try updated.write(to:destination,options:.atomic)
@@ -2099,9 +2326,15 @@ enum USBIncrementalSync {
             let actualPaths=check.tracks(in:actual).compactMap(\.usbRelativePath)
             try ExperimentalUSBWriter.require(actual.name==expected.name && actualPaths==expectedPaths,"Serialized playlist order differs")
         }
+        try LegacyDeviceLibrary.validatePair(legacy:legacy,plus:updated,root:root)
         var result=base;result.id=UUID().uuidString;result.created=Date();result.playlists=library.playlists.count;result.playlistOrigins=origins
         guard let index=result.files.firstIndex(where: { $0.path==catalog }) else { throw DeviceLibrary.Failure.invalid }
         result.files[index] = .init(path:catalog,bytes:updated.count,sha256:ExperimentalUSBWriter.sha(updated))
+        result.version=6;result.target="OneLibrary + legacy Device Library"
+        result.limitations.removeAll { $0=="No legacy export.pdb" }
+        result.files.removeAll { $0.path==LegacyDeviceLibrary.path }
+        result.files.append(.init(path:LegacyDeviceLibrary.path,bytes:legacy.count,sha256:ExperimentalUSBWriter.sha(legacy)))
+        result.files.sort { $0.path<$1.path }
         try JSONEncoder().encode(result).write(to:stage.appendingPathComponent("Recordbox-Experimental-Export.json"),options:.atomic)
         try JSONEncoder().encode(Sparse(baseID:base.id,catalogSHA:ExperimentalUSBWriter.sha(encrypted))).write(to:stage.appendingPathComponent(sparseFile),options:.atomic)
         var next=baseline;next.playlists=[:]
@@ -2126,5 +2359,206 @@ extension USBChangeSnapshot {
             result.files[path]=File(bytes:Int64(bytes),modified:modified,digest:digest)
         }
         return result
+    }
+}
+
+enum USBPreflight {
+    static func format(_ root: URL) -> String? {
+        var info = statfs()
+        guard root.path.withCString({ statfs($0, &info) }) == 0 else { return nil }
+        let name = withUnsafeBytes(of: &info.f_fstypename) {
+            String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self).lowercased()
+        }
+        return ["msdos", "fat", "fat32", "exfat", "apfs", "hfs"].contains(name) ? name : nil
+    }
+
+    static func checkFiles(_ files: [ExperimentalUSBWriter.Entry], format: String?) throws {
+        guard let format, ["msdos","fat","fat32"].contains(format.lowercased()) else { return }
+        if let large = files.first(where: { $0.bytes > Int(UInt32.max) }) {
+            throw ExperimentalUSBWriter.Failure.invalid("FAT cannot store a file of 4 GiB or larger. Deselect this file or choose a compatible drive. " + large.path)
+        }
+    }
+
+    static func required(_ state: USBIncrementalSync.State, root: URL) throws -> Int64 {
+        let changed = Set(state.changed)
+        var bytes: Int64 = 0
+        func add(_ amount: Int) throws {
+            let (sum, overflow) = bytes.addingReportingOverflow(Int64(amount))
+            guard amount >= 0, !overflow else { throw DeviceLibrary.Failure.invalid }
+            bytes = sum
+        }
+        // The recovery directory holds old and new files until commit. The
+        // publisher then copies replacements into place before removing old media.
+        for entry in state.manifest.files where changed.contains(entry.path) {
+            try add(entry.bytes)
+            if state.recoverable == true { try add(entry.bytes) }
+        }
+        if state.recoverable == true {
+            for path in state.before.keys {
+                let url = try DeviceLibrary.resolve(path, under: root)
+                try add(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            }
+        }
+        return bytes
+    }
+
+    static func checkSpace(_ state: USBIncrementalSync.State, root: URL) throws {
+        if let free = USBStorageCapacity.trusted(root)?.available {
+            let needed = try required(state, root: root)
+            try ExperimentalUSBWriter.require(free >= needed, "Insufficient USB space for changes and recovery copies. Estimated peak is " + ByteCountFormatter.string(fromByteCount: needed, countStyle: .file))
+        }
+    }
+
+    static func recovery(_ state: USBIncrementalSync.State, root: URL) throws -> [String] {
+        var remaining = [String]()
+        let changed = Set(state.changed)
+        let recovery = root.appendingPathComponent(".recordbox-transaction-" + state.manifest.id)
+        for entry in state.manifest.files {
+            try Task.checkCancellation()
+            let url = try DeviceLibrary.resolve(entry.path, under: root)
+            let hash = FileManager.default.fileExists(atPath: url.path) ? try LibraryTransfer.hash(url) : nil
+            if hash == entry.sha256 { continue }
+            guard !state.published, changed.contains(entry.path), hash == state.before[entry.path] else {
+                throw ExperimentalUSBWriter.Failure.invalid("Recovery stopped. USB file changed or missing · " + entry.path)
+            }
+            if state.prepared == true && state.recoverable == true {
+                let saved = try DeviceLibrary.resolve("new/" + entry.path, under: recovery)
+                try ExperimentalUSBWriter.require(try LibraryTransfer.hash(saved) == entry.sha256, "Recovery copy differs · " + entry.path)
+            }
+            remaining.append(entry.path)
+        }
+        if state.prepared == true && state.recoverable == true && !state.published {
+            for (path, hash) in state.before {
+                let backup = try DeviceLibrary.resolve("old/" + path, under: recovery)
+                try ExperimentalUSBWriter.require(try LibraryTransfer.hash(backup) == hash, "Rollback copy differs · " + path)
+            }
+        }
+        for path in state.removed {
+            let url = try DeviceLibrary.resolve(path, under: root)
+            if FileManager.default.fileExists(atPath: url.path) {
+                try ExperimentalUSBWriter.require(try LibraryTransfer.hash(url) == state.before[path], "File marked for removal changed · " + path)
+            }
+        }
+        return remaining
+    }
+}
+
+struct USBReview: Identifiable, Equatable {
+    enum Mode { case initial, update, replacement, recovery }
+    var id: String
+    var identity: String
+    var mode: Mode
+    var drive: String
+    var format: String?
+    var available: Int64?
+    var required: Int64?
+    var writes: [String]
+    var removals: [String]
+    var reused: Int
+    var payload: Int64
+    var message: String
+    var digest: String
+    var added = [String](), updated = [String](), unchanged = 0
+    var playlists = [String]()
+    var warnings: [String]
+    var prior: [String:String] = [:]
+
+    static func hasJournal(_ root: URL) -> Bool {
+        [USBIncrementalSync.marker, ExperimentalUSBWriter.replacementMarker, ".recordbox-export-transaction.json"]
+            .contains { FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path) }
+    }
+
+    static func make(stage: URL, drive: USBDriveRoot, mode: Mode, current: Library,
+                     verified: USBChangeSnapshot?) throws -> Self {
+        let root = drive.url, fm = FileManager.default
+        let wanted = try USBIncrementalSync.manifest(under: stage)
+        let format = USBPreflight.format(root)
+        try USBPreflight.checkFiles(wanted.files, format: format)
+        let free = USBStorageCapacity.trusted(root)?.available
+        let digest = try USBInboundFingerprint.catalog(under: root)
+        try ExperimentalUSBWriter.require((mode == .recovery) == hasJournal(root), "USB transaction changed. Review again.")
+        var writes = wanted.files.map(\.path), removals = [String]()
+        var required: Int64? = try ExperimentalUSBWriter.exportPayloadBytes(wanted)
+        var prior = [String:String]()
+        var message = "Write the selected library to this empty drive."
+        if mode == .recovery, let state = try USBIncrementalSync.pending(under: root) {
+            try ExperimentalUSBWriter.require(state.manifest == wanted, "Recovery requires the original candidate.")
+            writes = try USBPreflight.recovery(state, root: root)
+            removals = state.removed.filter { fm.fileExists(atPath: root.appendingPathComponent($0).path) }
+            prior = state.before
+            required = nil
+            message = state.published ? "The catalogs were committed. Verify the published files and finish cleanup." :
+                (state.prepared == true ? "Resume verified replacements, then finish cleanup." : "Complete recovery copies before resuming publication.")
+        } else if mode == .recovery && !fm.fileExists(atPath: root.appendingPathComponent(ExperimentalUSBWriter.replacementMarker).path) {
+            message = "Resume the interrupted first export. Already verified files will be reused."
+            writes = try wanted.files.compactMap { entry in
+                try Task.checkCancellation()
+                let url = try DeviceLibrary.resolve(entry.path, under: root)
+                guard fm.fileExists(atPath: url.path) else { return entry.path }
+                try ExperimentalUSBWriter.require(try LibraryTransfer.hash(url) == entry.sha256, "Interrupted export changed · " + entry.path)
+                return nil
+            }
+            required = nil
+        } else if mode != .initial {
+            let state = try USBIncrementalSync.plan(stage: stage, root: root, wanted: wanted,
+                verified: verified, replaceExisting: mode != .update)
+            writes = state.changed
+            prior = state.before
+            removals = state.removed
+            required = try USBPreflight.required(state, root: root)
+            message = mode == .update ? "Publish changed files and remove obsolete managed files after verification." :
+                "Replace the player catalogs. Older audio may remain on disk but disappear from player browsing."
+        }
+        try ExperimentalUSBWriter.require(try USBInboundFingerprint.catalog(under: root) == digest, "Player catalogs changed during review.")
+        let changed = Set(writes)
+        let payload = wanted.files.filter { changed.contains($0.path) }.reduce(Int64(0)) { $0 + Int64($1.bytes) }
+        var review = Self(id: wanted.id, identity: drive.identity, mode: mode, drive: drive.name, format: format,
+            available: free, required: required, writes: writes, removals: removals, reused: wanted.files.count - writes.count,
+            payload: payload, message: message, digest: digest, warnings: wanted.warnings ?? [], prior: prior)
+        if mode != .recovery {
+            let candidate = try OneLibrary.read(Data(contentsOf: DeviceLibrary.resolve("PIONEER/rekordbox/exportLibrary.db", under: stage)))
+            try review.compare(current, candidate, changed: changed)
+        }
+        return review
+    }
+
+    mutating func compare(_ current: Library, _ candidate: Library, changed: Set<String>) throws {
+        func path(_ track: Track) -> String { String((track.usbRelativePath ?? "").drop(while: { $0 == "/" })) }
+        let old = Dictionary(grouping: current.tracks, by: path)
+        for track in candidate.tracks {
+            let key = path(track)
+            guard let matches = old[key], matches.count == 1 else { added.append(track.title); continue }
+            let base = ((track.analysisRelativePath ?? "") as NSString).deletingPathExtension
+            let analysis = ["DAT","EXT","2EX"].contains { changed.contains(base + "." + $0) }
+            if try analysis || changed.contains(key) ||
+                USBInboundFingerprint.track(track,hash:"",revision:"") != USBInboundFingerprint.track(matches[0],hash:"",revision:"") {
+                updated.append(track.title)
+            } else { unchanged += 1 }
+        }
+        struct ListKey: Hashable { var name: String; var paths: [String] }
+        func lists(_ library: Library) -> [ListKey] {
+            let paths = Dictionary(uniqueKeysWithValues: library.tracks.map { ($0.id, path($0)) })
+            return library.playlists.map { ListKey(name: $0.name, paths: $0.trackIDs.compactMap { paths[$0] }) }
+        }
+        let before = lists(current), after = lists(candidate)
+        for i in 0..<max(before.count, after.count) {
+            if i >= after.count { playlists.append("Remove · " + before[i].name) }
+            else if i >= before.count { playlists.append("Add · " + after[i].name) }
+            else if before[i] != after[i] { playlists.append(before[i].name == after[i].name ? after[i].name : before[i].name + " → " + after[i].name) }
+        }
+    }
+}
+
+extension WaveformCache {
+    /// Read cached waveform density only. Browsing should never start a full decode.
+    func practiceEnergy(_ url: URL) -> Double? {
+        guard let key = try? Self.key(url) else { return nil }
+        let bins: [WaveformBin]
+        if let existing = memory[key]?.first { bins = existing }
+        else if let data = try? Data(contentsOf: directory.appendingPathComponent(key + ".rbw")),
+                let decoded = Self.decode(data) { bins = decoded }
+        else { return nil }
+        guard !bins.isEmpty else { return nil }
+        return min(1,sqrt(bins.reduce(0.0) { $0 + Double($1.peak * $1.peak) } / Double(bins.count)))
     }
 }

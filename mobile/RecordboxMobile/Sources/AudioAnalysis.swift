@@ -152,10 +152,11 @@ enum AudioAnalysis {
         func finish(duration: Double, expectedBPM: Double? = nil) throws -> TrackAnalysis {
             guard duration >= 8 else { throw Failure.tooShort }
             let rate = sampleRate / 256
-            let tempo = try AudioAnalysis.tempo(energies: energies, rate: rate, onsetEnvelope: onsets, expectedBPM: expectedBPM)
+            let rhythm = AudioAnalysis.limitIsolatedAttacks(onsets)
+            let tempo = try AudioAnalysis.tempo(energies: energies, rate: rate, onsetEnvelope: rhythm, expectedBPM: expectedBPM)
             let key = AudioAnalysis.key(chroma)
             let sections = try AudioAnalysis.sections(energies: energies, rate: rate)
-            let fit = try tempo.0.flatMap { try AudioAnalysis.steadyFit(onsets: onsets, rate: rate, bpm: $0) }
+            let fit = try tempo.0.flatMap { try AudioAnalysis.steadyFit(onsets: rhythm, rate: rate, bpm: $0) }
             return TrackAnalysis(bpm: fit?.bpm ?? tempo.0, tempoStrength: tempo.1, key: key.0,
                                  keyStrength: key.1, sections: sections, analyzedDuration: duration, beatPhase: fit?.phase)
         }
@@ -195,9 +196,24 @@ enum AudioAnalysis {
         return (0..<(n / 2)).map { hypot(real[$0], imaginary[$0]) }
     }
 
-    /// Positive RMS differences -> normalized autocorrelation, 60–190 BPM.
+    // Keep isolated clicks from dominating autocorrelation and the phase gate.
+    // Use four distinct local peaks so the threshold follows the track level.
+    static func limitIsolatedAttacks(_ values: [Double]) -> [Double] {
+        guard values.count >= 8 else { return values }
+        var peaks = [Double](repeating: 0, count: 4)
+        for i in 1..<(values.count - 1) where values[i] > peaks[0]
+            && values[i] >= values[i-1] && values[i] > values[i+1] {
+            peaks[0] = values[i]
+            peaks.sort()
+        }
+        let ceiling = 2 * peaks[0]
+        guard ceiling > 0, peaks[3] > ceiling else { return values }
+        return values.map { min($0, ceiling) }
+    }
+
+    /// Estimate tempo by normalized autocorrelation of onset strength.
     static func tempo(energies: [Double], rate: Double, onsetEnvelope: [Double]? = nil, expectedBPM: Double? = nil) throws -> (Double?, Double) {
-        guard energies.count > Int(rate * 4), rate.isFinite, rate > 0 else { return (nil, 0) }
+        guard rate.isFinite, rate > 0, Double(energies.count) > rate * 4 else { return (nil, 0) }
         var onset = [Double](repeating: 0, count: energies.count)
         for i in 1..<energies.count { onset[i] = max(0, energies[i] - energies[i - 1]) }
         if let envelope = onsetEnvelope, envelope.count == energies.count { onset = envelope }
@@ -256,7 +272,7 @@ enum AudioAnalysis {
         for step in -100...100 {
             try Task.checkCancellation()
             let candidate = bpm + Double(step)*0.02
-            guard candidate > 30 else { continue }
+            guard (30...300).contains(candidate) else { continue }
             let period = 60/candidate
             var histogram = [Double](repeating: 0,count: 96)
             for index in attacks {
@@ -267,6 +283,31 @@ enum AudioAnalysis {
             for phase in 0..<96 {
                 let score = histogram[phase] + 0.7*(histogram[(phase+95)%96]+histogram[(phase+1)%96]) + 0.3*(histogram[(phase+94)%96]+histogram[(phase+2)%96])
                 if score > bestScore { bestScore = score; best = (candidate,Double(phase)/96*period) }
+            }
+        }
+        let period = 60 / best.bpm
+        // Vote once per complete bar. A single loud fill cannot choose beat one.
+        // Leave the beat phase alone for ambiguous accents or short passages.
+        let beats = Int((Double(onsets.count) / rate - best.phase) / period)
+        if beats >= 16 {
+            var votes = [Int](repeating: 0, count: 4)
+            let radius = max(1, Int(rate * min(0.035, period * 0.1)))
+            for bar in 0..<(beats / 4) {
+                try Task.checkCancellation()
+                var strengths = [Double]()
+                for beat in 0..<4 {
+                    let center = Int(((best.phase + Double(bar * 4 + beat) * period) * rate).rounded())
+                    let window = max(0, center - radius)..<min(onsets.count, center + radius + 1)
+                    strengths.append(onsets[window].max() ?? 0)
+                }
+                let ranked = strengths.indices.sorted { strengths[$0] > strengths[$1] }
+                if strengths[ranked[0]] > max(peak * 0.12, strengths[ranked[1]] * 1.35),
+                   strengths[ranked[2]] > peak * 0.05 {
+                    votes[ranked[0]] += 1
+                }
+            }
+            if let winner = votes.indices.first(where: { votes[$0] * 4 >= (beats / 4) * 3 }) {
+                best.phase += Double(winner) * period
             }
         }
         return best

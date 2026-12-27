@@ -3,6 +3,24 @@ import AVFoundation
 
 @main struct AudioAnalysisTests {
     static func main() async throws {
+        for accent in [0, 1, 2, 3, -1] {
+            var pulses = [Double](repeating: 0, count: 6400)
+            for beat in 0..<64 {
+                pulses[beat * 100 + 20] = beat % 4 == accent || beat == 5 ? 1 : 0.4
+            }
+            let fit = try AudioAnalysis.steadyFit(onsets: pulses, rate: 200, bpm: 120.4)!
+            precondition(abs(fit.bpm - 120) < 0.05)
+            precondition(abs(fit.phase - (0.1 + Double(max(accent, 0)) * 0.5)) < 0.01)
+        }
+        var noisy = [Double](repeating: 0, count: 6400)
+        for i in stride(from: 20, to: noisy.count, by: 100) { noisy[i] = 0.3 }
+        noisy[433] = 100
+        noisy[2277] = 80
+        let rhythm = AudioAnalysis.limitIsolatedAttacks(noisy)
+        let tempo = try AudioAnalysis.tempo(energies: noisy, rate: 200, onsetEnvelope: rhythm)
+        precondition(abs((tempo.0 ?? 0) - 120) < 0.1)
+        let stable = try AudioAnalysis.steadyFit(onsets: rhythm, rate: 200, bpm: tempo.0!)!
+        precondition(abs(stable.phase - 0.1) < 0.01)
         let tapped = BeatGrid.tapped([2.08, 2.57, 3.09, 3.58, 4.08], fallbackBPM: nil)!
         precondition(abs(tapped.bpm - 120) < 1 && tapped.downbeat == 2.08)
         precondition(BeatGrid.tapped([1, 1], fallbackBPM: 120) == nil)

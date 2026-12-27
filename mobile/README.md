@@ -6,6 +6,126 @@ Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared Rec
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
+## Practice
+
+Select **Export → Practice** from the Library mode menu. In portrait, use the
+bottom tabs to switch between Deck A, Mixer and Deck B. Each player shows
+the master beatgrid above its waveform and a full-track scrub strip below.
+When only one deck plays, its grid drives both displays. Rotate for side-by-side decks with a shared crossfader along the bottom. Wide iPads keep a browser beside the decks.
+
+- **Find tracks.** Tap the artwork, search the library or browse a playlist,
+  then tap a track to load it on that deck. Each deck remembers its own
+  playlist, search text, sort order and top track. Export keeps a separate
+  playlist, sort order and scroll position. Tap the back arrow to switch.
+  Tap Order, Title, BPM or Key to sort, then tap again to reverse. Sorting
+  leaves saved playlist order intact. Matches ranks tracks by key, BPM,
+  saved pairings and available waveform energy.
+- **Track colors.** Green key badges mark compatible tracks for the playing
+  master's current Camelot key. Green track text marks tracks already heard
+  in this set. Start a new set in Set rehearsal to clear those marks.
+- **Mix.** Drag the crossfader toward A or B. Double-tap to center it.
+  The lit Master sets the BPM. The only playing deck becomes master automatically.
+  Tap Master to lock a deck, then tap its lock again to resume automatic switching.
+  Tap Beat Sync on the other deck to follow the master. Loading another track
+  keeps the playing tempo. Moving the follower’s tempo fader breaks sync.
+  Tempo Reset restores the original
+  speed. Master Tempo locks pitch. Master Tempo, Quantize and Beat Sync
+  stay selected across track loads. Sync needs two usable grids.
+- **Effects.** Portrait Mixer has Echo, compressor and filter controls for
+  each deck. Drag the filter dial left or down for low-pass and right or up
+  for high-pass. Tap the dial to return to neutral. In landscape, Echo sits on each player.
+- **Echo out.** Enable Echo and pause playback. The last half beat repeats
+  and fades while the playhead stays still. Echo also works immediately after
+  pausing while the delay still holds audio. Tap Echo again to turn it off.
+- **Quantize.** Toggle snapping independently on each deck for new hot cues,
+  loop starts and transition marks.
+- **Loop and transpose.** Tap Beat Loop to start or exit. Hold it to choose
+  the number of beats. The side arrows exit the loop and jump four beats
+  back or forward without snapping to the nearest beat. Key Shift moves by semitones. The center button shows
+  the current Camelot key and resets the shift when tapped. A green key
+  indicates a harmonic match with the other deck when it is master.
+- **Seek.** Pinch to zoom, drag the detailed waveform, or tap the overview.
+  Turn the wheel clockwise to speed up or counterclockwise to slow down.
+  Tapping the rim has no effect. Tap the center to play or pause. Stop turning
+  to return to the slider tempo. While paused, rotate the rim to move the
+  playhead in either direction. Disable Quantize for precise off-grid hot cues.
+- **Cue.** Touching CUE immediately starts a preview from the stored point.
+  If you were paused elsewhere, a short tap sets a new cue there on release.
+  After holding, release to return and pause or press Play before releasing to keep playing.
+  Both players and the portrait mixer support this. Tap empty hot pads to set
+  and lit pads to play. In portrait, tap Shift then Cue to remove the main
+  cue without moving the playhead. The button changes to SET. Scrub while
+  paused and tap SET to place a main cue at the exact displayed time, even
+  with Quantize enabled. Shift and a hot pad clears only that slot. Save cue
+  changes from Practice settings to use them in Export.
+- **Export cue editing.** Pause and tap Cue to set or replace the cue at the
+  playhead. During playback, Cue returns to the saved position. Hold the button
+  to clear it. The elapsed time shows milliseconds.
+- **Rehearse.** Mark OUT on A and IN on B. Open Transitions to choose a lead,
+  repeat, enable optional automatic crossfade, save notes, or run a blind
+  beatmatching drill. The marks meet on the shared playback clock. The drill
+  reports mean absolute beat offset and tempo difference.
+- **Perform.** Set rehearsal queues an existing playlist. Load the suggested
+  next track onto an idle deck and save the performed order as a new playlist.
+  Record captures stereo master audio into local floating-point CAF files.
+  Use Share in Set rehearsal to keep a copy elsewhere.
+- **Monitor.** The default output is stereo master. Practice settings also
+  offer a DJ splitter or four-channel USB output. Enable the deck monitor switches
+  for pre-fader cueing. Settings lists the fixed MIDI channel, note and CC
+  mappings. Playback stops on backgrounding or audio interruption.
+
+Deck edits are temporary. Only explicit cue or playlist saves change the
+library. Transition notes and recordings live separately on the device.
+Unsaved deck state and the current set order end when leaving Practice.
+Large seeks can briefly wait for decoding. The pitch-preserving algorithm
+uses overlapping grains and can color transients, especially at extreme rates.
+See [practice tests and hardware checks](Tests/PRACTICE_VALIDATION.md).
+
+### Reviewing USB sync and player activity
+
+Open **USB Sync Manager → Library → USB → Preview** on a paired drive.
+Recordbox checks incoming edits and prepares the export on the phone. Review
+track and playlist changes, individual files to write or remove, and estimated
+space including rollback copies. Cancel leaves the USB alone. Phone-side
+imports and saved choices remain. Confirming repeats the comparison. Ordinary
+paired reconnections still sync automatically.
+
+**Review recovery** appears when the connected drive has an interrupted
+transaction. Automatic publication pauses. Open the review and tap **Review
+recovery** to check the original candidate, outstanding work and risks.
+**Resume** continues publication. Changed files or missing mandatory
+recovery data stop the operation. Unknown filesystem types and unavailable
+capacity are shown explicitly. A recognized FAT drive rejects any staged
+file of 4 GiB or larger, including audio after conversion.
+
+**Choose ratings to keep** appears if a phone and player disagree with the
+previous rating or if both catalogs disagree without a known baseline.
+Select a value for each track, including zero to remove the stars, then sync.
+Metadata import must be enabled to bring back player ratings. The two
+catalogs are reconciled by audio path and phone matches use audio identity.
+
+**Play history** shows sessions seen on this drive, archived on the phone.
+Legacy DeviceSQL and OneLibrary entries keep their order and repeated plays.
+A same-name session with the same ordered path prefix is treated as the same
+set, even when the player renumbers its entries. Two distinct sets with
+identical names and matching prefixes can therefore appear as one. The date
+shown is when Recordbox first saw the set. History is not written back into
+new player catalogs. Forgetting the drive deletes its local history archive.
+
+### Audio analysis and USB verification
+
+New local analyses reduce the influence of isolated clicks. Suggested grids
+use a repeated four-beat accent only when at least three quarters of the bars
+agree over at least four bars. Accents can fall on another beat, so review
+the suggestion before accepting it. Existing saved grids remain unchanged.
+
+Generated USB detail waveforms now measure 150 columns per second directly
+from decoded audio. Imported hardware waveforms remain preferred. FLAC export
+checks midpoint and tail decoding and adds a PVB2 seek index when Core Audio
+can supply exact offsets. After a disconnect following catalog commit, sync
+checks all published files before removing obsolete media. See the
+[fixture checks and catalog benchmark](Tests/LEGACY_EXPORT_VALIDATION.md#flac-seek-and-interrupted-cleanup-checks).
+
 ### Incremental paired-USB sync (2026-12-18)
 
 Unchanged drives do no export work. The automatic continuation of an initial USB
@@ -172,7 +292,7 @@ See [validation and limitations](Tests/STORAGE_IDENTITY_EDITOR_VALIDATION.md).
 
 ### Current USB storage policy
 
-Automatic full-USB backups are disabled. One-time named-drive pairing authorizes removal of existing USB contents without retaining another full copy on the phone or USB. The phone music library and edits are kept. The staged export and small transaction records remain for resuming an interrupted write; they do not restore the previous USB library. Temporary-build maintenance is kept out of the normal sync page; legacy USB backup copies have been removed separately from music and current exports. Older backup descriptions below are historical and superseded by this policy.
+Automatic full-USB backups are disabled. One-time named-drive pairing authorizes replacing managed catalogues and pruning unselected app-owned assets. Unrelated USB files and the phone music library remain. Publication stages changed files and verified rollback copies on the USB before switching catalogues; the candidate and journal support recovery. See [current legacy/OneLibrary transaction behaviour](Tests/LEGACY_EXPORT_VALIDATION.md). Temporary-build maintenance is kept out of the normal sync page; legacy USB backup copies have been removed separately from music and current exports. Older backup descriptions below are historical and superseded by this policy.
 
 ### Current pairing and sync policy
 
@@ -201,7 +321,7 @@ import on reconnect, and forgetting without deleting music.
 
 1. Import files or folders into the main iPhone/iPad library. Connecting a USB never replaces that library.
 2. Open **USB Sync Manager**, connect a disposable drive, and select playlists or the entire library. Choose metadata/BPM, cues, hot cues, beatgrid, waveforms, key, known play counts, and tags/notes for the saved sync plan.
-3. **Copy selected playlist preparation** copies audio and selected preparation fields into the separate `Recordbox Prep` folder, retaining both originals. This is not an XDJ-compatible export. **Build experimental XDJ-AZ export** creates a standalone OneLibrary/ANLZ candidate locally, then **Write to USB** publishes it to a verified external drive root after a named-drive replacement confirmation. No full copy of previous root contents is retained; **Resume interrupted export** resumes the new export only. See [hardware test and recovery instructions](Tests/XDJ_AZ_WRITER_VALIDATION.md).
+3. **Copy selected playlist preparation** copies audio and selected preparation fields into the separate `Recordbox Prep` folder, retaining both originals. This is not an XDJ-compatible export. **Build experimental XDJ-AZ export** creates a standalone OneLibrary/ANLZ candidate locally, then **Write to USB** publishes it to a verified external drive root after a named-drive replacement confirmation. Unrelated USB files are retained; changed-file rollback copies and a durable journal support recovery. See [current dual-format transaction behaviour](Tests/LEGACY_EXPORT_VALIDATION.md). See [hardware test and recovery instructions](Tests/XDJ_AZ_WRITER_VALIDATION.md).
 4. The manager can import selected USB tracks and playlists into the main library. It reads legacy `export.pdb` and experimentally reads encrypted OneLibrary `exportLibrary.db`, including committed WAL changes. Blank drives can be scanned for audio.
 5. Tap a row to play, its thumbnail to pause/resume, and the bottom waveform to open the editor. Hold a row to select tracks. Use the playlist menu’s **Reorder tracks** action for native drag handles; ordinary vertical scrolling remains available.
 6. Disconnect through the app before unplugging. Preparation snapshots omit audio and cannot be loaded as Rekordbox databases.
@@ -210,8 +330,8 @@ import on reconnect, and forgetting without deleting music.
 
 - Legacy Device Library (DeviceSQL PDB) database and DAT/EXT cue tags are read directly with an independent Swift parser. It uses bounds checks, table chain validation, deleted-row flags, nested playlist reconstruction and restricted drive-relative paths.
 - The original PDB is copied to the app's local Application Support USB draft directory. Drafts are isolated by a hash of the exact database bytes and selected root path. If the database or Files provider path changes, a separate draft opens; old drafts are retained, not merged.
-- Normal draft/preparation operations leave existing `PIONEER` and audio untouched. The explicit experimental exporter creates a fresh `PIONEER` and audio tree; confirmed replacement archives existing root contents before publication. Hardware compatibility remains unverified. A prep JSON snapshot is a backup, not an importable Rekordbox database. It does not include audio content.
-- OneLibrary is preferred when both formats exist. Its native authenticated reader loads metadata, ordered playlists and known play counts; ANLZ readers load supported cues and PQTZ grids. Independent synthetic SQLCipher/WAL fixtures and a real 49-track export comparison pass. The experimental writer produces OneLibrary only; legacy PDB serialization and dual-format consistency remain outstanding.
+- Normal draft/preparation operations leave existing `PIONEER` and audio untouched. The explicit experimental exporter creates a fresh `PIONEER` and audio tree; confirmed replacement stages changed files with rollback copies and preserves unrelated USB files. Hardware compatibility remains unverified. A prep JSON snapshot is a backup, not an importable Rekordbox database. It does not include audio content.
+- OneLibrary is preferred when both formats exist. Its native authenticated reader loads metadata, ordered playlists and known play counts; ANLZ readers load supported cues and PQTZ grids. Independent synthetic SQLCipher/WAL fixtures and a real 49-track export comparison pass. The experimental writer now produces both OneLibrary and legacy Device Library catalogues sharing audio/ANLZ, with cross-format validation. See [legacy export validation](Tests/LEGACY_EXPORT_VALIDATION.md) for independent parser results and remaining hardware gates.
 - This app does not perform DJ mixing. Experimental OneLibrary and ANLZ export is available for disposable-media testing; production writeback remains disabled. Optional on-device BPM/key estimates and energy-based phrase candidates are available in Track Details.
 - Physical iOS folder access, drive disconnects, audio codecs, and CDJ interoperability must be validated using disposable media. The app is intentionally not advertised as gig-ready.
 - Independent format documentation: [Deep Symmetry database exports](https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/exports.html) and [analysis files](https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/anlz.html).
@@ -368,7 +488,7 @@ The user's reference track, **1 - Said The Sky & We The Kings - Check Yes Juliet
 
 ### XDJ-AZ export validation gate
 
-The XDJ-AZ uses **OneLibrary / Device Library Plus**, per the [AlphaTheta manual](https://downloads.support.alphatheta.com/manuals/all-in-one-dj-systems/XDJ-AZ/XDJ-AZ_DRI1936B_manual.pdf). A legacy PDB-only export is insufficient for the intended hardware validation. The native experimental OneLibrary/ANLZ writer now creates fresh test exports; a PDB writer remains outstanding. Local preparation JSON alone is still not a player database.
+The XDJ-AZ uses **OneLibrary / Device Library Plus**, per the [AlphaTheta manual](https://downloads.support.alphatheta.com/manuals/all-in-one-dj-systems/XDJ-AZ/XDJ-AZ_DRI1936B_manual.pdf). A legacy PDB-only export is insufficient for the intended hardware validation. The native experimental exporter creates both OneLibrary and legacy PDB catalogues with shared ANLZ/audio; physical player validation remains outstanding. Local preparation JSON alone is still not a player database.
 
 For experimental serialization, use a disposable USB copy with a complete untouched backup. First compare both library formats and ANLZ output with independent readers. Then record AZ firmware, filesystem, codec and app revision; check library visibility, track/playlist counts and order, artwork/waveforms, cues, beat numbering and tempo changes at every manual anchor. Eject/reconnect, power-cycle, compare against the independent parse, and restore the full backup after interrupted-write/recovery tests. Keep production writeback disabled until this gate passes; do not modify a gig USB for these tests.
 
@@ -434,7 +554,7 @@ The exporter creates encrypted OneLibrary, ordered playlists, unchanged supporte
 
 A complete local stage is hashed and read back before publishing. The publisher accepts an empty target or its own matching interrupted transaction, copies audio first, publishes PIONEER last and verifies destination hashes. Resume and rollback of an interrupted owned transaction are available. Rollback rejects unexpected files and does not delete completed exports. Provider folder moves and interruption recovery still require physical testing; these guarantees do not establish crash-proof filesystem behavior. Stages occupy additional device storage and failed builds are retained for diagnosis; automatic cleanup and mid-build resume are outstanding.
 
-See [writer verification, XDJ-AZ checks and backup recovery](Tests/XDJ_AZ_WRITER_VALIDATION.md). No legacy `export.pdb` writer or production overwrite is enabled.
+See [writer verification, XDJ-AZ checks and backup recovery](Tests/XDJ_AZ_WRITER_VALIDATION.md). New candidates include legacy `export.pdb` beside OneLibrary; [independent validation and hardware limitations](Tests/LEGACY_EXPORT_VALIDATION.md) describe the current gates.
 
 USB Sync Manager is always available from the collection/playlist **…** menu, including before connecting a drive. It can open/close during background work; sync actions remain guarded while the operation runs, and closing the manager does not cancel it.
 
@@ -506,7 +626,7 @@ Open USB Drive now validates that the selected directory is an external drive ro
 
 ### USB reconnect and inbound confirmation
 
-The home screen focuses on USB Sync Manager, Library (All Tracks followed by playlists), and Import Music, with a Practice placeholder. The manager shows the connected drive name. The separate prep snapshot and preparation-copy actions are removed from the sync UI; export transactions retain their recovery data.
+The home screen focuses on USB Sync Manager, Library (All Tracks followed by playlists), and Import Music, with Practice mode. The manager shows the connected drive name. The separate prep snapshot and preparation-copy actions are removed from the sync UI; export transactions retain their recovery data.
 
 After the first Files permission grant, Recordbox remembers the verified drive bookmark and volume identity and attempts to reconnect it while the app is active. Unrecognized drives still need the initial Files grant. Reconnecting checks for USB music, playlists, supported metadata and ANLZ changes, then asks once before applying anything. Sync uses the last saved inclusions for that drive; Choose exclusions opens the inclusion controls. All supported fields start enabled. Included USB cue types replace local cues, including deletions, without another per-track conflict prompt. Audio content hashes and verified conversion origins match existing tracks; ambiguous matches are skipped. Playlist origin records avoid duplicating playlists exported by this app. Unsupported fields and ambiguous matches still need review.
 
@@ -522,7 +642,7 @@ Audio import first validates through AVAudioFile. If that decoder rejects the pr
 
 ### Direct Library workspace and unified track editor
 
-The app now opens directly into Library. The leading mode menu switches Export and the Practice placeholder. Export shows a gray USB icon without a connected drive and an accent icon with one; either state opens Sync Manager. The Plus menu contains only New Playlist and Import Music. Optional desktop/collection XML migration lives in Sync Manager and is unnecessary for standalone USB use.
+The app now opens directly into Library. The leading mode menu switches Export and Practice. Export shows a gray USB icon without a connected drive and an accent icon with one; either state opens Sync Manager. The Plus menu contains only New Playlist and Import Music. Optional desktop/collection XML migration lives in Sync Manager and is unnecessary for standalone USB use.
 
 Playlist rows use explicit full-row buttons. The collapsed card only overlays its own visible bounds; the expanded card overlays the whole workspace, including search, without rounded top corners or an accent border. Track hold menus offer playlist removal where applicable, library removal, adding to a playlist and multi-selection. Playlist hold menus retain rename/delete/add/reorder operations.
 
@@ -564,7 +684,7 @@ Play/pause (including row thumbnails and the collapsed card), memory cue recordi
 
 The sync page has Music and Data sections only: All or Selected Playlists, and All or Selected Data. The selected rows open full-page selectors and show selection counts. Back returns to Library → USB; choices persist immediately, including the last custom choices when switching to All. Basic track information/BPM, beatgrid and waveforms remain mandatory playback data. Selected Data controls memory cues/loops, hotcues, key, play count and tags/notes; omitted optional fields are not included in the replaced USB library.
 
-The top-right Sync action handles current-candidate preparation and publication. An empty connected USB writes directly; a matching interrupted transaction resumes. Replacing existing contents still asks a named-drive confirmation. Automatic outbound sync uses the same page/operation. Separate build/write controls, the Experimental XDJ-AZ banner and Storage/recovery menus are removed from this page. The native OneLibrary/ANLZ writer remains experimental beyond the documented hardware tests; removing development terminology from the normal UI does not claim legacy PDB support or broad hardware certification. Failed new-build temporary files still clean themselves up; prepared candidates and transaction records support interrupted-write recovery.
+The top-right Sync action handles current-candidate preparation and publication. An empty connected USB writes directly; a matching interrupted transaction resumes. Replacing existing contents still asks a named-drive confirmation. Automatic outbound sync uses the same page/operation. Separate build/write controls, the Experimental XDJ-AZ banner and Storage/recovery menus are removed from this page. The native OneLibrary/ANLZ writer remains experimental beyond the documented hardware tests; legacy PDB export is now available, while broad hardware certification remains outstanding. Failed new-build temporary files still clean themselves up; prepared candidates and transaction records support interrupted-write recovery.
 
 ### Tracks without analysis (2026-12-17)
 
@@ -712,3 +832,19 @@ haptics remain independent. `PlaybackBeatHapticsTests.swift` covers crossings,
 downbeat offsets, pause/minimize suppression and seek/reset behavior; existing
 scrub haptics tests also pass. Physical tactile strength/timing requires listening
 and feeling on the iPhone; it cannot be validated by the automated tests.
+
+### Legacy Device Library export (2026-12-19)
+
+New mobile USB candidates include `PIONEER/rekordbox/export.pdb` alongside OneLibrary,
+using the same audio and ANLZ files. The native Swift writer ports the desktop DeviceSQL
+layout, preserves independent stable legacy IDs, and writes nested folders and ordered
+playlist memberships. Full and playlist-only updates validate both formats before commit.
+Confirmed replacement now preserves unrelated files and stages rollback copies instead of
+clearing the drive. Preparation reports actual missing grid/waveform/phrase coverage;
+creating a PDB does not generate any of that analysis.
+
+[Validation and reproducible tests](Tests/LEGACY_EXPORT_VALIDATION.md) cover Crate Digger
+through OneManBand's ExportIndex/ExportPlaylists, incremental updates and interruption.
+Spare-USB browsing and selected-track/playlist downloads on physical hardware remain
+uncompleted. No performance USB was written. PDB generation does not fix OneManBand's
+separate live CDJ metadata-connection problem.

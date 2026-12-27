@@ -1,3 +1,8 @@
+> Current legacy export status (2026-12-19): new mobile candidates include both OneLibrary
+> and legacy PDB with shared assets. See [LEGACY_EXPORT_VALIDATION.md](LEGACY_EXPORT_VALIDATION.md)
+> for current publication/recovery behaviour, independent parser checks and uncompleted
+> physical hardware gates. The dated OneLibrary-only observations below are historical.
+
 # Experimental XDJ-AZ writer validation — 2026-12-16
 
 Hardware compatibility is awaiting the user's XDJ-AZ test. This is an experimental OneLibrary export, not verified production writeback. No legacy export.pdb is generated. Existing nonempty USB libraries remain protected by the app; the user explicitly authorized replacing disposable drive 5859028099 for this test.

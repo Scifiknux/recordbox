@@ -27,6 +27,23 @@ import Foundation
         pulse.reset()
         precondition(!tick(0.19,grid.beat(at:0.19),3))
         precondition(tick(0.21,grid.beat(at:0.21),3.02),"Beat-one offset must be respected")
+        // Trigger before the audible boundary to cover display sampling and
+        // actuator onset without moving the playback clock or grid itself.
+        for fps in [60.0,120.0] {
+            pulse.reset()
+            let step=1/fps
+            var fired=[Double]()
+            for frame in 0..<Int(fps*1.2) {
+                let position=Double(frame)*step
+                if pulse.update(position:position,grid:grid,time:position,frameDuration:step,enabled:true,playing:true) { fired.append(position) }
+            }
+            precondition(fired.count==3)
+            for (actual,boundary) in zip(fired,[0.2,0.7,1.2]) {
+                precondition(actual<boundary && boundary-actual<=0.04,"Pulse should lead the beat slightly at both refresh rates")
+            }
+            precondition(!pulse.update(position:10,grid:grid,time:1.21,frameDuration:step,enabled:true,playing:true),"Lookahead must not turn a seek into a pulse")
+            precondition(!pulse.update(position:10.01,grid:grid,time:1.22,frameDuration:step,enabled:true,playing:false))
+        }
         print("PASS: clock-aligned beat crossings; one pulse; minimize/pause/no-grid silence; reopen/resume/seek/late-frame suppression; downbeat offset")
     }
 }

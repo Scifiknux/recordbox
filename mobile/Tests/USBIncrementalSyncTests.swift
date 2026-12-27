@@ -28,7 +28,12 @@ import AVFoundation
         try store.pairUSB(expectedIdentity:"delta-fixture|"+usb.path)
         var profile=USBSyncProfile();profile.entireLibrary=true;store.saveSyncProfile(profile)
         await store.prepareExperimentalExport(profile);precondition(store.error==nil)
-        await store.publishExperimentalExport(to:usb);precondition(store.error==nil)
+        let identity = "delta-fixture|" + usb.path
+        let initial = try await store.reviewUSB(profile, identity: identity)
+        precondition(initial.mode == .initial && initial.added.count == 2 && initial.playlists.count == 2)
+        let empty = try fm.contentsOfDirectory(atPath: usb.path)
+        precondition(empty.isEmpty)
+        await store.confirmUSB(initial, profile: profile);precondition(store.error==nil,store.error ?? "")
         let fingerprint=try store.outboundFingerprint(profile)
         store.change {
             $0.tracks[0].sourceLocation="Provider changed bookkeeping"
@@ -41,11 +46,16 @@ import AVFoundation
         store.change { $0.tracks[0]=tracks[0] }
         let original=try USBChangeSnapshot.capture(under:usb),catalog="PIONEER/rekordbox/exportLibrary.db"
         store.change { $0.playlists.removeAll { $0.id==test.id };$0.playlists.append(Playlist(name:"Test")) }
-        await store.syncPairedUSB();precondition(store.error==nil,store.error ?? "")
+        let staged = await store.prepareCurrentExport(profile); precondition(staged)
+        let review = try await store.reviewUSB(profile, identity: identity)
+        precondition(review.mode == .update && review.writes.count == 2 && review.unchanged == 2 && review.playlists == ["Test"])
+        let unmodified = try USBChangeSnapshot.capture(under:usb)
+        precondition(original == unmodified)
+        await store.confirmUSB(review, profile: profile);precondition(store.error==nil,store.error ?? "")
         let result=try JSONDecoder().decode(USBIncrementalSync.Result.self,from:Data(contentsOf:phone.appendingPathComponent("last-usb-diff.json")))
-        precondition(result.written==1 && result.removed==0,"Playlist-only changes must write only the catalog")
+        precondition(result.written==2 && result.removed==0,"Playlist-only changes must write only the two catalogues")
         let after=try USBChangeSnapshot.capture(under:usb)
-        precondition(original.files.filter { $0.key != catalog && $0.key != "Recordbox-Experimental-Export.json" }==after.files.filter { $0.key != catalog && $0.key != "Recordbox-Experimental-Export.json" },"Audio, cues, grids and waveform bytes/stamps must remain unchanged")
+        precondition(original.files.filter { $0.key != catalog && $0.key != LegacyDeviceLibrary.path && $0.key != "Recordbox-Experimental-Export.json" }==after.files.filter { $0.key != catalog && $0.key != LegacyDeviceLibrary.path && $0.key != "Recordbox-Experimental-Export.json" },"Audio, cues, grids and waveform bytes/stamps must remain unchanged")
         let parsed=try OneLibrary.read(Data(contentsOf:usb.appendingPathComponent(catalog)))
         precondition(parsed.playlists.first { $0.name=="Test" }!.trackIDs.isEmpty)
         let catalogHash=try LibraryTransfer.hash(usb.appendingPathComponent(catalog)),deep=store.usbDeepCheckCount
@@ -59,7 +69,7 @@ import AVFoundation
         store.change { $0.tracks[0].title="Renamed" }
         await store.syncPairedUSB();precondition(store.error==nil,store.error ?? "")
         let metadataResult=try JSONDecoder().decode(USBIncrementalSync.Result.self,from:Data(contentsOf:phone.appendingPathComponent("last-usb-diff.json")))
-        precondition(metadataResult.written==1,"A title change must not rewrite audio or ANLZ")
+        precondition(metadataResult.written==2,"A title change must not rewrite audio or ANLZ")
         let metadataAfter=try USBChangeSnapshot.capture(under:usb)
         precondition(after.files.filter { $0.key.hasPrefix("Contents/") }==metadataAfter.files.filter { $0.key.hasPrefix("Contents/") })
         let renamed=try OneLibrary.read(Data(contentsOf:usb.appendingPathComponent(catalog)));precondition(renamed.tracks.contains { $0.title=="Renamed" })
@@ -69,17 +79,20 @@ import AVFoundation
         let prepared=await store.prepareCurrentExport(profile);precondition(prepared)
         let pendingStage=store.experimentalStage!,pendingManifest=try USBIncrementalSync.manifest(under:pendingStage),previous=try USBIncrementalSync.manifest(under:usb)
         let oldCatalog=try LibraryTransfer.hash(usb.appendingPathComponent(catalog))
-        try USBIncrementalSync.save(.init(manifest:pendingManifest,previous:previous,changed:[catalog],removed:[],before:[catalog:oldCatalog]),under:usb)
+        let oldLegacy=try LibraryTransfer.hash(usb.appendingPathComponent(LegacyDeviceLibrary.path))
+        try USBIncrementalSync.save(.init(manifest:pendingManifest,previous:previous,changed:[catalog,LegacyDeviceLibrary.path],removed:[],before:[catalog:oldCatalog,LegacyDeviceLibrary.path:oldLegacy]),under:usb)
         let resumed=LibraryStore(root:phone,usbRootInspector:{ .init(url:$0,name:"Fixture USB",identity:"delta-fixture|"+$0.path,readOnly:false) })
         await resumed.openUSB(usb,automaticOutbound:false)
         precondition(resumed.usbDeepCheckCount==0 && resumed.usbSyncOffer==nil)
+        let recovery = try await resumed.reviewUSB(profile, identity: identity)
+        precondition(recovery.mode == .recovery && recovery.writes.count == 2 && resumed.recoveryPending)
         let protected=previous.files.first { $0.path.hasSuffix(".DAT") }!.path
         let protectedURL=usb.appendingPathComponent(protected),protectedBytes=try Data(contentsOf:protectedURL)
         var externalEdit=protectedBytes;externalEdit[externalEdit.count-1] ^= 1;try externalEdit.write(to:protectedURL)
-        await resumed.syncPairedUSB();precondition(resumed.error != nil,"An external edit to retained cues must stop interrupted publication")
+        await resumed.confirmUSB(recovery, profile:profile);precondition(resumed.error != nil,"An external edit to retained cues must stop interrupted publication")
         let preserved=try Data(contentsOf:protectedURL);precondition(preserved==externalEdit)
         try protectedBytes.write(to:protectedURL)
-        await resumed.syncPairedUSB();precondition(resumed.error==nil,resumed.error ?? "")
+        await resumed.confirmUSB(recovery, profile:profile);precondition(resumed.error==nil,resumed.error ?? "")
         precondition(!fm.fileExists(atPath:usb.appendingPathComponent(USBIncrementalSync.marker).path))
         await store.openUSB(usb,automaticOutbound:false)
         // A catalog already swapped before a crash must not be written again.
@@ -87,7 +100,8 @@ import AVFoundation
         let preparedSwap=await store.prepareCurrentExport(profile);precondition(preparedSwap)
         let swapStage=store.experimentalStage!,swap=try USBIncrementalSync.manifest(under:swapStage),beforeSwap=try USBIncrementalSync.manifest(under:usb)
         let beforeSwapHash=try LibraryTransfer.hash(usb.appendingPathComponent(catalog)),entry=swap.files.first { $0.path==catalog }!
-        try USBIncrementalSync.save(.init(manifest:swap,previous:beforeSwap,changed:[catalog],removed:[],before:[catalog:beforeSwapHash]),under:usb)
+        let beforeSwapLegacy=try LibraryTransfer.hash(usb.appendingPathComponent(LegacyDeviceLibrary.path))
+        try USBIncrementalSync.save(.init(manifest:swap,previous:beforeSwap,changed:[catalog,LegacyDeviceLibrary.path],removed:[],before:[catalog:beforeSwapHash,LegacyDeviceLibrary.path:beforeSwapLegacy]),under:usb)
         try USBIncrementalSync.replace(swapStage.appendingPathComponent(catalog),to:usb.appendingPathComponent(catalog),hash:entry.sha256)
         let swapDate=try usb.appendingPathComponent(catalog).resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate
         let afterSwap=LibraryStore(root:phone,usbRootInspector:{ .init(url:$0,name:"Fixture USB",identity:"delta-fixture|"+$0.path,readOnly:false) })

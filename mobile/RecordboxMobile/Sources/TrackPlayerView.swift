@@ -36,7 +36,7 @@ struct TrackWaveformPanel: View {
         VStack(spacing:8) {
             TrackWaveforms(track:track,bpm:bpm,height:240,onCollapse:onCollapse)
             TimelineView(.periodic(from:.now,by:0.1)) { _ in
-                Text(TrackTime.label(active ? player.position : 0)+" / "+TrackTime.label(active ? player.duration : max(0,track.duration)))
+                Text(TrackTime.precise(active ? player.position : 0)+" / "+TrackTime.label(active ? player.duration : max(0,track.duration)))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.trailing)
             }
         }
@@ -100,14 +100,22 @@ struct TrackTransport: View {
             Spacer(minLength:0)
             HStack(spacing:6) {
                 if let onCue {
-                    Button(action:onCue) {
-                        Text("CUE").font(.system(size:10,weight:.bold))
-                            .frame(width:36,height:36)
-                            .background((hasCue ? Color.orange : Theme.accent).opacity(hasCue ? 0.4 : 0.18),in:Circle())
-                            .frame(width:44,height:44).contentShape(Circle())
-                    }.disabled(!canRecordCue).accessibilityLabel(hasCue ? "Return to cue" : "Set cue")
-                    .highPriorityGesture(LongPressGesture(minimumDuration:0.5).onEnded { _ in if hasCue { onClearCue?() } })
-                    .accessibilityAction(named:"Clear cue") { if hasCue { onClearCue?() } }
+                    let recall=hasCue && player.playing
+                    Text(hasCue ? "CUE":"SET").font(.system(size:10,weight:.bold))
+                        .frame(width:36,height:36)
+                        .background((hasCue ? Color.orange : Theme.accent).opacity(hasCue ? 0.4 : 0.18),in:Circle())
+                        .frame(width:44,height:44).contentShape(Circle())
+                        .gesture(LongPressGesture(minimumDuration:0.5).exclusively(before:TapGesture()).onEnded { gesture in
+                            switch gesture {
+                            case .first: if hasCue { onClearCue?() }
+                            case .second: onCue()
+                            }
+                        })
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityLabel(recall ? "Return to cue" : "Set cue")
+                        .accessibilityAction { onCue() }
+                        .accessibilityAction(named:"Clear cue") { if hasCue { onClearCue?() } }
+                        .disabled(!canRecordCue)
                 }
                 Button {
                     player.toggle(track,url:store.audioURL(track))
@@ -577,7 +585,14 @@ struct PlaybackBeatHaptics: UIViewRepresentable {
     fileprivate func tick(_ link:CADisplayLink) {
         guard let player,enabled,window != nil,player.track?.id==trackID,player.playing else { stop();return }
         let position=player.displayPosition
-        if pulse.update(position:position,beat:grid?.beat(at:position),time:link.timestamp,enabled:enabled,playing:player.clockPlaying) {
+        // Warm near the upcoming beat: preparing just after the last beat can
+        // expire before the next one at slower tempos.
+        if let grid {
+            let next=grid.time(for:ceil(grid.beat(at:position)))
+            if next-position>=0 && next-position<=0.1 { TransportHaptics.preparePlaybackBeat() }
+        }
+        if pulse.update(position:position,grid:grid,time:ProcessInfo.processInfo.systemUptime,
+                        frameDuration:link.targetTimestamp-link.timestamp,enabled:enabled,playing:player.clockPlaying) {
             TransportHaptics.playbackBeat()
         }
     }

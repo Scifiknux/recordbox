@@ -72,7 +72,11 @@ import SQLite3
         await store.checkUSBForUpdates(automaticSync:false);precondition(store.usbSyncOffer==nil,"Unchanged USB must not prompt")
         let upToDate=await store.refreshUSBForOutboundSync(outbound,expectedIdentity:"fixture-volume|"+usb.path)
         precondition(upToDate && store.error==nil && store.notice==nil,"Accepted hardware analysis must not trigger an overwrite")
+        // Phone display keys are independent of the confirmed export key.
         store.change { $0.tracks[0].key="4A" }
+        let displayOnly = await store.refreshUSBForOutboundSync(outbound,expectedIdentity:"fixture-volume|"+usb.path)
+        precondition(displayOnly,"An unconfirmed display key must not replace hardware analysis")
+        store.change { $0.tracks[0].confirmedAnalysis?.key="4A" }
         let changed=await store.refreshUSBForOutboundSync(outbound,expectedIdentity:"fixture-volume|"+usb.path)
         precondition(!changed,"A local edit must require outbound sync")
         try hardware(124,[])

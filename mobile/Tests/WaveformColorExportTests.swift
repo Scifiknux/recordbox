@@ -18,7 +18,9 @@ import AVFoundation
             }
             try file.write(from:buffer)
         }
-        let bins=try AudioWaveform.read(url)
+        let display=try AudioWaveform.read(url)
+        let bins=try AudioWaveform.read(url, forExport: true)
+        precondition(display.count == 300 && bins.count == 450)
         let waves=try ExperimentalUSBWriter.generatedWaves(bins,duration:3,samples:0)
         let detail=waves.1[1],mono=waves.1[0],bands=waves.2[0]
         var colors=[[Int]](),intensities=[Int]()
