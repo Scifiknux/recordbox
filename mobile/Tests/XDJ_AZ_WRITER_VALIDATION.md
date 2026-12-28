@@ -1,4 +1,6 @@
 > Current legacy export status (2026-12-19): new mobile candidates include both OneLibrary
+
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
 > and legacy PDB with shared assets. See [LEGACY_EXPORT_VALIDATION.md](LEGACY_EXPORT_VALIDATION.md)
 > for current publication/recovery behaviour, independent parser checks and uncompleted
 > physical hardware gates. The dated OneLibrary-only observations below are historical.
@@ -11,7 +13,7 @@ Hardware compatibility is awaiting the user's XDJ-AZ test. This is an experiment
 
 The original drive's 378 visible files (607,897,790 bytes, including all 90 audio files) were copied and SHA256-verified before replacement. Original backup:
 
-`~/Library/Application Support/Recordbox Development/USB Backups/5859028099-before-writer-20261216`
+`~/Library/Application Support/* Development/USB Backups/5859028099-before-writer-20261216`
 
 The backup includes `backup-manifest.json`. Volume UUID: `D55EF14C-1FE0-3631-984E-136751BFDE0C`.
 
@@ -19,18 +21,18 @@ The fresh candidate contains 49 original catalog tracks plus one generated test 
 
 - Sound Check: 23 entries
 - Meme: 26 entries
-- Recordbox Writer Test: two entries, generated test first and edited original second
+- the writer test: two entries, generated test first and edited original second
 
 Candidate, expected metadata and validation reports are archived privately at:
 
-`~/Library/Application Support/Recordbox Development/Export Candidates/5859028099-20261216`
+`~/Library/Application Support/* Development/Export Candidates/5859028099-20261216`
 
 ## Hardware checks
 
 Record AZ firmware, any error codes and which track/action failed. Start with low output volume.
 
 1. Insert the drive. Confirm library and all three playlists appear, with the counts and order above.
-2. Open **Recordbox Writer Test · 120 BPM** (artist Recordbox Mobile). Confirm 16-second playback, 120 BPM, visible waveform and grid starting at zero. Check memory cue at 1 second, hot A at 2 seconds, and hot B loop from 4 to 8 seconds. Check seeking and loop playback by ear.
+2. Open the **120 BPM** writer test track. Confirm 16-second playback, 120 BPM, visible waveform and grid starting at zero. Check memory cue at 1 second, hot A at 2 seconds, and hot B loop from 4 to 8 seconds. Check seeking and loop playback by ear.
 3. Open **Hits 2021 (feat. Trinix) [Mashup]**, the second entry in the test playlist. Confirm 122.45 BPM, first beat at 0.25 seconds, added memory cue at 1.234 seconds and hot A at 2 seconds. Other existing cues should remain.
 4. Check several unchanged tracks: artwork, overview/detail waveforms, beatgrid, memory/hot cues and loops. Try long MP3/M4A and available lossless audio. Verify load/seek time and audible cue precision; zero decoder seek hints in edited cues require particular scrutiny.
 5. Eject/reinsert and repeat a load. If the AZ changes analysis/cues, reconnect to the app and verify hardware precedence plus cue conflict prompts. Do not assume generated waveforms or bars are correct merely because the catalog loads.

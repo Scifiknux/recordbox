@@ -1,5 +1,7 @@
 # Incremental USB publication
 
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
+
 ## Observed cause
 
 The live run reported `deepUSBChecks: 0` while copying Contents audio. Its 1,548
@@ -19,7 +21,7 @@ by clearing/replacing the entire library. It was not an unchanged deep import.
 - Equivalent visible playlists with new internal IDs/bookkeeping are marked current
   without publishing. General edits prepare a candidate but reconcile file hashes;
   prior verified file stamps avoid rehashing known unchanged large payloads.
-- `.recordbox-incremental.json` is persisted/synchronized before replacements and
+- `.*-incremental.json` is persisted/synchronized before replacements and
   records changed paths, expected previous hashes and deferred removals. Files use
   same-directory temporary copies and atomic rename. The catalog commits last;
   obsolete app-owned paths and stale catalog WAL/SHM are pruned afterward. Unknown
@@ -118,7 +120,7 @@ work=$(mktemp -d)
 for test in USBIncrementalSyncTests USBInboundSyncTests USBPlayerActivityTests; do
   xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator \
     -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-    mobile/RecordboxMobile/Sources/{LibraryModel,LibrarySync,DeviceLibrary,LegacyDeviceLibrary,AudioAnalysis,AudioImport,WaveformData,LibraryStore,FolderImport,CollectionXML}.swift \
+    mobile/*Mobile/Sources/{LibraryModel,LibrarySync,DeviceLibrary,LegacyDeviceLibrary,AudioAnalysis,AudioImport,WaveformData,LibraryStore,FolderImport,CollectionXML}.swift \
     "mobile/Tests/$test.swift" -o "$work/$test" || break
   xcrun simctl spawn booted "$work/$test" "$PWD/mobile/Tests/Fixtures/writer-16bit.flac" || break
 done

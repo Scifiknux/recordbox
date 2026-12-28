@@ -1,8 +1,12 @@
-# Recordbox Mobile — iPhone and iPad
-An independent, standalone native SwiftUI app for DJ USB library preparation on iOS and iPadOS 17 or later. No affiliation with AlphaTheta or Pioneer DJ. It does not require the open-source Recordbox desktop project, official rekordbox software, a server, account or network connection to browse and prepare a USB library.
+# PrepDecks — iPhone and iPad
+
+An independent, standalone native SwiftUI app for DJ USB library preparation on iOS and iPadOS 17 or later. No affiliation with AlphaTheta or Pioneer DJ. It does not require official rekordbox software, a server, account or network connection to browse and prepare a USB library.
 
 ## Start
-Open `RecordboxMobile/RecordboxMobile.xcodeproj` in Xcode, select the shared RecordboxMobile scheme and choose an iPhone/iPad simulator or your physical device. For a device, select your own development team in Signing & Capabilities. No accounts or cloud services are required.
+
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
+
+From the repository root, run `open mobile/*Mobile/*.xcodeproj`. In Xcode, select the shared app scheme and choose an iPhone/iPad simulator or your physical device. For a device, select your own development team in Signing & Capabilities. No accounts or cloud services are required.
 
 The first launch starts empty. Import music into the main on-device library, then open **USB Sync Manager** to select a drive and playlists. No desktop is required.
 
@@ -84,7 +88,7 @@ See [practice tests and hardware checks](Tests/PRACTICE_VALIDATION.md).
 ### Reviewing USB sync and player activity
 
 Open **USB Sync Manager → Library → USB → Preview** on a paired drive.
-Recordbox checks incoming edits and prepares the export on the phone. Review
+PrepDecks checks incoming edits and prepares the export on the phone. Review
 track and playlist changes, individual files to write or remove, and estimated
 space including rollback copies. Cancel leaves the USB alone. Phone-side
 imports and saved choices remain. Confirming repeats the comparison. Ordinary
@@ -109,7 +113,7 @@ Legacy DeviceSQL and OneLibrary entries keep their order and repeated plays.
 A same-name session with the same ordered path prefix is treated as the same
 set, even when the player renumbers its entries. Two distinct sets with
 identical names and matching prefixes can therefore appear as one. The date
-shown is when Recordbox first saw the set. History is not written back into
+shown is when PrepDecks first saw the set. History is not written back into
 new player catalogs. Forgetting the drive deletes its local history archive.
 
 ### Audio analysis and USB verification
@@ -139,7 +143,7 @@ content with new internal IDs is a no-op.
 Other content/selection changes prepare a checked candidate but publish only file
 differences. Paired app-owned libraries are not cleared first: changed files replace
 atomically, the catalog publishes last, and obsolete app-owned files are removed
-after catalog commit. A durable `.recordbox-incremental.json` binds restart/resume
+after catalog commit. A durable `.*-incremental.json` binds restart/resume
 to its candidate and records expected previous bytes. Unexpected edits during an
 interrupted update stop rather than being overwritten. New/unrecognized libraries
 still use the confirmed replacement route. No full-drive backup is created.
@@ -170,7 +174,7 @@ deduplication. Native picker interactions still need a manual check on device.
 
 ### Interrupted USB replacement recovery (2026-12-18)
 
-Replacement now writes and synchronizes `.recordbox-replacement.json` before the
+Replacement now writes and synchronizes `.*-replacement.json` before the
 first deletion. The marker records clearing/publication phases and the exact
 candidate; reconnect resumes that candidate before inspecting the incomplete USB
 catalog. It survives clearing and is removed only after publication validation.
@@ -321,7 +325,7 @@ import on reconnect, and forgetting without deleting music.
 
 1. Import files or folders into the main iPhone/iPad library. Connecting a USB never replaces that library.
 2. Open **USB Sync Manager**, connect a disposable drive, and select playlists or the entire library. Choose metadata/BPM, cues, hot cues, beatgrid, waveforms, key, known play counts, and tags/notes for the saved sync plan.
-3. **Copy selected playlist preparation** copies audio and selected preparation fields into the separate `Recordbox Prep` folder, retaining both originals. This is not an XDJ-compatible export. **Build experimental XDJ-AZ export** creates a standalone OneLibrary/ANLZ candidate locally, then **Write to USB** publishes it to a verified external drive root after a named-drive replacement confirmation. Unrelated USB files are retained; changed-file rollback copies and a durable journal support recovery. See [current dual-format transaction behaviour](Tests/LEGACY_EXPORT_VALIDATION.md). See [hardware test and recovery instructions](Tests/XDJ_AZ_WRITER_VALIDATION.md).
+3. **Copy selected playlist preparation** copies audio and selected preparation fields into the separate `* Prep` folder, retaining both originals. This is not an XDJ-compatible export. **Build experimental XDJ-AZ export** creates a standalone OneLibrary/ANLZ candidate locally, then **Write to USB** publishes it to a verified external drive root after a named-drive replacement confirmation. Unrelated USB files are retained; changed-file rollback copies and a durable journal support recovery. See [current dual-format transaction behaviour](Tests/LEGACY_EXPORT_VALIDATION.md). See [hardware test and recovery instructions](Tests/XDJ_AZ_WRITER_VALIDATION.md).
 4. The manager can import selected USB tracks and playlists into the main library. It reads legacy `export.pdb` and experimentally reads encrypted OneLibrary `exportLibrary.db`, including committed WAL changes. Blank drives can be scanned for audio.
 5. Tap a row to play, its thumbnail to pause/resume, and the bottom waveform to open the editor. Hold a row to select tracks. Use the playlist menu’s **Reorder tracks** action for native drag handles; ordinary vertical scrolling remains available.
 6. Disconnect through the app before unplugging. Preparation snapshots omit audio and cannot be loaded as Rekordbox databases.
@@ -334,18 +338,17 @@ import on reconnect, and forgetting without deleting music.
 - OneLibrary is preferred when both formats exist. Its native authenticated reader loads metadata, ordered playlists and known play counts; ANLZ readers load supported cues and PQTZ grids. Independent synthetic SQLCipher/WAL fixtures and a real 49-track export comparison pass. The experimental writer now produces both OneLibrary and legacy Device Library catalogues sharing audio/ANLZ, with cross-format validation. See [legacy export validation](Tests/LEGACY_EXPORT_VALIDATION.md) for independent parser results and remaining hardware gates.
 - This app does not perform DJ mixing. Experimental OneLibrary and ANLZ export is available for disposable-media testing; production writeback remains disabled. Optional on-device BPM/key estimates and energy-based phrase candidates are available in Track Details.
 - Physical iOS folder access, drive disconnects, audio codecs, and CDJ interoperability must be validated using disposable media. The app is intentionally not advertised as gig-ready.
-- Independent format documentation: [Deep Symmetry database exports](https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/exports.html) and [analysis files](https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/anlz.html).
 
 ### Verification
 
 ```sh
-swiftc -module-cache-path /tmp/rb-mobile-test-cache RecordboxMobile/Sources/LibraryModel.swift RecordboxMobile/Sources/LibrarySync.swift RecordboxMobile/Sources/DeviceLibrary.swift Tests/DeviceLibraryTests.swift -o /tmp/rb-device-tests
+swiftc -module-cache-path /tmp/rb-mobile-test-cache *Mobile/Sources/LibraryModel.swift *Mobile/Sources/LibrarySync.swift *Mobile/Sources/DeviceLibrary.swift Tests/DeviceLibraryTests.swift -o /tmp/rb-device-tests
 /tmp/rb-device-tests
 # Optional: test a disposable sample against the actual formats
 /tmp/rb-device-tests /path/to/export.pdb /path/to/ANLZ0000.DAT
 ```
 
-Synthetic fixtures cover multi-page PDB, deleted rows, multi-group row indices, Unicode metadata, ordered and duplicate playlist membership, malicious paths, cue data, and malformed files. Public sample database and DAT files from [rekordcrate](https://github.com/holzhaus/rekordcrate/tree/main/data/complete_export/demo_tracks) can also be used as read-only regression fixtures (not bundled).
+Synthetic fixtures cover multi-page PDB, deleted rows, multi-group row indices, Unicode metadata, ordered and duplicate playlist membership, malicious paths, cue data, and malformed files.
 
 ### Next release gate
 
@@ -356,36 +359,36 @@ Implement full, transactional legacy PDB and OneLibrary database serialization w
 Open a track → **Audio Analysis · Estimates** → **Analyze BPM, key & phrases**. Audio must be attached or available on the selected USB. Analysis streams decoded audio locally; no server, account, network, or subscription is involved. Canceling or closing the editor cancels analysis. Completed analysis estimates are persisted separately in the local draft; edited source metadata still requires **Save**. **Use estimated BPM / key** copies available estimates into the editor; existing metadata is otherwise retained.
 
 - Tempo (version 3): positive log-compressed multiband energy changes, multi-period autocorrelation support, a broad octave prior, and comb phase-coherence fitting across repeated attacks. Default tempo search is approximately 70–190 BPM; known source/manual tempo supplies an optional prior. A fitted phase is not verified bar one. Half/double errors and weak/syncopated percussion remain possible. See [research and real-track comparisons](Tests/BEAT_DETECTION_RESEARCH.md).
-- Key: sampled Hann-window FFT pitch-class energy correlated with major/minor Krumhansl–Schmuckler profiles. Ambiguous results are withheld. Relative major/minor confusion, harmonics, tuning, modulation, stereo phase cancellation, and percussion can affect results. This is not Rekordbox's proprietary algorithm or an accuracy-equivalent replacement. Method references: [key-profile correlation](https://extras.humdrum.org/man/keycor/) and [onset autocorrelation](https://librosa.org/doc/latest/auto_tutorials/01-intro/06-rhythm.html).
+- Key: sampled Hann-window FFT pitch-class energy correlated with major/minor Krumhansl–Schmuckler profiles. Ambiguous results are withheld. Relative major/minor confusion, harmonics, tuning, modulation, stereo phase cancellation, and percussion can affect results. This is not Rekordbox's proprietary algorithm or an accuracy-equivalent replacement.
 - Phrase candidates: sustained energy changes, at one-second resolution with eight-second spacing. Tap a candidate to seek and review by ear. These are not semantic intro/verse/chorus/breakdown/drop labels, bar-aligned phrases, or exported ANLZ phrase tags. Constant-energy phrases may be missed and volume changes may be false positives.
 - Supports decodable audio from eight seconds to two hours. Bounded PCM buffers and decimation reduce memory use; the key spectrum samples one in four blocks. Simple averaging before decimation is not a studio-grade resampler. Long tracks can take time and consume battery; progress is indeterminate.
 - Results persist only in local JSON/preparation snapshots. Analysis itself does not write USB files. Explicit experimental export can serialize selected preparation into OneLibrary/ANLZ; original audio remains unchanged. Reattaching audio clears analysis estimates; external changes to the same audio path are not fingerprinted. Real-music accuracy and physical-device performance still need evaluation against a labeled corpus. Synthetic regressions do not establish real-world accuracy.
 
 ```sh
-swiftc -O -module-cache-path /tmp/rb-mobile-test-cache RecordboxMobile/Sources/LibraryModel.swift RecordboxMobile/Sources/LibrarySync.swift RecordboxMobile/Sources/AudioAnalysis.swift Tests/AudioAnalysisTests.swift -o /tmp/rb-analysis-tests
+swiftc -O -module-cache-path /tmp/rb-mobile-test-cache *Mobile/Sources/LibraryModel.swift *Mobile/Sources/LibrarySync.swift *Mobile/Sources/AudioAnalysis.swift Tests/AudioAnalysisTests.swift -o /tmp/rb-analysis-tests
 /tmp/rb-analysis-tests
 ```
 
 ## Optional desktop import (existing v0.2 functionality)
 
-Pull track metadata and ordered playlists from the open-source Recordbox desktop database **or** a user-exported rekordbox collection XML. You can pull repeatedly without duplicating tracks or overwriting mobile edits. The companion never modifies the selected database, XML file, or audio files.
+Pull track metadata and ordered playlists from the local desktop database **or** a user-exported rekordbox collection XML. You can pull repeatedly without duplicating tracks or overwriting mobile edits. The companion never modifies the selected database, XML file, or audio files.
 
 ### A. Connect over your private Wi-Fi
 Requires Python 3.9+ and OpenSSL available on the desktop's PATH. Both devices must be on the same trusted LAN. On Mac, find your Wi-Fi address in System Settings → Wi-Fi → Details → TCP/IP (or try `ipconfig getifaddr en0`). From this `mobile` directory:
 
 ```sh
-python3 desktop/recordbox_sync.py --serve --bind 192.168.1.42
+python3 desktop/*_sync.py --serve --bind 192.168.1.42
 ```
 
-Replace the example address with your actual desktop address. By default the companion reads Recordbox's own `~/Library/Application Support/Recordbox/library.db` on macOS (or `PREPDECK_DATA/library.db` if configured). Use `--db /path/to/library.db` to select a different Recordbox database. It does **not** read the official rekordbox encrypted database.
+Replace the example address with your actual desktop address. By default the companion reads the desktop app’s `library.db` under `~/Library/Application Support` on macOS (or `PREPDECK_DATA/library.db` if configured). Use `--db /path/to/library.db` to select a different desktop database. It does **not** read the official rekordbox encrypted database.
 
 If you have official rekordbox and not the open-source desktop app, export your collection as XML to a stable file path, then run:
 
 ```sh
-python3 desktop/recordbox_sync.py --xml "$HOME/Desktop/collection.xml" --serve --bind 192.168.1.42
+python3 desktop/*_sync.py --xml "$HOME/Desktop/collection.xml" --serve --bind 192.168.1.42
 ```
 
-1. Launch Recordbox Mobile on your iPhone/iPad and open **Desktop Sync**.
+1. Launch PrepDecks on your iPhone/iPad and open **Desktop Sync**.
 2. Copy the private `RB1.…` code printed in your desktop terminal and paste it in the pairing field. Do not share this code with others.
 3. Tap **Pull from desktop** and allow local-network access if iOS asks. Check the report for additions, updates and conflicts.
 4. Pull again whenever the desktop library changes (or after re-exporting XML to the same path). The code is valid for the server session, up to eight hours. Closing the sync screen clears it in the client. Stop the server with Ctrl+C when finished. A restart generates a new pairing code.
@@ -396,19 +399,19 @@ The server binds only to a specific private IPv4 interface (or loopback by defau
 Export a read-only metadata snapshot to a **new** file:
 
 ```sh
-python3 desktop/recordbox_sync.py --export "$HOME/Desktop/recordbox-library.json"
+python3 desktop/*_sync.py --export "$HOME/Desktop/prepdecks-library.json"
 # Or from the official app's exported XML:
-python3 desktop/recordbox_sync.py --xml "$HOME/Desktop/collection.xml" --export "$HOME/Desktop/recordbox-library.json"
+python3 desktop/*_sync.py --xml "$HOME/Desktop/collection.xml" --export "$HOME/Desktop/prepdecks-library.json"
 ```
 
 Transfer the JSON via Files/AirDrop and choose Desktop Sync → **Import snapshot file**. Use a different destination filename for each new export; the companion refuses to overwrite an existing file. You can also import `Tests/Fixtures/sample-sync.json` to test without a real music library.
 
 ### How repeat sync works
-- A stable per-desktop-source identifier is stored separately under `~/.recordbox-mobile-sync`; `--library-id` can explicitly preserve an identity when moving a source. Use the same source path/identity for repeat pulls.
+- A stable per-desktop-source identifier is stored separately under a hidden directory ending in `-mobile-sync` in your home folder; `--library-id` can explicitly preserve an identity when moving a source. Use the same source path/identity for repeat pulls.
 - Desktop tracks are matched by original file location and stable remote ID; existing unlinked XML-imported tracks are reused when their paths match. The source audio remains untouched.
 - A three-way merge compares incoming values to the previous desktop baseline. Unchanged local fields accept desktop edits; mobile edits are preserved. Conflicts are listed in the sync report. Playlist membership/order is treated as one ordered field, and the mobile version wins conflicting changes.
 - Desktop deletions do not remove local tracks or playlists; a locally deleted synced playlist is not resurrected. Changes and baseline are committed atomically to the mobile library.
-- Recordbox database playlist identity uses the desktop playlist ID. For exported XML, playlist identity uses folder/name occurrence because the format lacks persistent playlist IDs; renaming an XML playlist creates a new mobile playlist and retains the old one. A track moved to a new file path likewise comes in as a new track, retaining the old one.
+- Desktop database playlist identity uses the desktop playlist ID. For exported XML, playlist identity uses folder/name occurrence because the format lacks persistent playlist IDs; renaming an XML playlist creates a new mobile playlist and retains the old one. A track moved to a new file path likewise comes in as a new track, retaining the old one.
 - Smart playlists (database rules) are not evaluated by this companion. Unavailable/streaming XML tracks without file locations are skipped and counted. Nested folders are represented as display paths. For regular playlists, duplicate track occurrences and track order are preserved on import.
 - Pulls synchronize metadata only, not audio, cues, grids, smart rules, or entire SQLite databases. Use the mobile track menu to attach a locally available audio file, or export an edited playlist as XML to return its supported metadata to desktop. **This release does not push changes to a desktop database.**
 
@@ -418,12 +421,12 @@ Transfer the JSON via Files/AirDrop and choose Desktop Sync → **Import snapsho
 - Track Details now has **Player**, **Cues**, **Meta**, and **Tags** tabs. The Player draws an original frequency-colored, sample-derived waveform (approximate low/mid/high bands), with horizontal drag seeking, pinch zoom (2–120 seconds), a whole-track overview, bottom playback controls, and ±4-beat jumps using the edited BPM. Jumps are disabled without valid BPM; timing guides follow the saved draft grid when present, otherwise they start at zero. These are not hardware-verified beatgrids. Local comma-separated tags are searchable and persist in drafts, but are not Rekordbox My Tags.
 - Swipe a track right-to-left to slide the row aside and reveal the native red trash action. Tap trash to open a popup and choose **Remove from this playlist** (when viewing a playlist) or **Remove from library**. Playlist removal retains library membership; library removal clears membership in every playlist. Audio files are retained. On USB, only the local preparation draft changes.
 - Batch file imports acquire access to all selected URLs before starting sequential copies. Audio imports validate decoded frames; missing M4A/container metadata is optional. Unsupported/protected or corrupt audio still fails. Summaries include error domains/codes; `last-import-report.json` is saved locally alongside folder diagnostics for investigation. These changes pass generated WAV, AAC/M4A, and Apple Lossless M4A tests; the user’s failing M4A batch is not yet reproduced.
-- HomeBase NAS diagnostics confirmed **zero raw directory entries** despite granted access. This was not containment filtering. An independent POSIX directory read now runs when both Foundation listing methods return empty and propagates real read errors. NAS-specific success remains unverified. A [similar iOS SMB failure](https://github.com/cryptomator/ios/issues/265) was reported by another app, with some users associating it with Samba’s Apple interoperability module; this does not establish that cause on HomeBase. No NAS configuration is changed. If the provider still returns no files, multi-select **Import files**, or copy the folder into **On My iPhone** using Files before importing. Network shares remain optional sources; local and USB use need no server.
+- HomeBase NAS diagnostics confirmed **zero raw directory entries** despite granted access. This was not containment filtering. An independent POSIX directory read now runs when both Foundation listing methods return empty and propagates real read errors. NAS-specific success remains unverified. No NAS configuration is changed. If the provider still returns no files, multi-select **Import files**, or copy the folder into **On My iPhone** using Files before importing. Network shares remain optional sources; local and USB use need no server.
 - **Import music folder** offers **Include subfolders** (on by default) and either **Each music folder** or **One combined playlist**. Each-folder mode groups audio by its immediate parent, naming playlists exactly after that folder; combined mode names its playlist after the selected root. Empty folders produce no playlist. Existing same-name playlists are retained; separate source folders with identical names get separate playlists with those names. Imports create fresh copies, including on repeat imports, and use natural path order rather than embedded track numbers.
-- Folder scans skip hidden files, packages, symbolic links, and non-audio files, and stop above 10,000 audio files. Audio must decode successfully to be added. Failed files are reported; successfully imported tracks and playlists remain saved. Importing a large folder takes time and disk space. Copying goes to the app sandbox or the connected USB’s `Recordbox Prep/Audio`, with draft playlists only; originals and `PIONEER` are untouched. Physical Files-provider folder import still needs validation.
+- Folder scans skip hidden files, packages, symbolic links, and non-audio files, and stop above 10,000 audio files. Audio must decode successfully to be added. Failed files are reported; successfully imported tracks and playlists remain saved. Importing a large folder takes time and disk space. Copying goes to the app sandbox or the connected USB’s `* Prep/Audio`, with draft playlists only; originals and `PIONEER` are untouched. Physical Files-provider folder import still needs validation.
 - Folder reads are coordinated with Files. Common audio extensions are recognized even when the system’s type lookup is unavailable; missing regular-file metadata alone does not exclude a candidate. Empty-scan errors report file/folder counts, extensions seen, and whether subfolders were enabled. A read-only Mac scan of the user’s HomeBase music folder found 1,609 audio candidates across 34 subfolders on December 15, 2026; that is not yet verification of the iPhone Files provider.
 - Music folders use a native document picker explicitly configured to open directories in place, with security-scoped access retained throughout the import. The scan requests each directory’s immediate contents rather than relying on a deep enumerator; if the URL listing is empty, it also requests a shallow name listing. Both listings remain inside the selected root, skip symlinks, and preserve folder grouping. The earlier iPhone scan returned zero entries even for the populated HomeBase folder; this provider-specific issue still needs confirmation on the phone after the picker/listing changes.
-- Diagnostic correction: the original zero-file count was measured after containment checks and did not prove the provider’s listing was empty. Scans now count raw entries and each hidden/symlink/outside-root rejection. Coordinator-supplied aliases for validated source directories are accepted as alternate roots (covered by regression tests); arbitrary outside paths and symlinks remain excluded. The latest scan writes `folder-import-diagnostics.json` in the app’s local Application Support/RecordboxMobile directory, including source/provider URLs and counts. It is overwritten on the next completed scan and is never uploaded or written to the source drive. HomeBase folder import remains unverified on iPhone; individual-file imports work per user testing.
+- Diagnostic correction: the original zero-file count was measured after containment checks and did not prove the provider’s listing was empty. Scans now count raw entries and each hidden/symlink/outside-root rejection. Coordinator-supplied aliases for validated source directories are accepted as alternate roots (covered by regression tests); arbitrary outside paths and symlinks remain excluded. The latest scan writes `folder-import-diagnostics.json` in the app’s local Application Support/*Mobile directory, including source/provider URLs and counts. It is overwritten on the next completed scan and is never uploaded or written to the source drive. HomeBase folder import remains unverified on iPhone; individual-file imports work per user testing.
 - Adaptive library and playlist navigation on iPhone and iPad.
 - Search titles, artists, genre, BPM and musical key; sort and preview metadata.
 - Create, rename, delete, add/remove and reorder playlist tracks; display total set duration.
@@ -434,7 +437,7 @@ Transfer the JSON via Files/AirDrop and choose Desktop Sync → **Import snapsho
 - Persist metadata atomically as JSON under Application Support. No modifications to source audio or proprietary databases.
 
 ## Important limits and next milestones
-The app is a standalone Swift implementation, not linked to the upstream Rust core. No desktop, server, network, or subscription is required for USB preparation. The optional desktop import tooling remains available separately.
+PrepDecks runs locally using Swift. No desktop, server, network, or subscription is required for USB preparation. The optional desktop import tooling remains available separately.
 1. Deploy to CJiPhone and validate Files folder access, audio playback, disconnects, and draft persistence using a disposable USB copy. Follow [physical-device validation](Tests/PHYSICAL_DEVICE_VALIDATION.md).
 2. Implement legacy DeviceSQL serialization for playlist creation, ordering, membership, and metadata. Keep output isolated from production databases until independently parsed and verified on CDJ/XDJ hardware.
 3. Implement ANLZ cue and analysis serialization, then OneLibrary reading/writing with dual-format consistency checks.
@@ -444,19 +447,19 @@ The app is a standalone Swift implementation, not linked to the upstream Rust co
 ## Smoke tests
 On macOS from the `mobile` directory:
 ```sh
-swiftc -module-cache-path /tmp/rb-mobile-test-cache RecordboxMobile/Sources/FolderImport.swift Tests/FolderImportTests.swift -o /tmp/rb-folder-tests
+swiftc -module-cache-path /tmp/rb-mobile-test-cache *Mobile/Sources/FolderImport.swift Tests/FolderImportTests.swift -o /tmp/rb-folder-tests
 /tmp/rb-folder-tests
-swiftc -module-cache-path /tmp/rb-mobile-test-cache RecordboxMobile/Sources/LibraryModel.swift RecordboxMobile/Sources/LibrarySync.swift RecordboxMobile/Sources/WaveformData.swift RecordboxMobile/Sources/AudioImport.swift Tests/PlaybackImportTests.swift -o /tmp/rb-playback-tests
+swiftc -module-cache-path /tmp/rb-mobile-test-cache *Mobile/Sources/LibraryModel.swift *Mobile/Sources/LibrarySync.swift *Mobile/Sources/WaveformData.swift *Mobile/Sources/AudioImport.swift Tests/PlaybackImportTests.swift -o /tmp/rb-playback-tests
 /tmp/rb-playback-tests
 python3 -m unittest discover -s Tests -p 'test_desktop_sync.py' -v
-swiftc -module-cache-path /tmp/rb-mobile-test-cache RecordboxMobile/Sources/LibraryModel.swift RecordboxMobile/Sources/LibrarySync.swift RecordboxMobile/Sources/CollectionXML.swift Tests/CoreTests.swift -o /tmp/rb-mobile-tests
+swiftc -module-cache-path /tmp/rb-mobile-test-cache *Mobile/Sources/LibraryModel.swift *Mobile/Sources/LibrarySync.swift *Mobile/Sources/CollectionXML.swift Tests/CoreTests.swift -o /tmp/rb-mobile-tests
 /tmp/rb-mobile-tests Tests/Fixtures/sample-sync.json
-swiftc -module-cache-path /tmp/rb-mobile-test-cache RecordboxMobile/Sources/LibraryModel.swift RecordboxMobile/Sources/LibrarySync.swift RecordboxMobile/Sources/DesktopSyncClient.swift Tests/PairingTests.swift -o /tmp/rb-pairing-tests
+swiftc -module-cache-path /tmp/rb-mobile-test-cache *Mobile/Sources/LibraryModel.swift *Mobile/Sources/LibrarySync.swift *Mobile/Sources/DesktopSyncClient.swift Tests/PairingTests.swift -o /tmp/rb-pairing-tests
 /tmp/rb-pairing-tests
 ```
 The Python integration test binds localhost and tests TLS and bearer authorization; environments that prohibit loopback will skip that test. The no-network authorization and certificate-generation checks can still run.
 
-Upstream is MIT-licensed (Adam Sardo, 2026). Retain the upstream license and third-party notices for any future Rust or asset reuse. This mobile implementation uses its own native interface and the public XML interchange format.
+Retain the [MIT license](../LICENSE) (Adam Sardo, 2026) and [third-party notices](../app/THIRD-PARTY-NOTICES.md) for any future Rust or asset reuse. This mobile implementation uses its own native interface and the public XML interchange format.
 
 ### Waveform and selection update — December 15, 2026
 
@@ -488,7 +491,7 @@ The user's reference track, **1 - Said The Sky & We The Kings - Check Yes Juliet
 
 ### XDJ-AZ export validation gate
 
-The XDJ-AZ uses **OneLibrary / Device Library Plus**, per the [AlphaTheta manual](https://downloads.support.alphatheta.com/manuals/all-in-one-dj-systems/XDJ-AZ/XDJ-AZ_DRI1936B_manual.pdf). A legacy PDB-only export is insufficient for the intended hardware validation. The native experimental exporter creates both OneLibrary and legacy PDB catalogues with shared ANLZ/audio; physical player validation remains outstanding. Local preparation JSON alone is still not a player database.
+The XDJ-AZ uses **OneLibrary / Device Library Plus**. A legacy PDB-only export is insufficient for the intended hardware validation. The native experimental exporter creates both OneLibrary and legacy PDB catalogues with shared ANLZ/audio; physical player validation remains outstanding. Local preparation JSON alone is still not a player database.
 
 For experimental serialization, use a disposable USB copy with a complete untouched backup. First compare both library formats and ANLZ output with independent readers. Then record AZ firmware, filesystem, codec and app revision; check library visibility, track/playlist counts and order, artwork/waveforms, cues, beat numbering and tempo changes at every manual anchor. Eject/reconnect, power-cycle, compare against the independent parse, and restore the full backup after interrupted-write/recovery tests. Keep production writeback disabled until this gate passes; do not modify a gig USB for these tests.
 
@@ -502,7 +505,7 @@ Audio analysis v2 samples three windows near the beginning/middle/end, each up t
 
 Use **USB Sync Manager** for separate library-to-USB planning and preparation copies, or USB-to-library import. Playlist selection preserves source order and duplicates. Preparation copies retain their separate JSON format. The explicit experimental exporter serializes supported selected fields; Metadata/BPM, Beatgrid and Waveforms must be enabled. Unknown source play counts do not erase destination counts. Matching selected prep playlists are replaced only after their selected tracks finish copying; unselected playlists remain.
 
-Copies stream through unique partial files, publish completed audio without overwriting existing files, hash full audio with SHA-256 for retry deduplication, and atomically save each completed track before continuing. Missing files or disconnect errors retain completed work and leave original audio/databases untouched. Whole-library metadata backups are written before each transfer to local `Application Support/RecordboxMobile/Transfer Backups` (paired phone/USB JSON files). These support manual metadata rollback; there is no restore button yet. A hard process kill can leave an unreferenced partial/completed copy consuming space; partial files are ignored by scans and retries deduplicate committed tracks, but automatic orphan cleanup/resume is not implemented. Cross-device import of the preparation JSON snapshots is also not implemented. Keep an untouched full drive backup for hardware export tests.
+Copies stream through unique partial files, publish completed audio without overwriting existing files, hash full audio with SHA-256 for retry deduplication, and atomically save each completed track before continuing. Missing files or disconnect errors retain completed work and leave original audio/databases untouched. Whole-library metadata backups are written before each transfer to local `Application Support/*Mobile/Transfer Backups` (paired phone/USB JSON files). These support manual metadata rollback; there is no restore button yet. A hard process kill can leave an unreferenced partial/completed copy consuming space; partial files are ignored by scans and retries deduplicate committed tracks, but automatic orphan cleanup/resume is not implemented. Cross-device import of the preparation JSON snapshots is also not implemented. Keep an untouched full drive backup for hardware export tests.
 
 Transfer regressions include an isolated iOS-store round trip with a OneLibrary sentinel, retry deduplication, target-edit preservation, playlist copying, reconnect persistence and missing-file failure. Pure file tests verify known SHA-256 output, unchanged source/production files and write-symlink rejection. `Tests/TransferStoreTests.swift` runs as a simulator command-line executable with an injected temporary library root; it never uses the user's app data. Physical USB power/disconnect behavior remains unvalidated.
 
@@ -578,11 +581,11 @@ Large valid covers are downsampled with ImageIO into 80/240-pixel JPEG artwork i
 
 ### FLAC export validation correction
 
-Compressed FLAC descriptions from Core Audio can report zero bits per channel. The writer now reads source precision from native FLAC STREAMINFO (including a bounded leading ID3 tag), checks sample rate/channels against the decoder, and writes the actual 16/24-bit precision into OneLibrary. FLAC remains untranscoded. Unsupported FLAC precision and decode errors name the track. See [FLAC's stream format](https://www.rfc-editor.org/rfc/rfc9639.html). Analysis-path hash collisions are resolved by choosing another generated audio filename and recalculating its path; rebuilding no longer repeats a collision from the same track UUIDs.
+Compressed FLAC descriptions from Core Audio can report zero bits per channel. The writer now reads source precision from native FLAC STREAMINFO (including a bounded leading ID3 tag), checks sample rate/channels against the decoder, and writes the actual 16/24-bit precision into OneLibrary. FLAC remains untranscoded. Unsupported FLAC precision and decode errors name the track.
 
 ### End-of-track cue compatibility
 
-The exporter preserves imported MP3/AAC end cues against the encoded packet timeline rather than rejecting them solely against the shorter decoded-audio duration. It reads valid/priming/remainder frames from Core Audio's packet table, checks the total against packet count, and bounds accepted padding to four compressed packets. One 150 Hz analysis frame is allowed at the endpoint. Cue timestamps and source audio are not shifted, clamped or deleted. Missing/inconsistent packet information falls back conservatively to the playable duration. Genuine invalid cue/loop errors include the track, memory/hot-cue identity and timing bounds. See [Apple's packet-table definition](https://developer.apple.com/documentation/audiotoolbox/audiofilepackettableinfo). Hardware EOF cue behavior remains to be tested.
+The exporter preserves imported MP3/AAC end cues against the encoded packet timeline rather than rejecting them solely against the shorter decoded-audio duration. It reads valid/priming/remainder frames from Core Audio's packet table, checks the total against packet count, and bounds accepted padding to four compressed packets. One 150 Hz analysis frame is allowed at the endpoint. Cue timestamps and source audio are not shifted, clamped or deleted. Missing/inconsistent packet information falls back conservatively to the playable duration. Genuine invalid cue/loop errors include the track, memory/hot-cue identity and timing bounds.
 
 Saved hot-cue pads now use distinct A–H colors with dark text; empty pads are gray. Setting/deleting a cue immediately changes the pad state. These are visual slot colors, not a saved cue-color editor or a change to USB cue-color metadata.
 
@@ -628,7 +631,7 @@ Open USB Drive now validates that the selected directory is an external drive ro
 
 The home screen focuses on USB Sync Manager, Library (All Tracks followed by playlists), and Import Music, with Practice mode. The manager shows the connected drive name. The separate prep snapshot and preparation-copy actions are removed from the sync UI; export transactions retain their recovery data.
 
-After the first Files permission grant, Recordbox remembers the verified drive bookmark and volume identity and attempts to reconnect it while the app is active. Unrecognized drives still need the initial Files grant. Reconnecting checks for USB music, playlists, supported metadata and ANLZ changes, then asks once before applying anything. Sync uses the last saved inclusions for that drive; Choose exclusions opens the inclusion controls. All supported fields start enabled. Included USB cue types replace local cues, including deletions, without another per-track conflict prompt. Audio content hashes and verified conversion origins match existing tracks; ambiguous matches are skipped. Playlist origin records avoid duplicating playlists exported by this app. Unsupported fields and ambiguous matches still need review.
+After the first Files permission grant, PrepDecks remembers the verified drive bookmark and volume identity and attempts to reconnect it while the app is active. Unrecognized drives still need the initial Files grant. Reconnecting checks for USB music, playlists, supported metadata and ANLZ changes, then asks once before applying anything. Sync uses the last saved inclusions for that drive; Choose exclusions opens the inclusion controls. All supported fields start enabled. Included USB cue types replace local cues, including deletions, without another per-track conflict prompt. Audio content hashes and verified conversion origins match existing tracks; ambiguous matches are skipped. Playlist origin records avoid duplicating playlists exported by this app. Unsupported fields and ambiguous matches still need review.
 
 Acknowledged USB revisions are remembered independently of the database draft. Unchanged reconnects do not repeatedly offer the same updates; excluded updates are acknowledged when the user completes sync. Later leaves them pending. Checks hash audio and may take time for large drives. No outbound export or drive replacement happens automatically.
 
@@ -662,7 +665,7 @@ An explicitly requested duplicate-playlist repair combines the approved records,
 
 ### Saved outbound sync and replacement capacity
 
-Sync preferences remain phone-side JSON under Application Support/RecordboxMobile/USB Preferences/<SHA-256 of volume UUID>/. Outbound selections use sync-profile.json, inbound exclusions use simple-inbound-profile.json, and reviewed USB revisions use inbound-baseline.json. A last-outbound fingerprint records the successfully published selection. USB manifests contain export ownership/checksums and origin mappings, not sync preferences. Reinstalling without restoring app data loses these preferences; reformatting can change the volume identity.
+Sync preferences remain phone-side JSON under Application Support/*Mobile/USB Preferences/<SHA-256 of volume UUID>/. Outbound selections use sync-profile.json, inbound exclusions use simple-inbound-profile.json, and reviewed USB revisions use inbound-baseline.json. A last-outbound fingerprint records the successfully published selection. USB manifests contain export ownership/checksums and origin mappings, not sync preferences. Reinstalling without restoring app data loses these preferences; reformatting can change the volume identity.
 
 On reconnect, inbound changes are reviewed first. Once resolved, a drive with saved outbound selections checks for library changes and automatically prepares a current export. A named-drive replacement confirmation is still required before any USB mutation. Later defers the write. Manual Sync Library → USB also verifies/rebuilds the current candidate, rather than silently publishing an old stage after cue/playlist/profile edits. Unchanged successful outbound state suppresses repeated proposals.
 
@@ -771,10 +774,7 @@ struct/binascii reader also validated generated lengths, CRCs and selected field
 bytes. Physical validation remains: on **each** XDJ-AZ/CDJ-3000/CDJ-3000X, record
 firmware, load USB My Settings, verify key format, waveform color and brightness,
 check untouched settings, save back from hardware, and repeat after library sync.
-References: [XDJ-AZ settings](https://downloads.support.alphatheta.com/manuals/all-in-one-dj-systems/XDJ-AZ/html/en/000COV_en/Settings/Settings.htm),
-[CDJ-3000X settings](https://downloads.support.alphatheta.com/manuals/dj-players/CDJ-3000X/html/en/000_CDJ-3000X_IM_01_EN_DRI1956-A_en/Settings/Settings.htm),
-[rekordcrate setting layout](https://docs.rs/rekordcrate/latest/src/rekordcrate/setting.rs.html),
-and the existing `app/src/export/settings.rs` writer.
+The desktop writer implements the settings layout in `app/src/export/settings.rs`.
 
 ### Manual analysis export policy
 

@@ -208,7 +208,7 @@ final class PracticeRecorder: @unchecked Sendable {
     }
     func connectMIDI(_ receive: @escaping @Sendable (UInt32) -> Void) -> Int {
         disconnectMIDI()
-        guard MIDIClientCreateWithBlock("Recordbox Practice" as CFString,&client,nil) == noErr,
+        guard MIDIClientCreateWithBlock("PrepDecks Practice" as CFString,&client,nil) == noErr,
               MIDIInputPortCreateWithProtocol(client,"Practice input" as CFString,._1_0,&port,{ list,_ in
                   rb_midi(list, receive)
               }) == noErr else { return 0 }

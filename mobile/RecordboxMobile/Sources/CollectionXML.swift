@@ -79,7 +79,8 @@ final class CollectionXML: NSObject, XMLParserDelegate {
                 .replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&apos;")
         }
         var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DJ_PLAYLISTS Version=\"1.0.0\">\n"
-        xml += "<PRODUCT Name=\"Recordbox Mobile\" Version=\"0.1\" Company=\"Independent\"/>\n"
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.0"
+        xml += "<PRODUCT Name=\"PrepDecks\" Version=\"\(appVersion)\" Company=\"CJ Pollock LLC\"/>\n"
         xml += "<COLLECTION Entries=\"\(tracks.count)\">\n"
         // Unique collection entries even if an imported playlist has repeats.
         var ids: [UUID: Int] = [:]

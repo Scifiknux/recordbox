@@ -349,10 +349,10 @@ struct WorkspaceView: View {
                 ui.deleteCandidate = nil
             }
         } message: { Text("Tracks and audio files remain in your library.") }
-        .alert("Recordbox", isPresented: Binding(get: { !ui.usbTransferOpen && store.usbOutboundOffer == nil && (store.error != nil || player.error != nil) }, set: { if !$0 { store.error = nil; player.error = nil } })) {
+        .alert("PrepDecks", isPresented: Binding(get: { !ui.usbTransferOpen && store.usbOutboundOffer == nil && (store.error != nil || player.error != nil) }, set: { if !$0 { store.error = nil; player.error = nil } })) {
             Button("OK") { store.error = nil; player.error = nil }
         } message: { Text(store.error ?? player.error ?? "") }
-        .alert("Recordbox", isPresented: Binding(get: { !ui.usbTransferOpen && store.usbOutboundOffer == nil && store.notice != nil }, set: { if !$0 { store.notice = nil } })) {
+        .alert("PrepDecks", isPresented: Binding(get: { !ui.usbTransferOpen && store.usbOutboundOffer == nil && store.notice != nil }, set: { if !$0 { store.notice = nil } })) {
             Button("OK") { store.notice = nil }
         } message: { Text(store.notice ?? "") }
         .confirmationDialog("Remove selected tracks?", isPresented: Binding(get: { !ui.pendingRemovalIDs.isEmpty }, set: { if !$0 { ui.pendingRemovalIDs = [] } }), titleVisibility: .visible) {

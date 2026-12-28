@@ -357,7 +357,7 @@ def serve(db, library_id, bind, host, port, use_xml=False):
         with ThreadingHTTPServer((bind, port), make_handler(db, library_id, token, use_xml)) as server:
             server.socket = context.wrap_socket(server.socket, server_side=True)
             port = server.server_address[1]
-            print("Open Recordbox Mobile → Desktop Sync and paste this PRIVATE pairing code.", flush=True)
+            print("Open PrepDecks → Desktop Sync and paste this PRIVATE pairing code.", flush=True)
             print(pair_code(f"https://{host}:{port}", token, fingerprint), flush=True)
             print(f"Listening on https://{host}:{port}. Pairing expires in 8 hours; press Ctrl+C to revoke and stop.", flush=True)
             try:

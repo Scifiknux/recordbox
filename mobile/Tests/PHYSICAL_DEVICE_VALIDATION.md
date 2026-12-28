@@ -1,10 +1,12 @@
 # Physical-device validation
 
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
+
 ## Deployment status — December 14, 2026
 
 CJiPhone is paired and available as an iPhone 17 Pro running iOS 27.2.1. The project targets iOS/iPadOS 17 or later. Development team KUXBMU9W4Y identifies CJ Pollock in the installed Apple Development certificate and has been selected for the app.
 
-After Apple Account setup, the signed build succeeded and Xcode installed and launched Recordbox Mobile on CJiPhone on December 14, 2026 (process 4539). Signing used CJ Pollock team KUXBMU9W4Y and the iOS Team Provisioning Profile for `com.scifiknux.recordbox.mobile`. The earlier missing-account/profile blocker is resolved. Physical USB folder access and audible playback remain unvalidated.
+After Apple Account setup, the signed build succeeded and Xcode installed and launched the app on CJiPhone on December 14, 2026 (process 4539). Signing used CJ Pollock team KUXBMU9W4Y and the development provisioning profile. The earlier missing-account/profile blocker is resolved. Physical USB folder access and audible playback remain unvalidated.
 
 ## Disposable-media test procedure
 
@@ -14,7 +16,7 @@ Record the device/OS, app revision, drive model, filesystem, adapter/power setup
 2. Compare track counts, metadata, nested playlist names, order, and duplicate membership with the source library. Confirm dual-format detection; OneLibrary-only drives must report unsupported.
 3. Play known MP3, AAC/M4A, WAV, and AIFF samples where available. Record audible playback, pause/resume, scrubbing, waveform loading, and any codec failures. Confirm file paths containing spaces and Unicode work.
 4. Edit metadata, playlist order, and cues. Relaunch and reselect the same root to check draft persistence. Confirm the UI identifies edits as preparation drafts.
-5. Save a prep snapshot and import a small audio file. Confirm new files appear only in Recordbox Prep and original audio and all PIONEER files remain byte-identical to the untouched copy.
+5. Save a prep snapshot and import a small audio file. Confirm new files appear only in the folder ending in ` Prep` and original audio and all PIONEER files remain byte-identical to the untouched copy.
 6. Disconnect using the app action while playing; confirm playback stops. Reconnect and reopen. On the disposable copy only, also test an unexpected unplug during playback and reopening afterward. Record errors, hangs, and draft recovery.
 7. Cancel the Files picker, choose a folder without PIONEER, and test read-only media if available. Errors should leave the existing library usable.
 8. Repeat relevant steps on a physical iPad. Simulator results do not establish physical USB behavior.
@@ -138,7 +140,7 @@ Fixed three experimental writer conventions: path-derived ANLZ directory hashes 
 
 Fixed the app's 128 MB aggregate analysis guard: a valid 364 MB analysis folder no longer fails as a generic damaged database. Runtime stores now use lightweight references with per-track loading and revision revalidation. Added HardwareScanTests, passing with a 135 MB synthetic library, changed-file rejection and the actual copied USB's 1,620 unambiguous analysis sets. The older eager helper remains bounded for small parser fixtures; runtime paths use hardwareIndex. Catalog and analysis-refresh errors are distinguished. Current USB files were left unchanged and its PIONEER tree was preserved privately for diagnosis.
 
-Final verification for this follow-up: signed-device and simulator builds passed after all changes; transfer-store regressions passed with streaming analysis indexing, including selective cue replacement and persistence. DeviceSQL reader regressions also passed. Installation on CJiPhone was attempted but CoreDevice error 4016 reported the device unavailable; the fixed signed build is ready in /tmp/recordbox-device-build. Physical deployment and exact corruption-error confirmation remain outstanding.
+Final verification for this follow-up: signed-device and simulator builds passed after all changes; transfer-store regressions passed with streaming analysis indexing, including selective cue replacement and persistence. DeviceSQL reader regressions also passed. Installation on CJiPhone was attempted but CoreDevice error 4016 reported the device unavailable; the fixed signed build is ready in /tmp/*-device-build. Physical deployment and exact corruption-error confirmation remain outstanding.
 
 ## Screenshot-confirmed inbound failure and compact selection
 
@@ -150,7 +152,7 @@ Wireless deployment follow-up: after the user toggled iPhone Wi-Fi and reconnect
 
 ## Live USB connection termination — December 16
 
-While the user reproduced a freeze/crash, devicectl observed RecordboxMobile PID 12794 and awaitTermination recorded terminatingSignal 9, without a core dump. The process exited before Instruments Activity Monitor could attach. No matching new app crash/termination report appeared in three subsequent systemCrashLogs inventories, so memory pressure versus watchdog termination is not established. Earlier jetsam files mention an older app process but do not explain this event. The phone library snapshot remained readable with 61 tracks, all with local audio references and transfer hashes. These diagnostics were preserved privately; no USB mutation or library reset was performed.
+While the user reproduced a freeze/crash, devicectl observed the app running as PID 12794 and awaitTermination recorded terminatingSignal 9, without a core dump. The process exited before Instruments Activity Monitor could attach. No matching new app crash/termination report appeared in three subsequent systemCrashLogs inventories, so memory pressure versus watchdog termination is not established. Earlier jetsam files mention an older app process but do not explain this event. The phone library snapshot remained readable with 61 tracks, all with local audio references and transfer hashes. These diagnostics were preserved privately; no USB mutation or library reset was performed.
 
 Inspection found automatic reconciliation decoded/cached every USB analysis set before identity matching against those 61 tracks. Reordered it to establish local identities/sizes, hash possible USB matches, then decode/cache only matched songs. Full SHA-256 still decides identity, duplicate USB hash matches remain skipped, and unavailable hardware fields preserve local values. Empty local libraries skip automatic analysis reconciliation. A regression supplies a structurally valid but invalid-to-decode waveform for an unrelated audio file and verifies connection does not decode it.
 

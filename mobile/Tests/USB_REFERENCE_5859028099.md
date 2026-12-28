@@ -1,10 +1,12 @@
 # Rekordbox USB reference: 5859028099
 
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
+
 ## Read-only inspection — December 16, 2026
 
 The user supplied this drive in response to the request for a Rekordbox export reference. It was inspected without writing to the USB. All 288 copied PIONEER file hashes were rechecked afterward and remained identical. No audio was copied, transcoded, removed or modified. The drive is FAT32, approximately 250 GB. This inspection does not independently establish the AZ firmware used or verify hardware playback.
 
-Private development reference data is stored outside the repository at `~/Library/Application Support/Recordbox Development/USB References/5859028099-20261216` (restricted directory permissions). It includes encrypted and verified decrypted catalog copies, ANLZ/artwork/settings, manifests and reports. **Do not commit or upload these user-library files.** Temporary inspection copies also remain under `/tmp/recordbox-reference-5859028099`.
+Private development reference data is stored outside the repository at `~/Library/Application Support/* Development/USB References/5859028099-20261216` (restricted directory permissions). It includes encrypted and verified decrypted catalog copies, ANLZ/artwork/settings, manifests and reports. **Do not commit or upload these user-library files.** Temporary inspection copies also remain under `/tmp/*-reference-5859028099`.
 
 ## Inventory and agreement
 

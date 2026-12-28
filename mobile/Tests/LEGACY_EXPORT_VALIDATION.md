@@ -1,5 +1,7 @@
 # Mobile legacy Device Library export
 
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
+
 Current implementation on `mobile/ios-foundation`: native Swift DeviceSQL serialization,
 ported from desktop `app/src/export/pdb.rs` (`write_database`, string/row encoding) and
 `app/src/export/usb.rs` (`try_build_export_pdb`, track and playlist tables).
@@ -63,13 +65,13 @@ Run from the repository root. Use a fresh temporary directory, never `/Volumes`.
 
 ```sh
 swiftc -module-cache-path /tmp/rb-mobile-test-cache \
-  mobile/RecordboxMobile/Sources/LibraryModel.swift \
-  mobile/RecordboxMobile/Sources/LibrarySync.swift \
-  mobile/RecordboxMobile/Sources/DeviceLibrary.swift \
-  mobile/RecordboxMobile/Sources/LegacyDeviceLibrary.swift \
-  mobile/RecordboxMobile/Sources/AudioAnalysis.swift \
-  mobile/RecordboxMobile/Sources/AudioImport.swift \
-  mobile/RecordboxMobile/Sources/WaveformData.swift \
+  mobile/*Mobile/Sources/LibraryModel.swift \
+  mobile/*Mobile/Sources/LibrarySync.swift \
+  mobile/*Mobile/Sources/DeviceLibrary.swift \
+  mobile/*Mobile/Sources/LegacyDeviceLibrary.swift \
+  mobile/*Mobile/Sources/AudioAnalysis.swift \
+  mobile/*Mobile/Sources/AudioImport.swift \
+  mobile/*Mobile/Sources/WaveformData.swift \
   mobile/Tests/LegacyExportTests.swift -o /tmp/rb-legacy-export-tests
 /tmp/rb-legacy-export-tests /tmp/rb-legacy-fixtures-NEW
 ```
@@ -86,7 +88,7 @@ python3 mobile/Tests/Tools/validate_legacy_export.py /tmp/rb-legacy-fixtures-NEW
 The independent script invokes both Java tools, checks 60 track rows across initial,
 metadata/reordered and sparse playlist exports, Unicode, stable IDs, sibling/folder order,
 shared/repeated/empty memberships, every audio/analysis reference and unchanged shared
-asset bytes. It does not use Recordbox's PDB parser.
+asset bytes. It does not use PrepDecks's PDB parser.
 
 Verified locally on 2026-12-19:
 
@@ -140,8 +142,11 @@ python3 mobile/Tests/Tools/check_flac_seek.py /tmp/rb-legacy-fixtures-NEW
 ```
 
 The check compares every entry with packet timestamps, lengths and offsets
-relative to the first packet. The PVB2 layout follows the format described in
-[rbxport's FLAC notes](https://github.com/chrisle/rbxport/blob/main/crates/rbl-export/src/flac_seek.rs).
+relative to the first packet. A PVB2 index contains a 32-byte header and 400
+big-endian records of 20 bytes each, totalling 8,032 bytes. Each record stores
+a 64-bit packet timestamp, a 64-bit relative byte offset and a 32-bit duration.
+For slot `i`, select the last packet starting at or before
+`i × floor(total samples / 400)`.
 The Swift implementation queries Core Audio. It preserves existing PVB2 tags
 and omits a new one if exact translation is unavailable. The seek probes do
 not verify every frame's CRC or establish player load time.

@@ -1,11 +1,13 @@
 # Practice validation
 
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
+
 Run from the repository root on a Mac with Xcode.
 
 ```sh
 work=$(mktemp -d)
 clang -Wall -Werror -O2 -fsanitize=address,undefined \
-  mobile/Tests/PracticeDSPTests.c mobile/RecordboxMobile/Sources/PracticeDSP.c \
+  mobile/Tests/PracticeDSPTests.c mobile/*Mobile/Sources/PracticeDSP.c \
   -o "$work/dsp"
 "$work/dsp"
 ```

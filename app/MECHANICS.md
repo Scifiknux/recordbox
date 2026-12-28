@@ -1,16 +1,12 @@
-# PrepDeck mechanics sheet
+# Desktop mechanics
+
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
 
 Rules, constants and formulas the app implements, with where each came from. "Estimated" means the
 value was looked for (decompiler, prior research, real files) and not found, so a reasoned value is
 used instead.
 
-Sources used:
-- **REA**: the earlier read-only investigation of the installed rekordbox 7.2.19 binary at
-  `~/Developer/rekordbox-rea` (instruction-level traces with function addresses).
-- **Fixtures**: real rekordbox-made exports kept as open-source test data (rekordcrate
-  `demo_tracks` and `empty`, pyrekordbox sample export, rekordbox-pdb `one-song`), read byte by byte.
-- **Skin/Resources**: `/Applications/rekordbox 7/rekordbox.app/Contents/Resources` and the
-  person's screenshots in `reference/`.
+The source column distinguishes earlier binary observations (REA) from exported test files (fixtures) and interface observations (Skin/Resources). The test files include empty, single-track and populated libraries.
 
 ## USB drive layout
 
@@ -33,11 +29,11 @@ Sources used:
 - 4096-byte pages; page 0 header: `0, page_size, num_tables, next_unused_page, unknown(5), sequence, 0`, then 16-byte table pointers `type, empty_candidate, first_page, last_page`. (fixtures)
 - Each table: index page (flags `0x64`, index header `1fff 1fff 03ec next_off page next 03ffffff 0 count 1fff`, entries `0x1ffffff8`, last 20 bytes zero), data pages (flags `0x24`), then an empty candidate page. Empty table: index `next` = empty candidate, index content next = `0x03ffffff`. (fixtures)
 - Page header 0x28 bytes; packed row counts 13+11 bits; free/used sizes; data header `u5 = rows written in the batch` (fixture pattern u5+u6 = rows).
-- Row groups: 16 offsets stored backwards from the page end, 36 bytes per group; group *g* base = 4096 − 36g; flags at base−4, mirror at base−2; row *i* offset at base−6−2i; rows 4-byte aligned. (fixtures + rekordcrate)
+- Row groups: 16 offsets stored backwards from the page end, 36 bytes per group; group *g* base = 4096 − 36g; flags at base−4, mirror at base−2; row *i* offset at base−6−2i; rows 4-byte aligned. (fixtures)
 - Strings: short ASCII `((len+1)<<1)|1`; long ASCII `0x40, u16 len+4, 0`; UTF-16LE `0x90, u16 len+4, 0`; UTF-16 aligned to 4. (fixtures)
 - Tables written in order 0–19: tracks, genres, artists, albums, labels, keys, colours, playlist tree, playlist entries, 9, 10, history playlists, history entries, artwork, 14, 15, columns (27 static rows), menu (22 static rows), table 18 (17 static rows), sync history (1 row: date, "1000"). Static rows copied from real exports.
 - Track row: 0x5C fixed bytes (subtype 0x24, index_shift 0x20·row, bitmask 0x000c0700, sample rate, composer, size, …, tempo = BPM×100, ids, disc, play count, year, bit depth, seconds, 0x29, colour, rating 0–5, file type) + 21 string offsets: `"" lyricist "3" "3" "" message "" autoload("ON") "" "" date_added release mix "" analyze_path analyze_date comment title "" filename path`. (fixtures)
-- File type codes: MP3 1, M4A 4, FLAC 5, WAV 11, AIFF 12. (rekordcrate)
+- File type codes: MP3 1, M4A 4, FLAC 5, WAV 11, AIFF 12.
 - Colours table: Pink, Red, Orange, Yellow, Green, Aqua, Blue, Purple (ids 1–8). (fixtures)
 - Keys table: names in classic notation, ids assigned by first use. (fixtures)
 - exportExt.pdb: 9 tables; table 3 tag rows (subtype 0x0680, parent, position, id, category flag, name), table 4 tag↔track rows (`0, track, tag, 3`), table 7 one static row. (fixtures)
@@ -53,7 +49,7 @@ Sources used:
 
 - PMAI header 28 bytes `…00000001 00010000 00010000 00000000`. (fixtures)
 - PQTZ: header `0, 0x00080000, count`; beat = `u16 beat-in-bar, u16 BPM×100, u32 ms`. (fixtures)
-- PCPT (56 bytes): hot cue number (A=1), status 4 for active loop, `0x00100000`, prev/next order, type 1 point / 2 loop, `0x03e8`, start ms, end ms or `0xffffffff`. (rekordcrate)
+- PCPT (56 bytes): hot cue number (A=1), status 4 for active loop, `0x00100000`, prev/next order, type 1 point / 2 loop, `0x03e8`, start ms, end ms or `0xffffffff`.
 - PCP2 (88 bytes + comment): hot cue no., type, `0x03e8`, times, memory colour id, loop size 0/0, UTF-16BE comment, hot cue colour index + RGB. (public populated record)
 - Waveform value ranges matched to real files: PWAV height ≤31, PWV2 ≤15, PWV3/PWV5 height ≤31, PWV6 bands ≤43, PWV7 ≤127. (fixture statistics)
 - New analyses use separate stereo filters for Blue, RGB and 3Band. Detail has ceil(samples × 150 / rate) frames. The 400/100 Blue previews use the beat sensor when that sensor runs. The 1,200-column 3Band overview determines the three PWVC gains in hundredths. The enlarged view works from millisecond peaks while a track is loaded.
@@ -62,23 +58,23 @@ Sources used:
 
 ### USB evidence notes, 2026-11-17 device pass (tests: `export::usb_fix_test`, `export::device_feature_test`)
 
-Fixtures: rekordcrate `demo_tracks` (2022) and `num_rows` (2024, 3,886 tracks), fragmede `bigger-export`/`one-song` (2024), 100 local rekordbox 7 analysis sets (`oracle/anlzpairs.tsv`).
+The test set included a 3,886-track export, smaller libraries and 100 local analysis sets.
 
-- **Strings.** Longest string in 3,886 real track rows is a 255-character comment; Recordbox cuts every database string at 255 characters and halves the longest free-text slots if a track row would still exceed a page (4,050 bytes). rekordbox's own limit is not established beyond that observation. Long forms (0x40 and 0x90) both start on a 4-byte boundary (50/50 and 1,225/1,225 in num_rows). Short form up to 126 characters, long ASCII from 128 (127 unobserved).
+- **Strings.** Longest string in 3,886 real track rows is a 255-character comment; the desktop app cuts every database string at 255 characters and halves the longest free-text slots if a track row would still exceed a page (4,050 bytes). rekordbox's own limit is not established beyond that observation. Long forms (0x40 and 0x90) both start on a 4-byte boundary (50/50 and 1,225/1,225 in num_rows). Short form up to 126 characters, long ASCII from 128 (127 unobserved).
 - **ISRC** (track string 0): `90 <len=text+6, u16> 00 03 <ASCII> 00`, e.g. `90 12 00 00 03 "DEOQ91710032" 00`. Round trip of all ISRCs in num_rows is byte-identical.
-- **Track string slots 2/3/6.** Slots 2 and 3 are counters starting at "1" (num_rows: slot 2 = 1 in 3,008 rows, up to 6+; slot 3 = 1 in 3,885); slot 6 is "ON" in every 2024 row. New rows get "1"/"1"/"ON"; slot 2 is incremented when Recordbox exports a row again. The 2022 demo's "3"/"3"/"" is an older version's thrice-exported drive.
-- **Key names** are the stored spelling, mixed on one drive ("Emin", "Fmaj", "2d", "7m", "Bbm"): `key_text` when set, else the classic name. **Dates** are 10 characters or empty. **Duration**: whole seconds; the only two rows with known audio (172.43 s -> 172, 128.05 s -> 128) do not separate cutting from rounding. Recordbox cuts (unverified). **Tempo** of a multi-anchor grid: beats / time (no real multi-tempo export was available).
-- **Table 19** (sync history): one 40-byte row per export (48 with an 11-character label), earlier rows flagged deleted but kept, page flags 0x34 once rows are deleted, second flag word = rows touched (old + new). Third string is a device label ("ZAKS BACKUP" in num_rows); this is where "Device Name" is written. What rekordbox does when the page is full is unknown; Recordbox starts a new page.
+- **Track string slots 2/3/6.** Slots 2 and 3 are counters starting at "1" (num_rows: slot 2 = 1 in 3,008 rows, up to 6+; slot 3 = 1 in 3,885); slot 6 is "ON" in every 2024 row. New rows get "1"/"1"/"ON"; slot 2 is incremented when the desktop app exports a row again. The 2022 demo's "3"/"3"/"" is an older version's thrice-exported drive.
+- **Key names** are the stored spelling, mixed on one drive ("Emin", "Fmaj", "2d", "7m", "Bbm"): `key_text` when set, else the classic name. **Dates** are 10 characters or empty. **Duration**: whole seconds; the only two rows with known audio (172.43 s -> 172, 128.05 s -> 128) do not separate cutting from rounding. the desktop app cuts (unverified). **Tempo** of a multi-anchor grid: beats / time (no real multi-tempo export was available).
+- **Table 19** (sync history): one 40-byte row per export (48 with an 11-character label), earlier rows flagged deleted but kept, page flags 0x34 once rows are deleted, second flag word = rows touched (old + new). Third string is a device label ("ZAKS BACKUP" in num_rows); this is where "Device Name" is written. What rekordbox does when the page is full is unknown; the desktop app starts a new page.
 - **Tables 9, 10, 14, 15** are empty in every fixture; layouts unknown. Their pages are written back unchanged. No Hot Cue Bank List layout for export.pdb could be established (OneLibrary has `hotCueBankList`/`hotCueBankList_cue`, not written).
-- **Colour table (6)**: `u32 0, u8 id, u8 id, u16 0, name`; the user's Color Comments are written as the names (rekordcrate documents the name as user-defined; no fixture with renamed colours).
-- **Artwork**: `a<N>.jpg` in folder `N/20+1` (five digits); all 2,178 real rows follow it. Numbers are not reused. One file per distinct picture (2,178 rows for 3,886 tracks); Recordbox recognises a picture by SHA-256 of the local artwork file (`/.Recordbox/artwork.json`).
-- **Background Color / device name on players**: DEVSETTING.DAT has no field for either (payload 9/10/13/14/15/16 = WaveDispStyle, WaveFormColor, WaveCurrentPos, WaveFormDivisions, ImageOnJogDisplay, DispUsrnameOnScreen). rekordbox keeps `deviceName` and `backGroundColorType` in OneLibrary's `property` table. No `djprofile.nxs` evidence found. Background Color is kept only in `/.Recordbox/props.json`.
+- **Colour table (6)**: `u32 0, u8 id, u8 id, u16 0, name`; the user's Color Comments are written as the names (no fixture with renamed colours was available).
+- **Artwork**: `a<N>.jpg` in folder `N/20+1` (five digits); all 2,178 real rows follow it. Numbers are not reused. One file per distinct picture (2,178 rows for 3,886 tracks); the desktop app recognises a picture by SHA-256 of the local artwork file (`/.*/artwork.json`).
+- **Background Color / device name on players**: DEVSETTING.DAT has no field for either (payload 9/10/13/14/15/16 = WaveDispStyle, WaveFormColor, WaveCurrentPos, WaveFormDivisions, ImageOnJogDisplay, DispUsrnameOnScreen). rekordbox keeps `deviceName` and `backGroundColorType` in OneLibrary's `property` table. No `djprofile.nxs` evidence found. Background Color is kept only in `/.*/props.json`.
 - **PQT2** (EXT): header 56 bytes: 0, 0x01000002, 0, first PQTZ entry, last PQTZ entry, beat count, sum over all PQTZ entries of beat+tempo+ms, 8 zero bytes; body one u16 per beat = microseconds within the millisecond. PQTZ milliseconds are cut, not rounded. Reproduced byte for byte for 102/102 real files. Multi-tempo files not observed.
-- **PCP2**: 30/32 = microseconds within the millisecond of start/end, 36/38 = beat-loop size numerator/denominator (both or neither), tail after palette+RGB = seek data (4 x u64, 2 x u32: sample position, byte offset, frame length per end). Seek data is written as zeros (rekordbox does the same without decoder data). No real loop record was available; num/den = loop length in beats as a fraction is rekordcrate's description. No local file has PCP2 entries (rekordbox keeps cues in master.db).
+- **PCP2**: 30/32 = microseconds within the millisecond of start/end, 36/38 = beat-loop size numerator/denominator (both or neither), tail after palette+RGB = seek data (4 x u64, 2 x u32: sample position, byte offset, frame length per end). Seek data is written as zeros (rekordbox does the same without decoder data). No real loop record was available; num/den = loop length in beats as a fraction is an unverified interpretation. No local file has PCP2 entries (rekordbox keeps cues in master.db).
 - **.3EX** (rekordbox 7): not PMAI but MessagePack: map `{"embedding": {11 keys such as "d4": f64, "d5": [64 floats], ...}}`, about 6.4 KB. Not derivable; passed through unchanged for tracks synced from rekordbox. Whether rekordbox itself copies it to a USB is not established (no rekordbox 7 device export at hand).
 - **Paths**: decomposed (Apple NFD) on HFS+, precomposed elsewhere; the 48-character caps are counted on the precomposed text. 4 GB limit and folder-entry check (65,536 entries) on FAT32 only.
 - **Journal**: "D" lines list files to delete after publication; recovery after "P" carries them out.
-- Recordbox's own files on a drive: `/.Recordbox/device.json` (sources), `cues.json`, `nodes.json` (library playlist ID -> device node), `artwork.json`, `sync.json` (Sync Manager), `props.json`.
+- The desktop app's own files on a drive: `/.*/device.json` (sources), `cues.json`, `nodes.json` (library playlist ID -> device node), `artwork.json`, `sync.json` (Sync Manager), `props.json`.
 
 ## Cue / XML behaviour (for import and export)
 

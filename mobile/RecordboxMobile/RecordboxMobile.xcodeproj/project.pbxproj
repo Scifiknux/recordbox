@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+				AAE100000000000000000001 /* LICENSE */ = {isa = PBXBuildFile; fileRef = AAE200000000000000000001; };
+				AAE100000000000000000000 /* PrivacyInfo.xcprivacy */ = {isa = PBXBuildFile; fileRef = AAE200000000000000000000; };
         AABC00000000000000000001 /* LegacyDeviceLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = AABC00000000000000000002 /* LegacyDeviceLibrary.swift */; };
         ACD300000000000000000001 /* PracticeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD300000000000000000002 /* PracticeView.swift */; };
         ACD400000000000000000001 /* PracticeHardware.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD400000000000000000002 /* PracticeHardware.swift */; };
@@ -31,6 +33,8 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+				AAE200000000000000000001 /* LICENSE */ = {isa = PBXFileReference; path = "../../LICENSE"; sourceTree = SOURCE_ROOT; };
+				AAE200000000000000000000 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = "PrivacyInfo.xcprivacy"; sourceTree = SOURCE_ROOT; };
         AABC00000000000000000002 /* LegacyDeviceLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegacyDeviceLibrary.swift; sourceTree = "<group>"; };
         ACD300000000000000000002 /* PracticeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PracticeView.swift; sourceTree = "<group>"; };
         ACD400000000000000000002 /* PracticeHardware.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PracticeHardware.swift; sourceTree = "<group>"; };
@@ -83,6 +87,8 @@
 		000000000000000000000003 = {
 			isa = PBXGroup;
 			children = (
+				AAE200000000000000000001 /* LICENSE */,
+				AAE200000000000000000000 /* PrivacyInfo.xcprivacy */,
 				000000000000000000000004 /* Sources */,
 				000000000000000000000005 /* Products */,
 				90179EF030D11C06004C3994 /* Resources */,
@@ -181,6 +187,8 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AAE100000000000000000001 /* LICENSE */,
+				AAE100000000000000000000 /* PrivacyInfo.xcprivacy */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -242,7 +250,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "Recordbox Mobile";
+				INFOPLIST_KEY_CFBundleDisplayName = "PrepDecks";
 				INFOPLIST_KEY_LSRequiresIPhoneOS = YES;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your paired Recordbox desktop to import tracks and playlists.";
@@ -275,7 +283,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "Recordbox Mobile";
+				INFOPLIST_KEY_CFBundleDisplayName = "PrepDecks";
 				INFOPLIST_KEY_LSRequiresIPhoneOS = YES;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your paired Recordbox desktop to import tracks and playlists.";

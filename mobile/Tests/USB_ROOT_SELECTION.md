@@ -1,5 +1,7 @@
 # USB root selection and confirmed replacement
 
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
+
 USB connection and export now accept a verified external volume root. Music import remains a separate workflow that can use local/cloud/provider files.
 
 The system Files picker still presents directories from multiple locations. The app validates the returned URL after selection; it does not claim to remove those locations from Apple's picker. It requires a directory, no root symlink, a volume-root indication or equality with the volume URL, local media, a nonempty volume UUID and no ubiquitous/cloud indication. Internal storage is rejected. Positive external evidence is either `volumeIsInternal == false`, or an omitted internal flag together with removable/ejectable media. Read-only drives can be opened, but cannot be export destinations. Unknown volume identity/classification is rejected.
@@ -15,7 +17,7 @@ Public volume properties identify external/removable storage, not a guaranteed p
 3. Select **Write to USB**. The connected root is reused when available; otherwise grant access through Files.
 4. A confirmation names the actual volume and explains that its existing root contents will be replaced, with old contents retained in a hidden recovery directory.
 5. On confirmation, the app rechecks the volume identity and read-only status. It validates staged hashes and provider-reported capacity, then rechecks identity immediately before any move.
-6. Existing visible contents and owned interrupted-export artifacts move to `.recordbox-reset-<UUID>/`. A durable `.recordbox-test-reset.json` plan allows interrupted moves to resume. Conflicting or unexpected recovery state stops the operation without deleting data.
+6. Existing visible contents and owned interrupted-export artifacts move to `.*-reset-<UUID>/`. A durable `.*-test-reset.json` plan allows interrupted moves to resume. Conflicting or unexpected recovery state stops the operation without deleting data.
 7. The existing publisher copies into the now-empty visible root with its checksum/transaction/resume protections. Existing native libraries are archived rather than merged; the new catalog is OneLibrary only.
 
 **Resume interrupted export** is separate and requires the exact matching transaction/candidate. It does not authorize replacing a completed library. The completed-replacement recovery copy and prior hidden recovery directories remain on the USB, so they still consume space. This operation is not filesystem formatting or permanent erasure. A provider can omit/overstate capacity; actual copy errors remain possible and retain the stage/journal. A completed recovery restore/cleanup UI is still outstanding; manual recovery is described below.
@@ -35,5 +37,3 @@ For manual restoration of a completed replacement, preserve the current new expo
 - USBReplacementStoreTests on iOS Simulator: mismatched drive identity blocks mutation; confirmed replacement preserves a legacy catalog and publishes a new catalog; phone cues unchanged; default connection rejects local storage.
 - TransferStoreTests and ConversionSyncTests passed using explicit isolated test inspectors. Production defaults still use actual volume metadata.
 - Device and simulator builds passed. The automated tests did not write to a physical USB. After installation, the user selected/confirmed 5859028099 in the app and publication advanced to 996/1013 files, then returned to idle. The app's final success/error message is awaiting user confirmation. NEVERMORE was inspected read-only only. No commit/push was performed.
-
-References: [Apple directory access](https://developer.apple.com/documentation/uikit/providing-access-to-directories), [volume root](https://developer.apple.com/documentation/foundation/urlresourcekey/volumeurlkey), [volume status](https://developer.apple.com/documentation/foundation/urlresourcevalues).

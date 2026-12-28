@@ -1,12 +1,12 @@
 # Offline tempo and grid research — December 16, 2026
 
-Sources were inspected read-only in separate `/tmp` checkouts. No JavaScript runtime, Node server, browser DSP, FFmpeg, cloud model, or third-party source code was added to the mobile application.
+Tempo and grid estimation run locally in Swift.
 
-| Project / inspected revision | Useful technique | Mobile decision |
-| --- | --- | --- |
-| [beat-grid](https://github.com/nguyenthienthanh/beat-grid), `00df15b3e2474bb30233c5e3a0ab5aff1805270e` | Positive log-energy onset changes, autocorrelation, expected-tempo prior and phase chosen across repeated onsets | Independently implement compressed multiband onset energy and global steady-tempo/phase fitting in Swift. MIT source; no copied implementation. |
-| [Master Beater](https://github.com/DeeKozman/master-beater), `de83a582baf2ac11c66d99e4cc7c07a4ce7fd0d8` | 40–150 Hz bass filtering, peak interval histogram, visible editable beat sequence and explicit beat-one control | Useful kick emphasis and editor reference. No license granting code reuse was found in the checkout; no source copied. Its Node/FFmpeg rendering and stretching are outside the mobile scope. |
-| [audiojs/beat](https://github.com/audiojs/beat), `ba1a223805421e248a7a7ea87b41d9dfde1ba08a` | Spectral/energy/multiband onset alternatives, autocorrelation/comb tempo estimation, phase fitting and dynamic-programming beat tracking | Use independent multiband onset and comb phase-coherence concepts. Keep a steady grid by default; unrestricted DP tempo variation would conflict with the requested steady-tempo policy. MIT source; no copied implementation. |
+| Useful technique | Mobile decision |
+| --- | --- |
+| Positive log-energy onset changes, autocorrelation, expected-tempo prior and phase chosen across repeated onsets | Independently implement compressed multiband onset energy and global steady-tempo/phase fitting in Swift. MIT source; no copied implementation. |
+| 40–150 Hz bass filtering, peak interval histogram, visible editable beat sequence and explicit beat-one control | Useful kick emphasis and editor reference. No license granting code reuse was found in the checkout; no source copied. Its Node/FFmpeg rendering and stretching are outside the mobile scope. |
+| Spectral/energy/multiband onset alternatives, autocorrelation/comb tempo estimation, phase fitting and dynamic-programming beat tracking | Use independent multiband onset and comb phase-coherence concepts. Keep a steady grid by default; unrestricted DP tempo variation would conflict with the requested steady-tempo policy. MIT source; no copied implementation. |
 
 ## Native version 3
 

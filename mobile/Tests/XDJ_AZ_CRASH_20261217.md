@@ -1,12 +1,14 @@
 # XDJ-AZ track-load reboot investigation — December 17, 2026
 
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
+
 The user reports repeatable XDJ-AZ reboots immediately after loading tracks from the iPhone export, before pressing Play. Playlists, track titles, waveforms and cue positions briefly appear. Hardware playback has **failed validation**. Software parsing success is not proof of hardware compatibility. The precise reboot trigger is not yet established.
 
 ## Preserved evidence
 
 - Working Rekordbox drive: NEVERMORE, FAT32, volume UUID `CAF87156-8912-3A68-B52F-1A3CD10E100B`; 1,583 OneLibrary tracks. No writes were made to this drive.
 - Disposable app drive: 5859028099, FAT32, UUID `B26CAEEC-A217-3C82-8382-C6D64B95885F`; 25 AAC tracks, 75 ANLZ files, export manifest revision 2. All 101 original manifest files were backed up and hashes verified before publication of any diagnostic candidate.
-- Private snapshots: `~/Library/Application Support/Recordbox Development/USB Diagnostics/AZ-crash-20261217/`. Includes both PIONEER trees, authenticated/decrypted catalogs, analysis inventories/headers, full original app audio, original manifest, publication journal and matched-audio report. No user media is bundled in the repository.
+- Private snapshots: `~/Library/Application Support/* Development/USB Diagnostics/AZ-crash-20261217/`. Includes both PIONEER trees, authenticated/decrypted catalogs, analysis inventories/headers, full original app audio, original manifest, publication journal and matched-audio report. No user media is bundled in the repository.
 - The user described firmware as the second-most-recent update; exact installed version remains unconfirmed. No firmware update was performed.
 
 Both original catalogs authenticate with the native OneLibrary reader and pass SQLite integrity checks. All 25 app audio files match the corresponding NEVERMORE files byte-for-byte; unsupported/damaged copies are therefore not established as the cause. No hardware crash dump was obtained.
@@ -50,7 +52,7 @@ No need to repeat the same failing case across every track. Keep NEVERMORE uncha
 
 ## Recovery
 
-The old app export remains both in the private snapshot above and in the USB's hidden `.recordbox-before-diagnostic-20261217/` directory. ALPHATHETA REC and unrelated roots were preserved. Publication used a fully copied/hash-verified hidden next tree before swapping only Contents, PIONEER and the exporter manifest. A local `publication-journal.json` records the exact completed steps. No filesystem-wide format/erase was used.
+The old app export remains both in the private snapshot above and in the USB's hidden `.*-before-diagnostic-20261217/` directory. ALPHATHETA REC and unrelated roots were preserved. Publication used a fully copied/hash-verified hidden next tree before swapping only Contents, PIONEER and the exporter manifest. A local `publication-journal.json` records the exact completed steps. No filesystem-wide format/erase was used.
 
 To restore, eject from the AZ, reconnect the disposable drive, verify its UUID, preserve hardware results and the diagnostic export, then restore **all three** original Contents, PIONEER and manifest together from the verified backup. Do not combine a catalog from one variant with another's analysis/audio tree. This is a developer recovery procedure; no completed-export rollback UI is claimed.
 
@@ -64,7 +66,6 @@ To restore, eject from the AZ, reconnect the disposable drive, verify its UUID, 
 
 Tools: `Tools/prepare_az_crash_comparison.py` creates a **new local** candidate from preserved snapshots; `Tools/validate_az_crash_comparison.py` independently inspects it or the published USB. Native encryption is performed by a temporary harness using OneLibrary.encode, while independent validation uses the development-only SQLCipher library. Neither desktop dependency is added to the mobile runtime.
 
-Format references: [Deep Symmetry ANLZ](https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/anlz.html), [independent pyrekordbox structures](https://github.com/dylanljones/pyrekordbox/blob/master/pyrekordbox/anlz/structs.py). Unknown fields remain incompletely documented; no arbitrary values should be invented for private app state.
 
 ## Hardware results and section isolation — round 2
 
@@ -72,7 +73,7 @@ User reports **03 and 01 worked; 02 and 04 rebooted the AZ**. Thus the app-creat
 
 For Damage, the generated PWV3/PWV5/PWV7 detail has 24,045 entries versus 24,054 reference entries (nine 150 Hz entries / 60 ms shorter). The reference grid has 327 beats versus the generated 326. The generated PWV4 color-preview encoding also differs substantially from the reference. Neither count differences nor preview encoding are yet proven to cause the crash. No production writer change is being declared a fix on this evidence.
 
-The current post-hardware USB trees (128 files including files added by hardware) were copied and hash-verified into `USB Diagnostics/AZ-round1-hardware-results-20261217/`. Its hardware-result JSON records the user's report. The prior comparison remains in the on-drive hidden `.recordbox-before-sections-20261217/`; the initial original export remains in `.recordbox-before-diagnostic-20261217/`.
+The current post-hardware USB trees (128 files including files added by hardware) were copied and hash-verified into `USB Diagnostics/AZ-round1-hardware-results-20261217/`. Its hardware-result JSON records the user's report. The prior comparison remains in the on-drive hidden `.*-before-sections-20261217/`; the initial original export remains in `.*-before-diagnostic-20261217/`.
 
 A second local candidate, `Export Candidates/AZ-section-comparison-20261217/`, was built from the first round's working reference-analysis/app-metadata control. All eight entries contain the same byte-identical Damage audio, with normal hot-cue autoload enabled. Unique audio/ANLZ paths and track IDs are used. The following are section substitutions; unrelated sections and PMAI fields are preserved byte-for-byte except path/length bookkeeping.
 
@@ -107,7 +108,7 @@ Revision 4 uses a dedicated `colorPreviewColumn` encoder: bounded seven-bit low/
 
 The user proposed keeping waveforms app-only. Recommended interim behavior is to keep app-generated visualization cached locally and preserve any existing native USB waveform sections. A waveform-free new export still needs validation before offering that default; checking this is not the same as deleting reference waveforms. The current app UI has not yet gained a validated app-only export mode.
 
-Post-test round-2 payloads (90 files) were preserved with hashes under `USB Diagnostics/AZ-round2-hardware-results-20261217/`. Round 3 is prepared locally under `Export Candidates/AZ-preview-comparison-20261217/` and published only to disposable 5859028099. Prior roots remain in `.recordbox-before-preview-20261217/`, with a local step journal. NEVERMORE was not written.
+Post-test round-2 payloads (90 files) were preserved with hashes under `USB Diagnostics/AZ-round2-hardware-results-20261217/`. Round 3 is prepared locally under `Export Candidates/AZ-preview-comparison-20261217/` and published only to disposable 5859028099. Prior roots remain in `.*-before-preview-20261217/`, with a local step journal. NEVERMORE was not written.
 
 | Playlist | Contents |
 |---|---|
@@ -123,7 +124,6 @@ The candidate's corrected PWV4 bytes were produced by the actual Swift encoder (
 
 Tools: `Tools/prepare_az_preview_comparison.py`, `Tools/validate_az_preview_comparison.py`, `Tools/publish_az_diagnostics.py`. The publisher is hard-bound to the disposable volume UUID, verifies the current payload against a preserved snapshot, stages and hashes the next payload, retains old roots and journals swaps. It never formats the volume. It is a developer diagnostic, not a new production publication flow. Temporary harness executables are compiled from the native sources plus `CorrectPreview.swift` or `EncodeDiagnosticCatalog.swift`; no desktop dependency is introduced to the app.
 
-Interpretation references: [PWV4 energy lanes](https://djl-analysis.deepsymmetry.org/djl-analysis/track_metadata.html), [Beat Link waveform preview reader](https://github.com/Deep-Symmetry/beat-link/blob/main/src/main/java/org/deepsymmetry/beatlink/data/WaveformPreview.java). Hardware internals are unknown; range violations and layout errors are demonstrated, but the precise firmware exception is not available.
 
 ## Scrolling color follow-up — round 4
 
@@ -135,7 +135,7 @@ Revision 5 retains the corrected seven-bit PWV4 preview. RGB detail now normaliz
 
 WaveformColorExportTests passed on generated PCM containing separate 100 Hz, 1 kHz and 8 kHz tones. Their exported RGB values were [7,3,0], [0,7,2] and [0,1,7], with blue intensities 0,4,7. The tests also cover native-format golden lane vectors, semantic roundtrip, unchanged audio-cache decoding, legacy hardware-cache interpretation and amplitude-independent chroma. Writer regressions and both builds passed. The signed revision-5 app installed on CJiPhone.
 
-Post-hardware round-3 trees (57 files) and the user's results were preserved under `USB Diagnostics/AZ-round3-hardware-results-20261217/`. The next candidate is `Export Candidates/AZ-color-comparison-20261217/`, published only to disposable 5859028099. Its previous roots remain in `.recordbox-before-color-20261217/`, with a local publication journal. NEVERMORE was not written.
+Post-hardware round-3 trees (57 files) and the user's results were preserved under `USB Diagnostics/AZ-round3-hardware-results-20261217/`. The next candidate is `Export Candidates/AZ-color-comparison-20261217/`, published only to disposable 5859028099. Its previous roots remain in `.*-before-color-20261217/`, with a local publication journal. NEVERMORE was not written.
 
 | Playlist | Scrolling waveform source |
 |---|---|
@@ -148,7 +148,7 @@ Only the waveform sections change in 31/32; audio, cue/grid/seek sections and ap
 
 Next test: compare the large scrolling waveforms in **30, 31 and 32 under the same XDJ waveform setting**. 33 is available as the prior baseline. Report load/play stability and whether frequency-dependent color is visible. Testing RGB and 3Band separately would distinguish their different encodings. No production safety gate is removed.
 
-New tools: `GenerateWaveformColorComparison.swift`, `prepare_az_color_comparison.py`, `validate_az_color_comparison.py`. Format interpretation follows the [ANLZ reference](https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/anlz.html), including mid/high/low native ordering and separate packed RGB/height fields.
+New tools: `GenerateWaveformColorComparison.swift`, `prepare_az_color_comparison.py`, `validate_az_color_comparison.py`. The comparison checks mid/high/low native ordering and separate packed RGB/height fields.
 
 ## Preferred visual baseline
 

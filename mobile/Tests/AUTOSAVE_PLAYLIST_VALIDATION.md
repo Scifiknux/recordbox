@@ -1,5 +1,7 @@
 # Track autosave and playlist repair
 
+> In file paths, `*` matches the existing name prefix. Verify the full path before using a match.
+
 TrackAutosaveTests passed: cue creation/deletion, beatgrid and metadata persist across store reload without Save; invalid partial title/BPM input retains valid data while other fields save; unrelated concurrent media/artist fields survive; disk-write failure leaves saved data intact and supports retry.
 
 PlaylistRepairTests passed: explicit record-ID repair retains original order and maximum repeated-track counts, all track records, a complete pre-repair backup, imported identity and saved USB playlist selections. Retrying is safe; mismatched names are rejected. USB matching recognizes a uniquely named playlist with overlapping track identity despite membership changes, while ambiguous/disjoint same-name lists stay separate.
@@ -15,11 +17,11 @@ Physical deployment verified: installed/launched on CJiPhone. The approved repai
 
 ## Consecutive playlist deletion crash (2026-12-18)
 
-The physical `RecordboxMobile-2026-12-18-115914.ips` report is a main-thread
+The physical `*Mobile-2026-12-18-115914.ips` report is a main-thread
 SIGABRT from UIKit's `UICollectionView` invalid-number-of-items assertion during
 SwiftUI List batch updates. It is not a memory-pressure termination or USB error.
 Read-only inspection of the persisted library confirmed both deleted playlists
-(Test and Recordbox Writer Test) were removed, with all 1,548 track IDs retained.
+(Test and the writer test) were removed, with all 1,548 track IDs retained.
 
 The browser separates All Tracks from dynamic playlists into explicit sections.
 Its collection host is keyed by ordered playlist IDs, discarding pending swipe
