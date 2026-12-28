@@ -39,8 +39,9 @@ explicit cue and set saves, and persistence across practice sessions.
    Check the missing-buffer counter in Settings before and after long seeks.
 3. Mark OUT on A and IN near the start of B. Rehearse twice with repeat enabled.
    Confirm B waits when necessary, the two marks meet, and the fader resets.
-4. Set a practice pad and leave without saving. Confirm the library is unchanged.
-   Repeat with Save practice cues and verify the change survives a relaunch.
+4. Set a hot cue and a hot loop. Load another track, then reload the first track on both decks.
+   Verify both pads and the loop length. Shift-clear one pad and confirm both decks update.
+   Relaunch without saving manually and verify only the remaining pad appears in Practice and Export.
 5. Start at low monitor level. With a DJ splitter check left master and right
    pre-fader cue. With a four-output USB device test stereo pairs 1–2 and 3–4.
    Unplug the output and verify playback stops. Test MIDI events on channels 1/2.

@@ -43,7 +43,13 @@ struct PracticeDeck {
         guard let bpm = track?.preparationBPM, (30...300).contains(bpm) else { return nil }
         return BeatGrid(bpm:bpm,downbeat:track?.audioAnalysis?.beatPhase ?? 0)
     }
-    var bpm: Double? { grid?.bpm(at:max(0,position)) }
+    // Use one tempo for the readout and sync. Keep the original anchor
+    // times for beat phase, seeking, quantization and loop boundaries.
+    static func playbackBPM(_ grid: BeatGrid, at seconds: Double) -> Double {
+        let local = grid.bpm(at: max(0, seconds))
+        return abs(local - grid.bpm) <= grid.bpm * 0.005 ? grid.bpm : local
+    }
+    var bpm: Double? { grid.map { Self.playbackBPM($0, at: position) } }
     var tempo: Double? { bpm.map { $0 * speed } }
     // Share the readout’s 0.01% resolution without quantizing the audio rate.
     var tempoHundredths:Int { Int(((speed-1)*10_000).rounded()) }
@@ -145,6 +151,7 @@ enum PracticeMath {
 }
 
 @MainActor final class PracticeSession: ObservableObject {
+    private weak var cueStore: LibraryStore?
     @Published var decks = [PracticeDeck(),PracticeDeck()]
     @Published var cross = 0.5
     @Published var curve = 0.0
@@ -295,6 +302,12 @@ enum PracticeMath {
             master=1-i
             lastHaptic=nil
         }
+        cueStore = store
+        // Browser and transition selections may predate a pad edit.
+        var track = track
+        if let current = store.library.tracks.first(where: { $0.id == track.id }) {
+            track.cues = current.cues
+        }
         var deck = PracticeDeck()
         deck.generation = decks[i].generation &+ 1
         deck.seekID = decks[i].seekID &+ 1
@@ -389,7 +402,7 @@ enum PracticeMath {
         guard shiftDeck==i else { return false }
         shiftDeck=nil
         if let slot {
-            decks[i].cues.removeAll { $0.hotSlot==slot }
+            saveHotPad(i, slot: slot, point: nil)
         } else {
             cueCandidates[i]=nil
             decks[i].replaceCue(nil)
@@ -430,6 +443,39 @@ enum PracticeMath {
             if let point=decks[i].cue { seek(i,point,releaseLoop:true) }
         }
     }
+    // Persist one pad without committing a provisional main cue or mix point.
+    private func saveHotPad(_ i: Int, slot: Int, point: CuePoint?) {
+        guard let store = cueStore, let id = decks[i].track?.id,
+              let index = store.library.tracks.firstIndex(where: { $0.id == id }) else {
+            message = "Cannot save hot cue. Reload the track from the library."
+            return
+        }
+        let current = store.library.tracks[index].cues ?? []
+        let previous = current.filter { $0.hotSlot == slot }
+        guard previous == decks[i].cues.filter({ $0.hotSlot == slot }) else {
+            message = "This hot cue changed in the library. Reload the track before editing it."
+            return
+        }
+        guard point != nil || !previous.isEmpty else { return }
+        func updated(_ cues: [CuePoint]) -> [CuePoint] {
+            var result = cues.filter { $0.hotSlot != slot }
+            if let point { result.append(point) }
+            return result
+        }
+        let saved = updated(current)
+        store.change { $0.tracks[index].cues = saved }
+        guard store.library.tracks[index].cues == saved else {
+            message = store.error ?? "Could not save hot cue."
+            return
+        }
+        // Keep both decks' manual-save baselines in step with this slot only.
+        for j in decks.indices where decks[j].track?.id == id {
+            let baseline = decks[j].track?.cues ?? []
+            decks[j].track?.cues = updated(baseline)
+            decks[j].cues = updated(decks[j].cues)
+        }
+    }
+
     func hot(_ i: Int, slot: Int) {
         guard decks[i].loaded, !clearShiftedCue(i,slot:slot) else { return }
         if let cue = decks[i].cues.first(where: { $0.hotSlot == slot }) {
@@ -442,7 +488,7 @@ enum PracticeMath {
             decks[i].playing = true
         } else {
             let d = decks[i]
-            decks[i].cues.append(CuePoint(seconds:d.loopIn ?? d.markedPosition,hotSlot:slot,loopEnd:d.loopOut))
+            saveHotPad(i, slot: slot, point: CuePoint(seconds:d.loopIn ?? d.markedPosition,hotSlot:slot,loopEnd:d.loopOut))
         }
         publish()
     }
@@ -620,7 +666,8 @@ extension PracticeSession {
         guard out > 0.1, tail-out > 0.1 else { message = "Set OUT later in deck A."; return }
         guard start() else { return }
         trainer = false; synced = false; masterLocked=false; master = 0
-        let speed = PracticeMath.ratio(grid.bpm(at:out)*a.speed,other.bpm(at:incoming))
+        let speed = PracticeMath.ratio(PracticeDeck.playbackBPM(grid, at: out) * a.speed,
+                                       PracticeDeck.playbackBPM(other, at: incoming))
         let points = PracticeMath.start(out:out,incoming:incoming,lead:lead/a.speed,rateA:a.speed,rateB:speed)
         for i in 0...1 {
             let time = i==0 ? points.0 : points.1

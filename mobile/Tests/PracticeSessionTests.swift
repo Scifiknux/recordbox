@@ -17,7 +17,7 @@ import AVFoundation
         let a = Track(title:"A",bpm:120,key:"8A",duration:16,localFile:"tone.flac",beatGrid:BeatGrid(bpm:120,downbeat:0),hardwareRevision:"fixture")
         let b = Track(title:"B",bpm:125,key:"9A",duration:16,localFile:"tone.flac",beatGrid:BeatGrid(bpm:125,downbeat:0),hardwareRevision:"fixture")
         store.change { $0.tracks=[a,b] }
-        let original = store.library
+        var expected = store.library
         let unordered=[b,a]
         for column in [TrackSort.Column.title,.bpm,.key] {
             var sort=TrackSort(column:column)
@@ -81,9 +81,25 @@ import AVFoundation
         var variable=grid
         variable.anchors=[.init(beat:0,seconds:0),.init(beat:4,seconds:2),.init(beat:8,seconds:4.4)]
         precondition(variable.bpm(at:1.999)==120 && abs(variable.bpm(at:2)-100)<0.00001)
+        precondition(abs(PracticeDeck.playbackBPM(variable, at: 2) - 100) < 0.00001)
+        var uneven = grid
+        uneven.anchors = [.init(beat:0,seconds:0), .init(beat:4,seconds:2.004), .init(beat:8,seconds:4)]
+        precondition(uneven.bpm(at:1) < 119.9 && uneven.bpm(at:3) > 120.1)
+        session.decks[0].track?.beatGrid = uneven
         session.decks[1].keyLock=true
         session.decks[1].quantize=false
         session.sync(1)
+        for position in [1.0, 2.004, 3.0] {
+            session.decks[0].position = position
+            session.setTempo(0,1)
+            precondition(session.decks[0].tempo == 120 && session.decks[1].speed == 120.0/125)
+            precondition(session.decks[0].beat == uneven.beat(at:position))
+        }
+        session.setTempo(0,1.02)
+        precondition(abs((session.decks[1].tempo ?? 0) - 122.4) < 0.00001)
+        session.decks[0].track = a
+        session.decks[0].position = 0
+        session.setTempo(0,1)
         session.load(b,on:1,store:store)
         for _ in 0..<100 where !session.hasPair { try await Task.sleep(for:.milliseconds(50)) }
         precondition(session.hasPair && session.decks[1].keyLock && !session.decks[1].quantize)
@@ -124,8 +140,12 @@ import AVFoundation
         precondition(!session.decks[1].playing && abs(session.decks[1].position-0.45)<0.00001)
         session.hot(1,slot:2)
         precondition(abs((session.decks[1].cues.last?.seconds ?? 0)-0.45)<0.00001)
+        let reopened = LibraryStore(root:phone)
+        precondition(reopened.library.tracks[1].cues == session.decks[1].cues)
         session.toggleShift(1)
         session.hot(1,slot:2)
+        precondition(LibraryStore(root:phone).library.tracks[1].cues == [])
+        expected.tracks[1].cues = []
         precondition(session.shiftDeck==nil && session.decks[1].cues.isEmpty && !session.decks[1].playing)
         session.decks[1].replaceCue(0)
         let position=session.decks[1].position
@@ -230,7 +250,9 @@ import AVFoundation
         session.finishTrainer()
         precondition(session.feedback.contains("ms mean offset"))
         session.stopAll()
-        precondition(store.library == original)
+        expected.tracks[0].cues = session.decks[0].cues.filter { $0.hotSlot == 3 }
+        precondition(store.library == expected)
+        precondition(LibraryStore(root:phone).library.tracks[0].cues == expected.tracks[0].cues)
         session.saveCues(0,store:store,mixOnly:false)
         precondition(store.library.tracks[0].cues?.contains { $0.hotSlot==3 } == true)
         session.saveCues(1,store:store,mixOnly:false)
@@ -248,6 +270,22 @@ import AVFoundation
         let other = PracticeSession(directory:directory)
         other.enter()
         precondition(other.transitions == session.transitions)
+        // Even a browser snapshot taken before the edit must reload current pads.
+        other.load(a,on:0,store:store)
+        other.load(a,on:1,store:store)
+        for _ in 0..<100 where !other.hasPair { try await Task.sleep(for:.milliseconds(50)) }
+        precondition(other.hasPair && other.decks[1].cues.first(where: { $0.hotSlot == 3 })?.loopEnd == 4)
+        other.decks[0].replaceCue(0.5)
+        other.hot(0,slot:7)
+        precondition(other.decks[1].cues.contains { $0.hotSlot == 7 })
+        precondition(CuePoint.primary(in:store.library.tracks[0].cues ?? [])?.seconds == 1.5)
+        other.toggleShift(1)
+        other.hot(1,slot:3)
+        precondition(other.decks[0].cue == 0.5 && !other.decks[0].cues.contains { $0.hotSlot == 3 })
+        other.saveCues(0,store:store,mixOnly:false)
+        let finalCues = LibraryStore(root:phone).library.tracks[0].cues ?? []
+        precondition(CuePoint.primary(in:finalCues)?.seconds == 0.5)
+        precondition(finalCues.compactMap { $0.hotSlot } == [7])
         other.leave()
         print("PASS: Practice session, dual decode, link, recording, trainer, library isolation, explicit saves and transition reload")
     }

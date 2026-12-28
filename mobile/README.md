@@ -32,8 +32,10 @@ When only one deck plays, its grid drives both displays. Rotate for side-by-side
   Tap Master to lock a deck, then tap its lock again to resume automatic switching.
   Tap Beat Sync on the other deck to follow the master. Loading another track
   keeps the playing tempo. Moving the follower’s tempo fader breaks sync.
-  Tempo Reset restores the original
-  speed. Master Tempo locks pitch. Master Tempo, Quantize and Beat Sync
+  The BPM display and sync use the prepared tempo when local beat spacing
+  varies by up to 0.5% in BPM. Larger changes follow the local tempo.
+  Quantize still uses the original beat markers.
+  Tempo Reset restores the original speed. Master Tempo locks pitch. Master Tempo, Quantize and Beat Sync
   stay selected across track loads. Sync needs two usable grids.
 - **Effects.** Portrait Mixer has Echo, compressor and filter controls for
   each deck. Drag the filter dial left or down for low-pass and right or up
@@ -60,8 +62,8 @@ When only one deck plays, its grid drives both displays. Rotate for side-by-side
   and lit pads to play. In portrait, tap Shift then Cue to remove the main
   cue without moving the playhead. The button changes to SET. Scrub while
   paused and tap SET to place a main cue at the exact displayed time, even
-  with Quantize enabled. Shift and a hot pad clears only that slot. Save cue
-  changes from Practice settings to use them in Export.
+  with Quantize enabled. Shift and a hot pad clears only that slot. Creating or clearing a hot cue or hot loop saves it immediately to the local library.
+  Use Save practice cues for main cue changes.
 - **Export cue editing.** Pause and tap Cue to set or replace the cue at the
   playhead. During playback, Cue returns to the saved position. Hold the button
   to clear it. The elapsed time shows milliseconds.
@@ -78,8 +80,7 @@ When only one deck plays, its grid drives both displays. Rotate for side-by-side
   for pre-fader cueing. Settings lists the fixed MIDI channel, note and CC
   mappings. Playback stops on backgrounding or audio interruption.
 
-Deck edits are temporary. Only explicit cue or playlist saves change the
-library. Transition notes and recordings live separately on the device.
+Hot pads autosave. Main cues, mix points and playlists require an explicit save. Transition notes and recordings live separately on the device.
 Unsaved deck state and the current set order end when leaving Practice.
 Large seeks can briefly wait for decoding. The pitch-preserving algorithm
 uses overlapping grains and can color transients, especially at extreme rates.
